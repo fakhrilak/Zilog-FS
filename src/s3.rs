@@ -129,16 +129,18 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
     println!("zilog-FS master control API listening on http://{listen}");
 
     for mut req in server.incoming_requests() {
-        let url = req.url().to_string();
-        let (path, query) = url.split_once('?').unwrap_or((&url, ""));
-        let method = req.method().clone();
-        let req_token = req
-            .headers()
-            .iter()
-            .find(|h| h.field.equiv("X-Zilog-Token"))
-            .map(|h| h.value.as_str().to_string());
+        let cfg_path = Arc::clone(&cfg_path);
+        std::thread::spawn(move || {
+            let url = req.url().to_string();
+            let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+            let method = req.method().clone();
+            let req_token = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("X-Zilog-Token"))
+                .map(|h| h.value.as_str().to_string());
 
-        let resp = match (method, path) {
+            let resp = match (method, path) {
             (Method::Post, "/cluster/join") => {
                 let mut body = String::new();
                 if let Err(e) = req.as_reader().read_to_string(&mut body) {
@@ -346,6 +348,7 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
             _ => Response::from_data(b"Not Found".to_vec()).with_status_code(StatusCode(404)),
         };
         let _ = req.respond(resp);
+        });
     }
 
     Ok(())

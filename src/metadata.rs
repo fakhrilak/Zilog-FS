@@ -156,11 +156,92 @@ impl ClusterMetadata {
     pub fn load_for_master(config_path: &Path, active_disks: &[&DiskConfig]) -> Result<Self> {
         let master_path = Self::master_meta_path(config_path);
         if master_path.exists() {
-            let bytes = fs::read(&master_path)?;
-            return Self::decode_bytes(&bytes);
+            let mut first = [0u8; 1];
+            let n = fs::File::open(&master_path)
+                .and_then(|mut f| std::io::Read::read(&mut f, &mut first))
+                .unwrap_or(0);
+            if n == 0 || first[0] == b'{' {
+                let bytes = fs::read(&master_path)?;
+                return Self::decode_bytes(&bytes);
+            }
+            return Self::load_sqlite_file(&master_path);
         }
         // Fallback: migrate once from legacy per-disk `zilog.meta` if present.
         Self::load_from_disks(active_disks)
+    }
+
+    /// Incrementally upserts a single file, its parent dirs, and allocators into `<config>.meta` in O(1) time.
+    /// Falls back to a full `save_for_master` if `<config>.meta` does not exist yet or is legacy JSON.
+    pub fn save_file_upsert_for_master(
+        &mut self,
+        config_path: &Path,
+        entry: &FileEntry,
+        touched_dirs: &[DirEntry],
+    ) -> Result<()> {
+        let master_path = Self::master_meta_path(config_path);
+        let is_sqlite = master_path.exists() && {
+            let mut first = [0u8; 1];
+            let n = fs::File::open(&master_path)
+                .and_then(|mut f| std::io::Read::read(&mut f, &mut first))
+                .unwrap_or(0);
+            n > 0 && first[0] != b'{'
+        };
+        if !is_sqlite {
+            self.save_for_master(config_path)?;
+            return Ok(());
+        }
+
+        let mut conn = Connection::open(&master_path)?;
+        // Ensure `chunks_json` column exists on older SQLite files before incremental upsert.
+        if conn.prepare("SELECT chunks_json FROM files LIMIT 0").is_err() {
+            self.save_for_master(config_path)?;
+            return Ok(());
+        }
+
+        self.version += 1;
+        conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL;")?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO cluster_info (id, version) VALUES (1, ?1)",
+            params![self.version as i64],
+        )?;
+        {
+            let rep_json = serde_json::to_string(&entry.replica_blocks)?;
+            let chunks_json = serde_json::to_string(&entry.chunks)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO files (virtual_path, size, sha256, version, uid, gid, mode, replica_blocks_json, chunks_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    entry.virtual_path,
+                    entry.size as i64,
+                    entry.sha256,
+                    entry.version as i64,
+                    entry.uid,
+                    entry.gid,
+                    entry.mode,
+                    rep_json,
+                    chunks_json,
+                ],
+            )?;
+        }
+        if !touched_dirs.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO dirs (virtual_path, uid, gid, mode) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for d in touched_dirs {
+                stmt.execute(params![d.virtual_path, d.uid, d.gid, d.mode])?;
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO allocators (disk_id, next_block, free_blocks_json) VALUES (?1, ?2, ?3)",
+            )?;
+            for (disk_id, alloc) in &self.allocators {
+                let free_json = serde_json::to_string(&alloc.free_blocks)?;
+                stmt.execute(params![disk_id, alloc.next_block as i64, free_json])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Saves metadata locally on the Master (`<config>.meta`) without pushing full DB to workers.

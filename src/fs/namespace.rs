@@ -1,0 +1,517 @@
+use super::ZilogFs;
+use crate::error::{Result, ZilogError};
+use crate::metadata::{DirEntry, FileEntry};
+use std::path::{Component, Path};
+
+impl ZilogFs {
+    /// Moves a file to `.Trash/<virtual_path>` (or permanently deletes if already in `.Trash/`).
+    pub fn delete(&mut self, virtual_path: &str) -> Result<bool> {
+        let vpath = normalize_virtual_path(virtual_path)?;
+        if vpath == ".Trash" || vpath.starts_with(".Trash/") {
+            self.delete_permanent(&vpath)?;
+            return Ok(true);
+        }
+
+        if let Some(existing) = self.metadata.files.get(&vpath) {
+            check_posix_perm(existing.uid, existing.gid, existing.mode, true, &vpath)?;
+        }
+        let Some(mut entry) = self.metadata.files.remove(&vpath) else {
+            return self.rmdir(&vpath).map(|()| true);
+        };
+
+        let trash_path = format!(".Trash/{vpath}");
+        // If an older trashed copy exists at the same path, free its blocks first.
+        if let Some(old_trash) = self.metadata.files.remove(&trash_path) {
+            self.free_entry_blocks(&old_trash);
+        }
+
+        entry.virtual_path = trash_path.clone();
+        self.metadata.files.insert(trash_path.clone(), entry);
+        self.ensure_parent_dirs(&trash_path);
+        self.compact_all_active_disks();
+
+        self.save_and_sync_peers()?;
+        Ok(false)
+    }
+
+    /// Permanently deletes a file from metadata, frees its blocks, and compacts trailing free blocks.
+    pub fn delete_permanent(&mut self, virtual_path: &str) -> Result<()> {
+        let vpath = normalize_virtual_path(virtual_path)?;
+        if let Some(existing) = self.metadata.files.get(&vpath) {
+            check_posix_perm(existing.uid, existing.gid, existing.mode, true, &vpath)?;
+        }
+        let Some(entry) = self.metadata.files.remove(&vpath) else {
+            let prefix = format!("{vpath}/");
+            let sub_files: Vec<String> = self
+                .metadata
+                .files
+                .keys()
+                .filter(|k| k.starts_with(&prefix))
+                .cloned()
+                .collect();
+            let sub_dirs: Vec<String> = self
+                .metadata
+                .dirs
+                .keys()
+                .filter(|k| *k == &vpath || k.starts_with(&prefix))
+                .cloned()
+                .collect();
+            if sub_files.is_empty() && sub_dirs.is_empty() {
+                return Err(ZilogError::FileNotFound(vpath));
+            }
+            for k in sub_files {
+                if let Some(e) = self.metadata.files.remove(&k) {
+                    self.free_entry_blocks(&e);
+                }
+            }
+            for d in sub_dirs {
+                self.metadata.dirs.remove(&d);
+            }
+            self.reclaim_orphan_blocks();
+            self.compact_all_active_disks();
+            self.save_and_sync_peers()?;
+            return Ok(());
+        };
+
+        self.free_entry_blocks(&entry);
+
+        self.reclaim_orphan_blocks();
+        self.compact_all_active_disks();
+        self.save_and_sync_peers()?;
+        Ok(())
+    }
+
+    /// Restores a file from `.Trash/<path>` back to `<path>`.
+    pub fn restore(&mut self, virtual_path: &str) -> Result<FileEntry> {
+        let norm = normalize_virtual_path(virtual_path)?;
+        let (trash_path, dest_path) = if let Some(rest) = norm.strip_prefix(".Trash/") {
+            (norm.clone(), rest.to_string())
+        } else {
+            (format!(".Trash/{norm}"), norm)
+        };
+
+        let mut entry = self
+            .metadata
+            .files
+            .remove(&trash_path)
+            .ok_or_else(|| ZilogError::FileNotFound(trash_path.clone()))?;
+
+        if let Some(existing) = self.metadata.files.remove(&dest_path) {
+            self.free_entry_blocks(&existing);
+        }
+
+        entry.virtual_path = dest_path.clone();
+        self.metadata.files.insert(dest_path.clone(), entry.clone());
+        self.ensure_parent_dirs(&dest_path);
+        self.compact_all_active_disks();
+
+        self.save_and_sync_peers()?;
+        Ok(entry)
+    }
+
+    /// Permanently deletes all files inside `.Trash/` and reclaims their blocks.
+    pub fn empty_trash(&mut self) -> Result<usize> {
+        let trash_keys: Vec<String> = self
+            .metadata
+            .files
+            .keys()
+            .filter(|k| k.starts_with(".Trash/"))
+            .cloned()
+            .collect();
+
+        let count = trash_keys.len();
+        for key in trash_keys {
+            if let Some(entry) = self.metadata.files.remove(&key) {
+                self.free_entry_blocks(&entry);
+            }
+        }
+
+        self.metadata
+            .dirs
+            .retain(|k, _| k != ".Trash" && !k.starts_with(".Trash/"));
+
+        self.reclaim_orphan_blocks();
+        self.compact_all_active_disks();
+        self.save_and_sync_peers()?;
+        Ok(count)
+    }
+
+    /// Returns metadata for a single file.
+    pub fn get_entry(&self, virtual_path: &str) -> Result<&FileEntry> {
+        let vpath = normalize_virtual_path(virtual_path)?;
+        self.metadata
+            .files
+            .get(&vpath)
+            .ok_or_else(|| ZilogError::FileNotFound(vpath))
+    }
+
+    /// Creates a virtual directory (and any missing parent directories).
+    pub fn mkdir(&mut self, virtual_path: &str) -> Result<DirEntry> {
+        let vpath = normalize_virtual_path(virtual_path)?;
+        self.ensure_parent_dirs(&vpath);
+        #[cfg(unix)]
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        #[cfg(not(unix))]
+        let (uid, gid) = (0u32, 0u32);
+
+        let dir = self
+            .metadata
+            .dirs
+            .entry(vpath.clone())
+            .or_insert_with(|| DirEntry {
+                virtual_path: vpath,
+                uid,
+                gid,
+                mode: 0o755,
+            })
+            .clone();
+
+        self.save_and_sync_peers()?;
+        Ok(dir)
+    }
+
+    /// Removes an empty virtual directory.
+    pub fn rmdir(&mut self, virtual_path: &str) -> Result<()> {
+        let vpath = normalize_virtual_path(virtual_path)?;
+        let prefix = format!("{vpath}/");
+        let has_children = self.metadata.files.keys().any(|k| k.starts_with(&prefix))
+            || self.metadata.dirs.keys().any(|k| k.starts_with(&prefix));
+        if has_children {
+            return Err(ZilogError::InvalidPath(format!(
+                "Directory not empty: {vpath}"
+            )));
+        }
+        if self.metadata.dirs.remove(&vpath).is_none() {
+            return Err(ZilogError::FileNotFound(vpath));
+        }
+        self.save_and_sync_peers()?;
+        Ok(())
+    }
+
+    /// Renames or moves a virtual file or directory (metadata-only, no block re-copy).
+    pub fn rename(&mut self, src_path: &str, dst_path: &str) -> Result<()> {
+        let src = normalize_virtual_path(src_path)?;
+        let dst = normalize_virtual_path(dst_path)?;
+        if src == dst {
+            return Ok(());
+        }
+
+        if let Some(mut entry) = self.metadata.files.remove(&src) {
+            if let Some(old_dst) = self.metadata.files.remove(&dst) {
+                self.free_entry_blocks(&old_dst);
+                self.reclaim_orphan_blocks();
+            }
+            entry.virtual_path = dst.clone();
+            self.ensure_parent_dirs(&dst);
+            self.metadata.files.insert(dst, entry);
+            self.save_and_sync_peers()?;
+            return Ok(());
+        }
+
+        let src_prefix = format!("{src}/");
+        let dst_prefix = format!("{dst}/");
+        let has_dir = self.metadata.dirs.contains_key(&src)
+            || self.metadata.files.keys().any(|k| k.starts_with(&src_prefix));
+        if !has_dir {
+            return Err(ZilogError::FileNotFound(src));
+        }
+
+        self.ensure_parent_dirs(&dst);
+        if let Some(mut dir_entry) = self.metadata.dirs.remove(&src) {
+            dir_entry.virtual_path = dst.clone();
+            self.metadata.dirs.insert(dst.clone(), dir_entry);
+        }
+
+        let sub_dirs: Vec<String> = self
+            .metadata
+            .dirs
+            .keys()
+            .filter(|k| k.starts_with(&src_prefix))
+            .cloned()
+            .collect();
+        for old_k in sub_dirs {
+            if let Some(mut d) = self.metadata.dirs.remove(&old_k) {
+                let new_k = format!("{dst_prefix}{}", &old_k[src_prefix.len()..]);
+                d.virtual_path = new_k.clone();
+                self.metadata.dirs.insert(new_k, d);
+            }
+        }
+
+        let sub_files: Vec<String> = self
+            .metadata
+            .files
+            .keys()
+            .filter(|k| k.starts_with(&src_prefix))
+            .cloned()
+            .collect();
+        for old_k in sub_files {
+            if let Some(mut f) = self.metadata.files.remove(&old_k) {
+                let new_k = format!("{dst_prefix}{}", &old_k[src_prefix.len()..]);
+                if let Some(old_dst) = self.metadata.files.remove(&new_k) {
+                    self.free_entry_blocks(&old_dst);
+                }
+                f.virtual_path = new_k.clone();
+                self.metadata.files.insert(new_k, f);
+            }
+        }
+
+        self.reclaim_orphan_blocks();
+        self.save_and_sync_peers()?;
+        Ok(())
+    }
+
+    /// Returns metadata for a directory (including root `""`), defaulting to `0755 root:root`.
+    pub fn get_dir_entry(&self, dir_path: &str) -> DirEntry {
+        let key = dir_path.trim_matches('/').to_string();
+        self.metadata
+            .dirs
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| DirEntry::with_defaults(key))
+    }
+
+    /// Updates POSIX ownership (uid and/or gid) on a file or directory (including `/`).
+    pub fn chown(
+        &mut self,
+        virtual_path: &str,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<DirEntry> {
+        let trimmed = virtual_path.trim_matches('/');
+        if trimmed.is_empty() {
+            let dir = self
+                .metadata
+                .dirs
+                .entry(String::new())
+                .or_insert_with(|| DirEntry::with_defaults(String::new()));
+            if let Some(u) = uid {
+                dir.uid = u;
+            }
+            if let Some(g) = gid {
+                dir.gid = g;
+            }
+            let out = dir.clone();
+            self.save_and_sync_peers()?;
+            return Ok(out);
+        }
+
+        let vpath = normalize_virtual_path(virtual_path)?;
+        if let Some(entry) = self.metadata.files.get_mut(&vpath) {
+            if let Some(u) = uid {
+                entry.uid = u;
+            }
+            if let Some(g) = gid {
+                entry.gid = g;
+            }
+            let out = DirEntry {
+                virtual_path: entry.virtual_path.clone(),
+                uid: entry.uid,
+                gid: entry.gid,
+                mode: entry.mode,
+            };
+            self.save_and_sync_peers()?;
+            return Ok(out);
+        }
+
+        if self.dir_exists(&vpath) {
+            let dir = self
+                .metadata
+                .dirs
+                .entry(vpath.clone())
+                .or_insert_with(|| DirEntry::with_defaults(vpath));
+            if let Some(u) = uid {
+                dir.uid = u;
+            }
+            if let Some(g) = gid {
+                dir.gid = g;
+            }
+            let out = dir.clone();
+            self.save_and_sync_peers()?;
+            return Ok(out);
+        }
+
+        Err(ZilogError::FileNotFound(vpath))
+    }
+
+    /// Updates POSIX mode bits on a file or directory (including `/`).
+    pub fn chmod(&mut self, virtual_path: &str, mode: u32) -> Result<DirEntry> {
+        let trimmed = virtual_path.trim_matches('/');
+        if trimmed.is_empty() {
+            let dir = self
+                .metadata
+                .dirs
+                .entry(String::new())
+                .or_insert_with(|| DirEntry::with_defaults(String::new()));
+            dir.mode = mode & 0o7777;
+            let out = dir.clone();
+            self.save_and_sync_peers()?;
+            return Ok(out);
+        }
+
+        let vpath = normalize_virtual_path(virtual_path)?;
+        if let Some(entry) = self.metadata.files.get_mut(&vpath) {
+            entry.mode = mode & 0o7777;
+            let out = DirEntry {
+                virtual_path: entry.virtual_path.clone(),
+                uid: entry.uid,
+                gid: entry.gid,
+                mode: entry.mode,
+            };
+            self.save_and_sync_peers()?;
+            return Ok(out);
+        }
+
+        if self.dir_exists(&vpath) {
+            let dir = self
+                .metadata
+                .dirs
+                .entry(vpath.clone())
+                .or_insert_with(|| DirEntry::with_defaults(vpath));
+            dir.mode = mode & 0o7777;
+            let out = dir.clone();
+            self.save_and_sync_peers()?;
+            return Ok(out);
+        }
+
+        Err(ZilogError::FileNotFound(vpath))
+    }
+
+    fn dir_exists(&self, dir_path: &str) -> bool {
+        if self.metadata.dirs.contains_key(dir_path) {
+            return true;
+        }
+        let prefix = format!("{dir_path}/");
+        self.metadata
+            .files
+            .keys()
+            .any(|k| k.starts_with(&prefix))
+    }
+
+    pub(super) fn ensure_parent_dirs(&mut self, vpath: &str) {
+        let mut cur = Path::new(vpath);
+        while let Some(parent) = cur.parent() {
+            let s = parent.to_string_lossy();
+            if s.is_empty() {
+                break;
+            }
+            self.metadata
+                .dirs
+                .entry(s.to_string())
+                .or_insert_with(|| DirEntry::with_defaults(s.to_string()));
+            cur = parent;
+        }
+    }
+
+    /// Lists all files tracked by zilog-FS.
+    pub fn list(&self) -> Vec<&FileEntry> {
+        self.metadata.files.values().collect()
+    }
+
+    /// Lists all directories tracked by zilog-FS.
+    pub fn list_dirs(&self) -> Vec<&DirEntry> {
+        self.metadata.dirs.values().collect()
+    }
+
+    /// Returns true if `dir_path` exists either as an explicit directory or as a prefix of any file, in O(log N).
+    pub fn has_dir(&self, dir_path: &str) -> bool {
+        if self.metadata.dirs.contains_key(dir_path) {
+            return true;
+        }
+        let prefix = format!("{dir_path}/");
+        self.metadata
+            .files
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(&prefix))
+    }
+
+    /// Lists files whose virtual path starts with `prefix` in O(log N + K).
+    pub fn list_files_with_prefix(&self, prefix: &str) -> Vec<&FileEntry> {
+        if prefix.is_empty() {
+            return self.metadata.files.values().collect();
+        }
+        self.metadata
+            .files
+            .range(prefix.to_string()..)
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .map(|(_, v)| v)
+            .collect()
+    }
+
+    /// Lists directories whose virtual path starts with `prefix` in O(log N + K).
+    pub fn list_dirs_with_prefix(&self, prefix: &str) -> Vec<&DirEntry> {
+        if prefix.is_empty() {
+            return self.metadata.dirs.values().collect();
+        }
+        self.metadata
+            .dirs
+            .range(prefix.to_string()..)
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .map(|(_, v)| v)
+            .collect()
+    }
+
+    /// Returns the current metadata version counter.
+    pub fn metadata_version(&self) -> u64 {
+        self.metadata.version
+    }
+
+}
+
+pub(crate) fn check_posix_perm(
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    write: bool,
+    vpath: &str,
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let euid = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return Ok(());
+        }
+        let egid = unsafe { libc::getegid() };
+        let needed = if write { 0o2 } else { 0o4 };
+        let shift = if euid == uid {
+            6
+        } else if egid == gid {
+            3
+        } else {
+            0
+        };
+        if ((mode >> shift) & needed) != needed {
+            return Err(ZilogError::PermissionDenied(vpath.to_string()));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (uid, gid, mode, write, vpath);
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize_virtual_path(raw: &str) -> Result<String> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
+        return Err(ZilogError::InvalidPath(raw.to_string()));
+    }
+    let mut parts = Vec::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| ZilogError::InvalidPath(raw.to_string()))?;
+                parts.push(s);
+            }
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(ZilogError::InvalidPath(raw.to_string()));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(ZilogError::InvalidPath(raw.to_string()));
+    }
+    Ok(parts.join("/"))
+}

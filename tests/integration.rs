@@ -899,3 +899,37 @@ fn test_nfsv3_vfs_operations() {
         assert!(nfs.lookup(dir_id, &b"moved.txt".to_vec().into()).await.is_err());
     });
 }
+
+#[test]
+fn test_incremental_upsert_and_prefix_queries() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("inc.toml");
+    let d1 = tmp.path().join("d1");
+    let d2 = tmp.path().join("d2");
+    let mut zfs =
+        ZilogFs::init(&cfg_path, 2, 1, vec![("d1".into(), d1), ("d2".into(), d2)]).unwrap();
+
+    let src = tmp.path().join("sample.bin");
+    fs::write(&src, b"payload-with-attrs").unwrap();
+    zfs.put_file_with_attrs("photos/2026/a.jpg", &src, 1000, 1000, 0o640)
+        .unwrap();
+    zfs.put("photos/2026/b.jpg", b"second").unwrap();
+    zfs.put("docs/readme.txt", b"doc").unwrap();
+    drop(zfs);
+
+    let ro = ZilogFs::open_readonly(&cfg_path).unwrap();
+    let entry = ro.get_entry("photos/2026/a.jpg").unwrap();
+    assert_eq!(entry.uid, 1000);
+    assert_eq!(entry.gid, 1000);
+    assert_eq!(entry.mode, 0o640);
+    assert_eq!(ro.get("photos/2026/a.jpg").unwrap(), b"payload-with-attrs");
+
+    assert!(ro.has_dir("photos"));
+    assert!(ro.has_dir("photos/2026"));
+    assert!(!ro.has_dir("photos/2025"));
+
+    let photo_files = ro.list_files_with_prefix("photos/2026/");
+    assert_eq!(photo_files.len(), 2);
+    let doc_files = ro.list_files_with_prefix("docs/");
+    assert_eq!(doc_files.len(), 1);
+}

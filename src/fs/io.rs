@@ -1,0 +1,901 @@
+use super::cluster::stat_fs_bytes;
+use super::namespace::{check_posix_perm, normalize_virtual_path};
+use super::{BLOCK_FILE, ZilogFs};
+use crate::config::{DiskConfig, DiskState};
+use crate::error::{Result, ZilogError};
+use crate::metadata::{FileChunk, FileEntry};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
+impl ZilogFs {
+    /// Writes or overwrites a file as fixed-size blocks in `zilog.blk`,
+    /// replicating across up to `replication_factor` active disks.
+    pub fn put(&mut self, virtual_path: &str, data: &[u8]) -> Result<FileEntry> {
+        let vpath = normalize_virtual_path(virtual_path)?;
+        let active_len = self.config.active_disks().len();
+        if active_len < self.config.min_replication {
+            return Err(ZilogError::InvalidReplication {
+                requested: active_len,
+                min: self.config.min_replication,
+            });
+        }
+
+        // Enforce write permission if overwriting an existing file.
+        if let Some(old_entry) = self.metadata.files.get(&vpath) {
+            check_posix_perm(old_entry.uid, old_entry.gid, old_entry.mode, true, &vpath)?;
+        }
+
+        // Free old blocks if overwriting an existing file.
+        let had_old_entry = if let Some(old_entry) = self.metadata.files.get(&vpath).cloned() {
+            self.free_entry_blocks(&old_entry);
+            true
+        } else {
+            false
+        };
+
+        let target_count = self.config.replication_factor.min(active_len);
+        let sha256 = compute_sha256(data);
+        let size = data.len() as u64;
+        let block_size = self.config.block_size;
+
+        let chosen_ids = self.select_target_disks(&[], target_count);
+        let mut replica_blocks = BTreeMap::new();
+
+        for disk_id in &chosen_ids {
+            let disk = self
+                .config
+                .disk_by_id(disk_id)
+                .ok_or_else(|| ZilogError::DiskNotFound(disk_id.clone()))?
+                .clone();
+
+            let block_ids = self.allocate_and_write_blocks(disk_id, &disk, data, block_size)?;
+            replica_blocks.insert(disk_id.clone(), block_ids);
+        }
+
+        let next_version = self
+            .metadata
+            .files
+            .get(&vpath)
+            .map(|e| e.version + 1)
+            .unwrap_or(1);
+
+        let entry = FileEntry {
+            virtual_path: vpath.clone(),
+            size,
+            sha256,
+            version: next_version,
+            uid: 0,
+            gid: 0,
+            mode: 0o644,
+            replica_blocks,
+            chunks: Vec::new(),
+        };
+        self.metadata.files.insert(vpath.clone(), entry.clone());
+        self.ensure_parent_dirs(&vpath);
+        if had_old_entry {
+            self.compact_all_active_disks();
+        }
+        self.save_file_and_sync_peers(&vpath, false)?;
+
+        Ok(entry)
+    }
+
+    /// Streams a local file into `zilog.blk` in `block_size` chunks (O(block_size) RAM),
+    /// replicating across up to `replication_factor` active disks.
+    pub fn put_file(&mut self, virtual_path: &str, local_path: &Path) -> Result<FileEntry> {
+        let src_meta = fs::metadata(local_path)?;
+        #[cfg(unix)]
+        let (uid, gid, mode) = {
+            use std::os::unix::fs::MetadataExt;
+            (src_meta.uid(), src_meta.gid(), src_meta.mode() & 0o7777)
+        };
+        #[cfg(not(unix))]
+        let (uid, gid, mode) = (0u32, 0u32, 0o644u32);
+        self.put_file_with_attrs(virtual_path, local_path, uid, gid, mode)
+    }
+
+    /// Streams a local file into `zilog.blk` with explicit POSIX ownership and permissions
+    /// in a single metadata save.
+    pub fn put_file_with_attrs(
+        &mut self,
+        virtual_path: &str,
+        local_path: &Path,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    ) -> Result<FileEntry> {
+        let vpath = normalize_virtual_path(virtual_path)?;
+        let active_len = self.config.active_disks().len();
+        if active_len < self.config.min_replication {
+            return Err(ZilogError::InvalidReplication {
+                requested: active_len,
+                min: self.config.min_replication,
+            });
+        }
+
+        let mut src = File::open(local_path)?;
+        if let Some(old_entry) = self.metadata.files.get(&vpath) {
+            check_posix_perm(old_entry.uid, old_entry.gid, old_entry.mode, true, &vpath)?;
+        }
+        let src_meta = src.metadata()?;
+        let file_size = src_meta.len();
+
+        let had_old_entry = if let Some(old_entry) = self.metadata.files.get(&vpath).cloned() {
+            self.free_entry_blocks(&old_entry);
+            true
+        } else {
+            false
+        };
+
+        let target_count = self.config.replication_factor.min(active_len);
+        let block_size = self.config.block_size;
+        let num_blocks = if file_size == 0 {
+            0
+        } else {
+            (file_size as usize).div_ceil(block_size)
+        };
+
+        // Gather reachable active disks and their free filesystem space in parallel.
+        let active_disks: Vec<DiskConfig> = self
+            .config
+            .active_disks()
+            .into_iter()
+            .cloned()
+            .collect();
+        let disk_avail: HashMap<String, Option<u64>> = std::thread::scope(|s| {
+            let handles: Vec<_> = active_disks
+                .into_iter()
+                .map(|d| {
+                    s.spawn(move || {
+                        if let Some(ep) = d.endpoint() {
+                            crate::worker::remote_health(ep)
+                                .ok()
+                                .map(|st| (d.id, st.fs_avail))
+                        } else if ensure_disk_layout(&d.path).is_ok() {
+                            let (_, avail) = stat_fs_bytes(&d.path);
+                            Some((d.id, avail))
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok().flatten())
+                .collect()
+        });
+        let mut disk_avail = disk_avail;
+        if disk_avail.len() < self.config.min_replication {
+            return Err(ZilogError::InvalidReplication {
+                requested: disk_avail.len(),
+                min: self.config.min_replication,
+            });
+        }
+
+        let batch_bytes = self.config.batch_size_mb * 1024 * 1024;
+        let batch_blocks = (batch_bytes / block_size).max(1).min(num_blocks.max(1));
+        let mut whole_hasher = Sha256::new();
+        let mut batch_buf = vec![0u8; batch_blocks * block_size];
+        let mut chunks: Vec<FileChunk> = Vec::new();
+        let mut extra_load: HashMap<String, usize> = HashMap::new();
+        let mut chunk_idx = 0usize;
+        let mut blocks_written = 0usize;
+
+        while blocks_written < num_blocks {
+            let cur_blocks = (num_blocks - blocks_written).min(batch_blocks);
+            let target_bytes = cur_blocks * block_size;
+            let mut filled = 0usize;
+            while filled < target_bytes {
+                let n = src.read(&mut batch_buf[filled..target_bytes])?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled == 0 {
+                break;
+            }
+            whole_hasher.update(&batch_buf[..filled]);
+            let chunk_sha = compute_sha256(&batch_buf[..filled]);
+            if filled < target_bytes {
+                batch_buf[filled..target_bytes].fill(0);
+            }
+
+            let actual_blocks = filled.div_ceil(block_size);
+            let padded_bytes = (actual_blocks * block_size) as u64;
+
+            // Filter disks that have enough free space for this chunk.
+            let mut eligible: Vec<String> = disk_avail
+                .iter()
+                .filter(|(_, avail)| avail.map(|a| a >= padded_bytes + 65536).unwrap_or(true))
+                .map(|(id, _)| id.clone())
+                .collect();
+            if eligible.is_empty() {
+                eligible = disk_avail.keys().cloned().collect();
+            }
+
+            let chosen =
+                self.select_target_disks_with_load(&eligible, &[], target_count, &extra_load);
+            let mut chunk_reps = BTreeMap::new();
+
+            let mut planned: Vec<(String, DiskConfig, Vec<u64>)> = Vec::with_capacity(chosen.len());
+            for disk_id in chosen {
+                let disk = self.config.disk_by_id(&disk_id).unwrap().clone();
+                let block_ids = self
+                    .metadata
+                    .allocators
+                    .entry(disk_id.clone())
+                    .or_default()
+                    .allocate(actual_blocks);
+                planned.push((disk_id, disk, block_ids));
+            }
+
+            let payload_slice = &batch_buf[..filled];
+            let write_results: Vec<(String, Vec<u64>, bool)> = if planned.len() <= 1 {
+                planned
+                    .into_iter()
+                    .map(|(disk_id, disk, block_ids)| {
+                        let ok = if let Some(ep) = disk.endpoint() {
+                            crate::worker::remote_write_blocks(
+                                ep,
+                                &block_ids,
+                                payload_slice,
+                                block_size,
+                            )
+                            .is_ok()
+                        } else {
+                            write_blocks_to_disk(&disk.path, &block_ids, payload_slice, block_size)
+                                .is_ok()
+                        };
+                        (disk_id, block_ids, ok)
+                    })
+                    .collect()
+            } else {
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = planned
+                        .into_iter()
+                        .map(|(disk_id, disk, block_ids)| {
+                            s.spawn(move || {
+                                let ok = if let Some(ep) = disk.endpoint() {
+                                    crate::worker::remote_write_blocks(
+                                        ep,
+                                        &block_ids,
+                                        payload_slice,
+                                        block_size,
+                                    )
+                                    .is_ok()
+                                } else {
+                                    write_blocks_to_disk(
+                                        &disk.path,
+                                        &block_ids,
+                                        payload_slice,
+                                        block_size,
+                                    )
+                                    .is_ok()
+                                };
+                                (disk_id, block_ids, ok)
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                })
+            };
+
+            for (disk_id, block_ids, ok) in write_results {
+                if ok {
+                    chunk_reps.insert(disk_id.clone(), block_ids);
+                    *extra_load.entry(disk_id.clone()).or_insert(0) += actual_blocks;
+                    if let Some(Some(avail)) = disk_avail.get_mut(&disk_id) {
+                        *avail = avail.saturating_sub(padded_bytes);
+                    }
+                } else {
+                    self.metadata
+                        .allocators
+                        .entry(disk_id.clone())
+                        .or_default()
+                        .free(&block_ids);
+                    disk_avail.remove(&disk_id);
+                }
+            }
+
+            // If a disk failed mid-chunk and we're below target_count, try replacement disk(s).
+            while chunk_reps.len() < target_count {
+                let already: Vec<String> = chunk_reps.keys().cloned().collect();
+                let pool: Vec<String> = disk_avail
+                    .iter()
+                    .filter(|(id, avail)| {
+                        !already.contains(id)
+                            && avail.map(|a| a >= padded_bytes + 65536).unwrap_or(true)
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                if pool.is_empty() {
+                    break;
+                }
+                let next_picks = self.select_target_disks_with_load(&pool, &already, 1, &extra_load);
+                let Some(rep_id) = next_picks.into_iter().next() else {
+                    break;
+                };
+                let disk = self.config.disk_by_id(&rep_id).unwrap().clone();
+                let block_ids = self
+                    .metadata
+                    .allocators
+                    .entry(rep_id.clone())
+                    .or_default()
+                    .allocate(actual_blocks);
+                let write_res = if let Some(ep) = disk.endpoint() {
+                    crate::worker::remote_write_blocks(
+                        ep,
+                        &block_ids,
+                        &batch_buf[..filled],
+                        block_size,
+                    )
+                } else {
+                    write_blocks_to_disk(&disk.path, &block_ids, &batch_buf[..filled], block_size)
+                };
+                if write_res.is_ok() {
+                    chunk_reps.insert(rep_id.clone(), block_ids);
+                    *extra_load.entry(rep_id.clone()).or_insert(0) += actual_blocks;
+                    if let Some(Some(avail)) = disk_avail.get_mut(&rep_id) {
+                        *avail = avail.saturating_sub(padded_bytes);
+                    }
+                } else {
+                    self.metadata
+                        .allocators
+                        .entry(rep_id.clone())
+                        .or_default()
+                        .free(&block_ids);
+                    disk_avail.remove(&rep_id);
+                }
+            }
+
+            if chunk_reps.len() < self.config.min_replication {
+                // Free any blocks allocated in previous chunks before aborting.
+                for c in &chunks {
+                    for (did, blks) in &c.replica_blocks {
+                        self.metadata
+                            .allocators
+                            .entry(did.clone())
+                            .or_default()
+                            .free(blks);
+                    }
+                }
+                for (did, blks) in &chunk_reps {
+                    self.metadata
+                        .allocators
+                        .entry(did.clone())
+                        .or_default()
+                        .free(blks);
+                }
+                return Err(ZilogError::InvalidReplication {
+                    requested: chunk_reps.len(),
+                    min: self.config.min_replication,
+                });
+            }
+
+            chunks.push(FileChunk {
+                index: chunk_idx,
+                size: filled as u64,
+                sha256: chunk_sha,
+                replica_blocks: chunk_reps,
+            });
+            chunk_idx += 1;
+            blocks_written += actual_blocks;
+        }
+
+        let digest = whole_hasher.finalize();
+        let mut sha256 = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut sha256, "{:02x}", byte);
+        }
+
+        let next_version = self
+            .metadata
+            .files
+            .get(&vpath)
+            .map(|e| e.version + 1)
+            .unwrap_or(1);
+
+        let entry = FileEntry {
+            virtual_path: vpath.clone(),
+            size: file_size,
+            sha256,
+            version: next_version,
+            uid,
+            gid,
+            mode,
+            replica_blocks: BTreeMap::new(),
+            chunks,
+        };
+        self.metadata.files.insert(vpath.clone(), entry.clone());
+        self.ensure_parent_dirs(&vpath);
+        if had_old_entry {
+            self.compact_all_active_disks();
+        }
+        self.save_file_and_sync_peers(&vpath, true)?;
+
+        Ok(entry)
+    }
+
+    /// Reads and checksum-verifies a file by reassembling its blocks from any healthy active replica.
+    pub fn get(&self, virtual_path: &str) -> Result<Vec<u8>> {
+        let vpath = normalize_virtual_path(virtual_path)?;
+        let entry = self
+            .metadata
+            .files
+            .get(&vpath)
+            .ok_or_else(|| ZilogError::FileNotFound(vpath.clone()))?;
+        check_posix_perm(entry.uid, entry.gid, entry.mode, false, &vpath)?;
+
+        self.read_verified_from_replicas(entry, None)
+    }
+
+    /// Streams a checksum-verified file to `writer` in `block_size` chunks (O(block_size) RAM).
+    pub fn get_to_writer(&self, virtual_path: &str, writer: &mut dyn Write) -> Result<u64> {
+        let vpath = normalize_virtual_path(virtual_path)?;
+        let entry = self
+            .metadata
+            .files
+            .get(&vpath)
+            .ok_or_else(|| ZilogError::FileNotFound(vpath.clone()))?;
+        check_posix_perm(entry.uid, entry.gid, entry.mode, false, &vpath)?;
+
+        if entry.chunks.is_empty() {
+            return self.stream_replica_map_to_writer(
+                &entry.virtual_path,
+                &entry.replica_blocks,
+                entry.size,
+                &entry.sha256,
+                writer,
+            );
+        }
+
+        for chunk in &entry.chunks {
+            self.stream_replica_map_to_writer(
+                &entry.virtual_path,
+                &chunk.replica_blocks,
+                chunk.size,
+                &chunk.sha256,
+                writer,
+            )?;
+        }
+        Ok(entry.size)
+    }
+
+    /// Reads a byte range `[offset, offset + len)` from a virtual file without loading unneeded chunks.
+    pub fn read_range(&self, virtual_path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let vpath = normalize_virtual_path(virtual_path)?;
+        let entry = self
+            .metadata
+            .files
+            .get(&vpath)
+            .ok_or_else(|| ZilogError::FileNotFound(vpath.clone()))?;
+        check_posix_perm(entry.uid, entry.gid, entry.mode, false, &vpath)?;
+
+        if offset >= entry.size || len == 0 {
+            return Ok(Vec::new());
+        }
+        let target_end = offset.saturating_add(len as u64).min(entry.size);
+
+        if entry.chunks.is_empty() {
+            let data = self.read_verified_from_map(
+                &vpath,
+                &entry.replica_blocks,
+                entry.size,
+                &entry.sha256,
+                None,
+            )?;
+            let start = offset as usize;
+            let end = (target_end as usize).min(data.len());
+            return Ok(data[start..end].to_vec());
+        }
+
+        let mut out = Vec::with_capacity((target_end - offset) as usize);
+        let mut cursor = 0u64;
+        for chunk in &entry.chunks {
+            let chunk_end = cursor + chunk.size;
+            if chunk_end > offset && cursor < target_end {
+                let data = self.read_verified_from_map(
+                    &vpath,
+                    &chunk.replica_blocks,
+                    chunk.size,
+                    &chunk.sha256,
+                    None,
+                )?;
+                let rel_start = offset.saturating_sub(cursor) as usize;
+                let rel_end = (target_end.min(chunk_end) - cursor) as usize;
+                if rel_start < data.len() {
+                    out.extend_from_slice(&data[rel_start..rel_end.min(data.len())]);
+                }
+            }
+            cursor = chunk_end;
+            if cursor >= target_end {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn stream_replica_map_to_writer(
+        &self,
+        vpath: &str,
+        replica_blocks: &BTreeMap<String, Vec<u64>>,
+        expected_size: u64,
+        expected_sha256: &str,
+        writer: &mut dyn Write,
+    ) -> Result<u64> {
+        let block_size = self.config.block_size;
+        let mut last_err = None;
+
+        for (disk_id, block_ids) in replica_blocks {
+            let Some(disk) = self.config.disk_by_id(disk_id) else {
+                continue;
+            };
+            if disk.state != DiskState::Active {
+                continue;
+            }
+            if let Some(ep) = disk.endpoint() {
+                match crate::worker::remote_read_blocks(ep, block_ids, expected_size, block_size) {
+                    Ok(bytes) if compute_sha256(&bytes) == expected_sha256 => {
+                        writer.write_all(&bytes)?;
+                        writer.flush()?;
+                        return Ok(expected_size);
+                    }
+                    Ok(_) => {
+                        last_err = Some(ZilogError::ChecksumMismatch {
+                            path: vpath.to_string(),
+                            disk_id: disk_id.clone(),
+                            expected: expected_sha256.to_string(),
+                            actual: "<mismatch>".to_string(),
+                        });
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
+                }
+                continue;
+            }
+            match verify_blocks_streaming(
+                &disk.path,
+                block_ids,
+                expected_size,
+                block_size,
+                expected_sha256,
+            ) {
+                Ok(true) => {
+                    stream_blocks_to_writer(&disk.path, block_ids, expected_size, block_size, writer)?;
+                    return Ok(expected_size);
+                }
+                Ok(false) => {
+                    last_err = Some(ZilogError::ChecksumMismatch {
+                        path: vpath.to_string(),
+                        disk_id: disk_id.clone(),
+                        expected: expected_sha256.to_string(),
+                        actual: "<mismatch>".to_string(),
+                    });
+                }
+                Err(e) => {
+                    last_err = Some(ZilogError::Io(e));
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| ZilogError::NoHealthyReplica(vpath.to_string())))
+    }
+
+
+    pub(super) fn allocate_and_write_blocks(
+        &mut self,
+        disk_id: &str,
+        disk: &DiskConfig,
+        data: &[u8],
+        block_size: usize,
+    ) -> Result<Vec<u64>> {
+        let num_blocks = if data.is_empty() {
+            0
+        } else {
+            data.len().div_ceil(block_size)
+        };
+        let block_ids = self
+            .metadata
+            .allocators
+            .entry(disk_id.to_string())
+            .or_default()
+            .allocate(num_blocks);
+
+        if let Some(ep) = disk.endpoint() {
+            crate::worker::remote_write_blocks(ep, &block_ids, data, block_size)?;
+        } else {
+            write_blocks_to_disk(&disk.path, &block_ids, data, block_size)?;
+        }
+        Ok(block_ids)
+    }
+
+    pub(super) fn free_entry_blocks(&mut self, entry: &FileEntry) {
+        for (disk_id, blocks) in &entry.replica_blocks {
+            self.metadata
+                .allocators
+                .entry(disk_id.clone())
+                .or_default()
+                .free(blocks);
+        }
+        for chunk in &entry.chunks {
+            for (disk_id, blocks) in &chunk.replica_blocks {
+                self.metadata
+                    .allocators
+                    .entry(disk_id.clone())
+                    .or_default()
+                    .free(blocks);
+            }
+        }
+    }
+
+    fn read_verified_from_replicas(
+        &self,
+        entry: &FileEntry,
+        skip_disk_id: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        if entry.chunks.is_empty() {
+            return self.read_verified_from_map(
+                &entry.virtual_path,
+                &entry.replica_blocks,
+                entry.size,
+                &entry.sha256,
+                skip_disk_id,
+            );
+        }
+        let mut out = Vec::with_capacity(entry.size as usize);
+        for chunk in &entry.chunks {
+            let part = self.read_verified_from_map(
+                &entry.virtual_path,
+                &chunk.replica_blocks,
+                chunk.size,
+                &chunk.sha256,
+                skip_disk_id,
+            )?;
+            out.extend_from_slice(&part);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn read_verified_from_map(
+        &self,
+        vpath: &str,
+        replica_blocks: &BTreeMap<String, Vec<u64>>,
+        expected_size: u64,
+        expected_sha256: &str,
+        skip_disk_id: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        let mut last_err = None;
+        let block_size = self.config.block_size;
+
+        for (disk_id, block_ids) in replica_blocks {
+            if skip_disk_id == Some(disk_id.as_str()) {
+                continue;
+            }
+            let Some(disk) = self.config.disk_by_id(disk_id) else {
+                continue;
+            };
+            if disk.state != DiskState::Active {
+                continue;
+            }
+
+            let read_res = if let Some(ep) = disk.endpoint() {
+                crate::worker::remote_read_blocks(ep, block_ids, expected_size, block_size)
+            } else {
+                read_blocks_from_disk(&disk.path, block_ids, expected_size, block_size)
+                    .map_err(ZilogError::Io)
+            };
+
+            match read_res {
+                Ok(bytes) => {
+                    let actual = compute_sha256(&bytes);
+                    if actual == expected_sha256 {
+                        return Ok(bytes);
+                    }
+                    last_err = Some(ZilogError::ChecksumMismatch {
+                        path: vpath.to_string(),
+                        disk_id: disk_id.clone(),
+                        expected: expected_sha256.to_string(),
+                        actual,
+                    });
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| ZilogError::NoHealthyReplica(vpath.to_string())))
+    }
+
+
+    /// Reclaims any orphaned block IDs (e.g. from a crash mid-write) not referenced by any file.
+    pub(super) fn reclaim_orphan_blocks(&mut self) {
+        let mut used_per_disk: HashMap<String, HashSet<u64>> = HashMap::new();
+        for entry in self.metadata.files.values() {
+            for (disk_id, blocks) in &entry.replica_blocks {
+                used_per_disk
+                    .entry(disk_id.clone())
+                    .or_default()
+                    .extend(blocks.iter().copied());
+            }
+            for chunk in &entry.chunks {
+                for (disk_id, blocks) in &chunk.replica_blocks {
+                    used_per_disk
+                        .entry(disk_id.clone())
+                        .or_default()
+                        .extend(blocks.iter().copied());
+                }
+            }
+        }
+        for (disk_id, alloc) in &mut self.metadata.allocators {
+            let used = used_per_disk.get(disk_id);
+            let free_set: HashSet<u64> = alloc.free_blocks.iter().copied().collect();
+            for blk in 0..alloc.next_block {
+                let is_used = used.is_some_and(|u| u.contains(&blk));
+                if !is_used && !free_set.contains(&blk) {
+                    alloc.free_blocks.push(blk);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn ensure_disk_for_config(disk: &DiskConfig) -> Result<()> {
+    if let Some(ep) = disk.endpoint() {
+        crate::worker::remote_health(ep).map_err(ZilogError::RemoteError)?;
+        Ok(())
+    } else {
+        ensure_disk_layout(&disk.path)
+    }
+}
+
+pub(crate) fn ensure_disk_layout(disk_path: &Path) -> Result<()> {
+    fs::create_dir_all(disk_path)?;
+    let blk_path = disk_path.join(BLOCK_FILE);
+    if !blk_path.exists() {
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&blk_path)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_blocks_to_disk(
+    disk_path: &Path,
+    block_ids: &[u64],
+    data: &[u8],
+    block_size: usize,
+) -> Result<()> {
+    ensure_disk_layout(disk_path)?;
+    let blk_path = disk_path.join(BLOCK_FILE);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&blk_path)?;
+
+    let mut buf = vec![0u8; block_size];
+    for (idx, &block_id) in block_ids.iter().enumerate() {
+        let start = idx * block_size;
+        let end = (start + block_size).min(data.len());
+        let slice = &data[start..end];
+
+        buf.fill(0);
+        buf[..slice.len()].copy_from_slice(slice);
+
+        let offset = block_id * block_size as u64;
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(&buf)?;
+    }
+    file.sync_data()?;
+    Ok(())
+}
+
+pub(crate) fn read_blocks_from_disk(
+    disk_path: &Path,
+    block_ids: &[u64],
+    total_size: u64,
+    block_size: usize,
+) -> std::io::Result<Vec<u8>> {
+    let blk_path = disk_path.join(BLOCK_FILE);
+    let mut file = OpenOptions::new().read(true).open(&blk_path)?;
+    let mut out = Vec::with_capacity(total_size as usize);
+    let mut buf = vec![0u8; block_size];
+
+    for &block_id in block_ids {
+        let offset = block_id * block_size as u64;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut buf)?;
+        out.extend_from_slice(&buf);
+    }
+
+    out.truncate(total_size as usize);
+    Ok(out)
+}
+
+pub(crate) fn verify_blocks_streaming(
+    disk_path: &Path,
+    block_ids: &[u64],
+    total_size: u64,
+    block_size: usize,
+    expected_sha256: &str,
+) -> std::io::Result<bool> {
+    let blk_path = disk_path.join(BLOCK_FILE);
+    let mut file = OpenOptions::new().read(true).open(&blk_path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; block_size];
+    let mut remaining = total_size;
+
+    for &block_id in block_ids {
+        let offset = block_id * block_size as u64;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut buf)?;
+        let take = remaining.min(block_size as u64) as usize;
+        hasher.update(&buf[..take]);
+        remaining -= take as u64;
+    }
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{:02x}", byte);
+    }
+    Ok(hex == expected_sha256)
+}
+
+pub(crate) fn stream_blocks_to_writer(
+    disk_path: &Path,
+    block_ids: &[u64],
+    total_size: u64,
+    block_size: usize,
+    writer: &mut dyn Write,
+) -> std::io::Result<()> {
+    let blk_path = disk_path.join(BLOCK_FILE);
+    let mut file = OpenOptions::new().read(true).open(&blk_path)?;
+    let mut buf = vec![0u8; block_size];
+    let mut remaining = total_size;
+
+    for &block_id in block_ids {
+        let offset = block_id * block_size as u64;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut buf)?;
+        let take = remaining.min(block_size as u64) as usize;
+        writer.write_all(&buf[..take])?;
+        remaining -= take as u64;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+pub(crate) fn verify_blocks_on_disk(
+    disk_path: &Path,
+    block_ids: &[u64],
+    total_size: u64,
+    block_size: usize,
+    expected_sha256: &str,
+) -> bool {
+    verify_blocks_streaming(disk_path, block_ids, total_size, block_size, expected_sha256)
+        .unwrap_or(false)
+}
+
+
+pub(crate) fn compute_sha256(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{:02x}", byte);
+    }
+    hex
+}
