@@ -1,0 +1,218 @@
+use crate::error::{Result, ZilogError};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Operational state of a disk in the zilog-FS pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiskState {
+    Active,
+    Decommissioned,
+}
+
+/// Configuration for a single backing disk (local directory or remote worker URL).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskConfig {
+    pub id: String,
+    pub path: PathBuf,
+    pub state: DiskState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl DiskConfig {
+    /// Returns the remote worker HTTP endpoint if this disk is a remote worker.
+    pub fn endpoint(&self) -> Option<&str> {
+        let s = self.path.to_str()?;
+        if s.starts_with("http://") || s.starts_with("https://") {
+            Some(s.trim_end_matches('/'))
+        } else {
+            None
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.endpoint().is_some()
+    }
+
+    /// Returns a host identifier for anti-affinity placement:
+    /// `"local"` for local paths, or the hostname/IP for remote worker URLs.
+    pub fn host_key(&self) -> String {
+        if let Some(ep) = self.endpoint() {
+            let without_scheme = ep
+                .trim_start_matches("http://")
+                .trim_start_matches("https://");
+            let authority = without_scheme.split('/').next().unwrap_or("");
+            if let Some((host, _port)) = authority.rsplit_once(':') {
+                return host.to_string();
+            }
+            return authority.to_string();
+        }
+        "local".to_string()
+    }
+}
+
+/// Top-level zilog-FS configuration persisted as TOML.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZilogConfig {
+    pub replication_factor: usize,
+    pub min_replication: usize,
+    #[serde(default = "default_block_size")]
+    pub block_size: usize,
+    #[serde(default = "default_batch_size_mb")]
+    pub batch_size_mb: usize,
+    #[serde(default = "default_offline_grace_secs")]
+    pub offline_grace_secs: u64,
+    #[serde(default)]
+    pub cluster_token: String,
+    #[serde(default)]
+    pub peers: Vec<String>,
+    #[serde(default)]
+    pub disks: Vec<DiskConfig>,
+}
+
+fn default_block_size() -> usize {
+    4096
+}
+
+fn default_batch_size_mb() -> usize {
+    128
+}
+
+fn default_offline_grace_secs() -> u64 {
+    300
+}
+
+impl ZilogConfig {
+    /// Generates a random 32-character hex cluster join token.
+    pub fn generate_token() -> String {
+        let mut buf = [0u8; 16];
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
+            use std::io::Read;
+            let _ = f.read_exact(&mut buf);
+        } else {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(1);
+            buf.copy_from_slice(&nanos.to_le_bytes());
+        }
+        let mut hex = String::with_capacity(32);
+        for b in buf {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{:02x}", b);
+        }
+        hex
+    }
+
+    /// Creates and validates a new configuration.
+    pub fn new(
+        replication_factor: usize,
+        min_replication: usize,
+        disks: Vec<DiskConfig>,
+    ) -> Result<Self> {
+        let cfg = Self {
+            replication_factor,
+            min_replication,
+            block_size: default_block_size(),
+            batch_size_mb: default_batch_size_mb(),
+            offline_grace_secs: default_offline_grace_secs(),
+            cluster_token: Self::generate_token(),
+            peers: Vec::new(),
+            disks,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Loads configuration from a TOML file and validates it.
+    pub fn load(path: &Path) -> Result<Self> {
+        let content = fs::read_to_string(path)?;
+        let cfg: Self = toml::from_str(&content)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Saves configuration atomically to a TOML file.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let serialized = toml::to_string_pretty(self)?;
+        let tmp_path = path.with_extension("toml.tmp");
+        fs::write(&tmp_path, serialized)?;
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    }
+
+    /// Validates replication invariants and disk uniqueness.
+    pub fn validate(&self) -> Result<()> {
+        if self.min_replication < 1 {
+            return Err(ZilogError::InvalidReplication {
+                requested: self.min_replication,
+                min: 1,
+            });
+        }
+        if self.replication_factor < self.min_replication {
+            return Err(ZilogError::InvalidReplication {
+                requested: self.replication_factor,
+                min: self.min_replication,
+            });
+        }
+        if self.block_size < 512 {
+            return Err(ZilogError::InvalidPath(format!(
+                "block_size {} must be at least 512 bytes",
+                self.block_size
+            )));
+        }
+        if self.batch_size_mb < 1 {
+            return Err(ZilogError::InvalidPath(format!(
+                "batch_size_mb {} must be at least 1",
+                self.batch_size_mb
+            )));
+        }
+
+        let mut seen = HashSet::new();
+        let mut seen_paths: Vec<(PathBuf, &str)> = Vec::new();
+        for disk in &self.disks {
+            if !seen.insert(disk.id.clone()) {
+                return Err(ZilogError::DiskAlreadyExists(disk.id.clone()));
+            }
+            let norm = fs::canonicalize(&disk.path).unwrap_or_else(|_| disk.path.clone());
+            if let Some((_, existing_id)) = seen_paths.iter().find(|(p, _)| *p == norm) {
+                return Err(ZilogError::DiskPathAlreadyInUse {
+                    path: disk.path.clone(),
+                    disk_id: (*existing_id).to_string(),
+                });
+            }
+            seen_paths.push((norm, &disk.id));
+        }
+        Ok(())
+    }
+
+    /// Returns all currently active disks.
+    pub fn active_disks(&self) -> Vec<&DiskConfig> {
+        self.disks
+            .iter()
+            .filter(|d| d.state == DiskState::Active)
+            .collect()
+    }
+
+    /// Finds a disk index by its ID or path string.
+    pub fn find_disk_index(&self, id_or_path: &str) -> Option<usize> {
+        let needle_path = Path::new(id_or_path);
+        self.disks
+            .iter()
+            .position(|d| d.id == id_or_path || d.path == needle_path)
+    }
+
+    /// Looks up a disk by ID.
+    pub fn disk_by_id(&self, id: &str) -> Option<&DiskConfig> {
+        self.disks.iter().find(|d| d.id == id)
+    }
+}

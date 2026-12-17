@@ -1,0 +1,911 @@
+use crate::error::{Result, ZilogError};
+use crate::fs::{format_disk_usage_table, format_ls_output, ZilogFs};
+use crate::worker::JoinRequest;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+use tiny_http::{Header, Method, Response, Server, StatusCode};
+
+static MPU_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct MultipartState {
+    uploads: Mutex<BTreeMap<String, PathBuf>>,
+}
+
+impl MultipartState {
+    fn new() -> Self {
+        Self {
+            uploads: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+/// Runs an S3/S3A-compatible HTTP gateway backed by `ZilogFs`, with optional periodic background scrub/sync.
+pub fn serve_s3(listen: &str, config_path: &Path, scrub_interval_secs: u64) -> Result<()> {
+    serve_master(listen, None, config_path, scrub_interval_secs)
+}
+
+/// Runs the Master node: S3/S3A gateway + optional cluster control API (`/cluster/join`) + background scrub.
+/// Opens `ZilogFs` per request so CLI commands never deadlock on `toml.lock`.
+pub fn serve_master(
+    s3_listen: &str,
+    control_listen: Option<&str>,
+    config_path: &Path,
+    scrub_interval_secs: u64,
+) -> Result<()> {
+    let _ = ZilogFs::open_readonly(config_path)?;
+    let cfg_path = Arc::new(config_path.to_path_buf());
+    let mpu = Arc::new(MultipartState::new());
+
+    if scrub_interval_secs > 0 {
+        let bg_cfg = Arc::clone(&cfg_path);
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_secs(scrub_interval_secs));
+            if let Ok(mut zfs) = ZilogFs::open(bg_cfg.as_path()) {
+                let _ = zfs.pull_from_peers();
+                let _ = zfs.sync();
+            }
+        });
+    }
+
+    if let Some(ctrl_addr) = control_listen {
+        let ctrl_cfg = Arc::clone(&cfg_path);
+        let ctrl_addr = ctrl_addr.to_string();
+        thread::spawn(move || {
+            if let Err(e) = run_control_server(&ctrl_addr, ctrl_cfg) {
+                eprintln!("Control server error: {e}");
+            }
+        });
+    }
+
+    let server = Server::http(s3_listen).map_err(|e| {
+        ZilogError::RemoteError(format!("Failed to bind S3 gateway on {s3_listen}: {e}"))
+    })?;
+    println!(
+        "zilog-FS S3/S3A gateway listening on http://{} (config={}, scrub_interval={}s)",
+        s3_listen,
+        config_path.display(),
+        scrub_interval_secs
+    );
+
+    for mut req in server.incoming_requests() {
+        let url = req.url().to_string();
+        let (raw_path, query) = url.split_once('?').unwrap_or((&url, ""));
+        let path = raw_path.trim_start_matches('/');
+        let method = req.method().clone();
+        let range_hdr = req
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("Range"))
+            .map(|h| h.value.as_str().to_string());
+        let copy_src = req
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("x-amz-copy-source"))
+            .map(|h| h.value.as_str().to_string());
+
+        let resp = if path.is_empty() {
+            match method {
+                Method::Get => handle_list_buckets(&cfg_path),
+                _ => Response::from_data(Vec::new()).with_status_code(StatusCode(405)),
+            }
+        } else if let Some((bucket, key)) = path.split_once('/') {
+            if key.is_empty() {
+                handle_bucket_op(method, bucket, query, req.as_reader(), &cfg_path)
+            } else {
+                let vpath = format!("{bucket}/{key}");
+                handle_object_op(
+                    method,
+                    bucket,
+                    key,
+                    &vpath,
+                    query,
+                    range_hdr.as_deref(),
+                    copy_src.as_deref(),
+                    req.as_reader(),
+                    &cfg_path,
+                    &mpu,
+                )
+            }
+        } else {
+            handle_bucket_op(method, path, query, req.as_reader(), &cfg_path)
+        };
+
+        let _ = req.respond(resp);
+    }
+
+    Ok(())
+}
+
+fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
+    let server = Server::http(listen).map_err(|e| {
+        ZilogError::RemoteError(format!("Failed to bind control server on {listen}: {e}"))
+    })?;
+    println!("zilog-FS master control API listening on http://{listen}");
+
+    for mut req in server.incoming_requests() {
+        let url = req.url().to_string();
+        let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+        let method = req.method().clone();
+        let req_token = req
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("X-Zilog-Token"))
+            .map(|h| h.value.as_str().to_string());
+
+        let resp = match (method, path) {
+            (Method::Post, "/cluster/join") => {
+                let mut body = String::new();
+                if let Err(e) = req.as_reader().read_to_string(&mut body) {
+                    Response::from_data(format!("Read error: {e}").into_bytes())
+                        .with_status_code(StatusCode(400))
+                } else {
+                    match serde_json::from_str::<JoinRequest>(&body) {
+                        Ok(join) => match ZilogFs::open(cfg_path.as_path()) {
+                            Ok(mut zfs) => {
+                                let expected = &zfs.config().cluster_token;
+                                if !expected.is_empty()
+                                    && join.token.as_deref() != Some(expected.as_str())
+                                {
+                                    Response::from_data(
+                                        b"Unauthorized: invalid cluster token".to_vec(),
+                                    )
+                                    .with_status_code(StatusCode(401))
+                                } else {
+                                    if join.clean {
+                                        zfs.reset_disk_for_clean_rejoin(&join.id);
+                                    }
+                                    match zfs.recom(&join.id, Some(join.endpoint.clone().into())) {
+                                        Ok(rep) => {
+                                            if join.description.is_some() {
+                                                let _ = zfs.set_disk_description(
+                                                    &join.id,
+                                                    join.description.clone(),
+                                                );
+                                            }
+                                            println!(
+                                                "Worker '{}' joined ({}) -> synced {} replica(s)",
+                                                join.id, join.endpoint, rep.replicas_created
+                                            );
+                                            Response::from_data(b"OK".to_vec())
+                                                .with_status_code(StatusCode(200))
+                                        }
+                                        Err(e) => Response::from_data(e.to_string().into_bytes())
+                                            .with_status_code(StatusCode(400)),
+                                    }
+                                }
+                            }
+                            Err(e) => Response::from_data(e.to_string().into_bytes())
+                                .with_status_code(StatusCode(500)),
+                        },
+                        Err(e) => Response::from_data(format!("Bad JSON: {e}").into_bytes())
+                            .with_status_code(StatusCode(400)),
+                    }
+                }
+            }
+            (Method::Get, "/cluster/status") => match ZilogFs::open_readonly(cfg_path.as_path()) {
+                Ok(zfs) => {
+                    let expected = &zfs.config().cluster_token;
+                    if !expected.is_empty()
+                        && req_token.as_deref().is_some()
+                        && req_token.as_deref() != Some(expected.as_str())
+                    {
+                        Response::from_data(b"Unauthorized".to_vec())
+                            .with_status_code(StatusCode(401))
+                    } else if query.is_empty() {
+                        let st = zfs.status();
+                        let msg = format!(
+                            "active_disks={} total_files={} under_replicated={}\n",
+                            st.active_disks.len(),
+                            st.total_files,
+                            st.under_replicated_files
+                        );
+                        Response::from_data(msg.into_bytes()).with_status_code(StatusCode(200))
+                    } else {
+                        let st = zfs.status();
+                        let want_df = query_param(query, "df").as_deref() == Some("1");
+                        let mut out = format!(
+                            "zilog-FS Status:\n  Replication: {} (min: {}, block_size: {}B)\n  Files: {} (under-replicated: {})\n  Active disks ({}):\n",
+                            st.replication_factor,
+                            st.min_replication,
+                            st.block_size,
+                            st.total_files,
+                            st.under_replicated_files,
+                            st.active_disks.len()
+                        );
+                        for d in &st.active_disks {
+                            out.push_str(&format!("    - {} ({})\n", d.id, d.path.display()));
+                        }
+                        if !st.decommissioned_disks.is_empty() {
+                            out.push_str(&format!(
+                                "  Decommissioned disks ({}):\n",
+                                st.decommissioned_disks.len()
+                            ));
+                            for d in &st.decommissioned_disks {
+                                out.push_str(&format!("    - {} ({})\n", d.id, d.path.display()));
+                            }
+                        }
+                        if want_df {
+                            out.push('\n');
+                            out.push_str(&format_disk_usage_table(&zfs.disk_usage()));
+                        }
+                        Response::from_data(out.into_bytes()).with_status_code(StatusCode(200))
+                    }
+                }
+                Err(e) => Response::from_data(e.to_string().into_bytes())
+                    .with_status_code(StatusCode(500)),
+            },
+            (Method::Get, "/cluster/df") => match ZilogFs::open_readonly(cfg_path.as_path()) {
+                Ok(zfs) => {
+                    let table = format_disk_usage_table(&zfs.disk_usage());
+                    Response::from_data(table.into_bytes()).with_status_code(StatusCode(200))
+                }
+                Err(e) => Response::from_data(e.to_string().into_bytes())
+                    .with_status_code(StatusCode(500)),
+            },
+            (Method::Get, "/cluster/ls") => match ZilogFs::open_readonly(cfg_path.as_path()) {
+                Ok(zfs) => {
+                    let path = query_param(query, "path").unwrap_or_else(|| "/".to_string());
+                    let long = query_param(query, "long").as_deref() == Some("1");
+                    let desc = query_param(query, "desc").as_deref() == Some("1");
+                    let out = format_ls_output(&zfs, &path, long, desc);
+                    Response::from_data(out.into_bytes()).with_status_code(StatusCode(200))
+                }
+                Err(e) => Response::from_data(e.to_string().into_bytes())
+                    .with_status_code(StatusCode(500)),
+            },
+            (Method::Get, "/cluster/meta") => match ZilogFs::open_readonly(cfg_path.as_path()) {
+                Ok(zfs) => {
+                    let expected = &zfs.config().cluster_token;
+                    if !expected.is_empty() && req_token.as_deref() != Some(expected.as_str()) {
+                        Response::from_data(b"Unauthorized".to_vec())
+                            .with_status_code(StatusCode(401))
+                    } else {
+                        match zfs.export_snapshot() {
+                            Ok((cfg_toml, db_bytes)) => {
+                                let frame = crate::fs::encode_snapshot_frame(&cfg_toml, &db_bytes);
+                                Response::from_data(frame)
+                                    .with_status_code(StatusCode(200))
+                                    .with_header(
+                                        Header::from_bytes(
+                                            "Content-Type",
+                                            "application/octet-stream",
+                                        )
+                                        .unwrap(),
+                                    )
+                            }
+                            Err(e) => Response::from_data(e.to_string().into_bytes())
+                                .with_status_code(StatusCode(500)),
+                        }
+                    }
+                }
+                Err(e) => Response::from_data(e.to_string().into_bytes())
+                    .with_status_code(StatusCode(500)),
+            },
+            (Method::Post, "/cluster/meta") => {
+                let mut frame = Vec::new();
+                if let Err(e) = req.as_reader().read_to_end(&mut frame) {
+                    Response::from_data(format!("Read error: {e}").into_bytes())
+                        .with_status_code(StatusCode(400))
+                } else {
+                    match ZilogFs::open(cfg_path.as_path()) {
+                        Ok(mut zfs) => {
+                            let expected = &zfs.config().cluster_token;
+                            if !expected.is_empty()
+                                && req_token.as_deref() != Some(expected.as_str())
+                            {
+                                Response::from_data(b"Unauthorized".to_vec())
+                                    .with_status_code(StatusCode(401))
+                            } else {
+                                match crate::fs::decode_snapshot_frame(&frame)
+                                    .and_then(|(cfg, db)| zfs.apply_peer_snapshot(&cfg, &db))
+                                {
+                                    Ok(applied) => Response::from_data(if applied {
+                                        b"APPLIED".to_vec()
+                                    } else {
+                                        b"IGNORED_OLDER".to_vec()
+                                    })
+                                    .with_status_code(StatusCode(200)),
+                                    Err(e) => Response::from_data(e.to_string().into_bytes())
+                                        .with_status_code(StatusCode(400)),
+                                }
+                            }
+                        }
+                        Err(e) => Response::from_data(e.to_string().into_bytes())
+                            .with_status_code(StatusCode(500)),
+                    }
+                }
+            }
+            (Method::Get, "/cluster/binary") => match ZilogFs::open_readonly(cfg_path.as_path()) {
+                Ok(zfs) => {
+                    let expected = &zfs.config().cluster_token;
+                    if !expected.is_empty() && req_token.as_deref() != Some(expected.as_str()) {
+                        Response::from_data(b"Unauthorized".to_vec())
+                            .with_status_code(StatusCode(401))
+                    } else {
+                        match std::env::current_exe().and_then(std::fs::read) {
+                            Ok(bytes) => Response::from_data(bytes)
+                                .with_status_code(StatusCode(200))
+                                .with_header(
+                                    Header::from_bytes("Content-Type", "application/octet-stream")
+                                        .unwrap(),
+                                ),
+                            Err(e) => Response::from_data(e.to_string().into_bytes())
+                                .with_status_code(StatusCode(500)),
+                        }
+                    }
+                }
+                Err(e) => Response::from_data(e.to_string().into_bytes())
+                    .with_status_code(StatusCode(500)),
+            },
+            _ => Response::from_data(b"Not Found".to_vec()).with_status_code(StatusCode(404)),
+        };
+        let _ = req.respond(resp);
+    }
+
+    Ok(())
+}
+
+/// Runs a standalone background scrub/auto-heal daemon that periodically syncs replicas.
+pub fn run_scrub_daemon(config_path: &Path, interval_secs: u64) -> Result<()> {
+    println!(
+        "zilog-FS scrub daemon started (config={}, interval={}s)",
+        config_path.display(),
+        interval_secs
+    );
+    loop {
+        match ZilogFs::open(config_path).and_then(|mut z| z.sync()) {
+            Ok(report) => {
+                if report.replicas_created > 0 || !report.unrecoverable_files.is_empty() {
+                    println!(
+                        "scrub: checked={} repaired={} bytes={} unrecoverable={}",
+                        report.files_checked,
+                        report.replicas_created,
+                        report.bytes_synced,
+                        report.unrecoverable_files.len()
+                    );
+                }
+            }
+            Err(e) => eprintln!("scrub error: {e}"),
+        }
+        thread::sleep(Duration::from_secs(interval_secs.max(1)));
+    }
+}
+
+fn handle_list_buckets(cfg_path: &Path) -> Response<std::io::Cursor<Vec<u8>>> {
+    let zfs = match ZilogFs::open_readonly(cfg_path) {
+        Ok(z) => z,
+        Err(e) => {
+            return Response::from_data(e.to_string().into_bytes())
+                .with_status_code(StatusCode(500));
+        }
+    };
+    let mut buckets = BTreeSet::new();
+    for d in zfs.list_dirs() {
+        if let Some(first) = d.virtual_path.split('/').next()
+            && !first.is_empty()
+            && first != ".Trash"
+        {
+            buckets.insert(first.to_string());
+        }
+    }
+    for entry in zfs.list() {
+        if let Some((b, _)) = entry.virtual_path.split_once('/')
+            && b != ".Trash"
+        {
+            buckets.insert(b.to_string());
+        }
+    }
+
+    let mut xml = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Owner><ID>zilog-fs</ID><DisplayName>zilog-fs</DisplayName></Owner><Buckets>"#,
+    );
+    for b in buckets {
+        xml.push_str(&format!(
+            "<Bucket><Name>{}</Name><CreationDate>2026-12-17T00:00:00.000Z</CreationDate></Bucket>",
+            xml_escape(&b)
+        ));
+    }
+    xml.push_str("</Buckets></ListAllMyBucketsResult>");
+    xml_response(xml, 200)
+}
+
+fn handle_bucket_op(
+    method: Method,
+    bucket: &str,
+    query: &str,
+    reader: &mut dyn Read,
+    cfg_path: &Path,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    match method {
+        Method::Put => {
+            if let Ok(mut zfs) = ZilogFs::open(cfg_path) {
+                let _ = zfs.mkdir(bucket);
+            }
+            Response::from_data(Vec::new()).with_status_code(StatusCode(200))
+        }
+        Method::Head => Response::from_data(Vec::new()).with_status_code(StatusCode(200)),
+        Method::Delete => Response::from_data(Vec::new()).with_status_code(StatusCode(204)),
+        Method::Post => {
+            // S3A Multi-Object Delete: POST /<bucket>?delete
+            if query == "delete" || query.starts_with("delete&") || query.contains("&delete") {
+                let mut body = String::new();
+                if let Err(e) = reader.read_to_string(&mut body) {
+                    return Response::from_data(format!("Read error: {e}").into_bytes())
+                        .with_status_code(StatusCode(400));
+                }
+                let keys = extract_xml_tags(&body, "Key");
+                let mut deleted_xml = String::new();
+                if let Ok(mut zfs) = ZilogFs::open(cfg_path) {
+                    for k in keys {
+                        let vpath = format!("{bucket}/{}", k.trim_start_matches('/'));
+                        let _ = zfs.delete(&vpath);
+                        deleted_xml.push_str(&format!(
+                            "<Deleted><Key>{}</Key></Deleted>",
+                            xml_escape(&k)
+                        ));
+                    }
+                }
+                let xml = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">{deleted_xml}</DeleteResult>"#
+                );
+                xml_response(xml, 200)
+            } else {
+                Response::from_data(Vec::new()).with_status_code(StatusCode(400))
+            }
+        }
+        Method::Get => {
+            let zfs = match ZilogFs::open_readonly(cfg_path) {
+                Ok(z) => z,
+                Err(e) => {
+                    return Response::from_data(e.to_string().into_bytes())
+                        .with_status_code(StatusCode(500));
+                }
+            };
+            let prefix_param = query_param(query, "prefix").unwrap_or_default();
+            let delimiter = query_param(query, "delimiter").unwrap_or_default();
+            let bucket_prefix = format!("{bucket}/");
+            let full_prefix = format!("{bucket_prefix}{prefix_param}");
+
+            let mut contents = String::new();
+            let mut common_prefixes = BTreeSet::new();
+            let mut count = 0usize;
+
+            for entry in zfs.list() {
+                if let Some(rest) = entry.virtual_path.strip_prefix(&bucket_prefix)
+                    && entry.virtual_path.starts_with(&full_prefix)
+                {
+                    if !delimiter.is_empty()
+                        && let Some(after_prefix) = rest.strip_prefix(&prefix_param)
+                        && let Some((sub, _)) = after_prefix.split_once(&delimiter)
+                    {
+                        common_prefixes.insert(format!("{prefix_param}{sub}{delimiter}"));
+                        continue;
+                    }
+                    count += 1;
+                    contents.push_str(&format!(
+                        "<Contents><Key>{}</Key><LastModified>2026-12-17T00:00:00.000Z</LastModified><ETag>\"{}\"</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",
+                        xml_escape(rest),
+                        entry.sha256,
+                        entry.size
+                    ));
+                }
+            }
+
+            if !delimiter.is_empty() {
+                for d in zfs.list_dirs() {
+                    if let Some(rest) = d.virtual_path.strip_prefix(&bucket_prefix) {
+                        let as_prefix = format!("{rest}/");
+                        if as_prefix.starts_with(&prefix_param)
+                            && let Some(after_prefix) = as_prefix.strip_prefix(&prefix_param)
+                            && let Some((sub, _)) = after_prefix.split_once(&delimiter)
+                            && !sub.is_empty()
+                        {
+                            common_prefixes.insert(format!("{prefix_param}{sub}{delimiter}"));
+                        }
+                    }
+                }
+            }
+
+            let mut cp_xml = String::new();
+            for cp in &common_prefixes {
+                count += 1;
+                cp_xml.push_str(&format!(
+                    "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
+                    xml_escape(cp)
+                ));
+            }
+
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>{}</Name><Prefix>{}</Prefix><KeyCount>{}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>{}{}</ListBucketResult>"#,
+                xml_escape(bucket),
+                xml_escape(&prefix_param),
+                count,
+                contents,
+                cp_xml
+            );
+            xml_response(xml, 200)
+        }
+        _ => Response::from_data(Vec::new()).with_status_code(StatusCode(405)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_object_op(
+    method: Method,
+    bucket: &str,
+    key: &str,
+    vpath: &str,
+    query: &str,
+    range_hdr: Option<&str>,
+    copy_src: Option<&str>,
+    reader: &mut dyn Read,
+    cfg_path: &Path,
+    mpu: &Arc<MultipartState>,
+) -> Response<std::io::Cursor<Vec<u8>>> {
+    // S3A Multipart Upload: POST /bucket/key?uploads -> Initiate
+    if method == Method::Post && (query == "uploads" || query.starts_with("uploads&")) {
+        let upload_id = format!(
+            "mpu-{}-{}",
+            std::process::id(),
+            MPU_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let stage_dir = std::env::temp_dir().join("zilog_s3_mpu").join(&upload_id);
+        if let Err(e) = fs::create_dir_all(&stage_dir) {
+            return Response::from_data(e.to_string().into_bytes())
+                .with_status_code(StatusCode(500));
+        }
+        mpu.uploads.lock().unwrap().insert(upload_id.clone(), stage_dir);
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>{}</Bucket><Key>{}</Key><UploadId>{}</UploadId></InitiateMultipartUploadResult>"#,
+            xml_escape(bucket),
+            xml_escape(key),
+            xml_escape(&upload_id)
+        );
+        return xml_response(xml, 200);
+    }
+
+    // S3A Multipart Upload: PUT /bucket/key?partNumber=N&uploadId=ID -> UploadPart
+    if method == Method::Put
+        && let (Some(part_str), Some(upload_id)) =
+            (query_param(query, "partNumber"), query_param(query, "uploadId"))
+    {
+        let Ok(part_num) = part_str.parse::<u32>() else {
+            return Response::from_data(b"Invalid partNumber".to_vec())
+                .with_status_code(StatusCode(400));
+        };
+        let stage_dir = match mpu.uploads.lock().unwrap().get(&upload_id).cloned() {
+            Some(d) => d,
+            None => {
+                return Response::from_data(b"NoSuchUpload".to_vec())
+                    .with_status_code(StatusCode(404));
+            }
+        };
+        let part_path = stage_dir.join(format!("part_{part_num:08}"));
+        let mut f = match fs::File::create(&part_path) {
+            Ok(f) => f,
+            Err(e) => {
+                return Response::from_data(e.to_string().into_bytes())
+                    .with_status_code(StatusCode(500));
+            }
+        };
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(e) = f.write_all(&buf[..n]) {
+                        return Response::from_data(e.to_string().into_bytes())
+                            .with_status_code(StatusCode(500));
+                    }
+                }
+                Err(e) => {
+                    return Response::from_data(e.to_string().into_bytes())
+                        .with_status_code(StatusCode(400));
+                }
+            }
+        }
+        let etag = format!("\"{upload_id}-{part_num}\"");
+        return Response::from_data(Vec::new())
+            .with_status_code(StatusCode(200))
+            .with_header(Header::from_bytes("ETag", etag).unwrap());
+    }
+
+    // S3A Multipart Upload: POST /bucket/key?uploadId=ID -> Complete
+    if method == Method::Post
+        && let Some(upload_id) = query_param(query, "uploadId")
+    {
+        let mut drain = Vec::new();
+        let _ = reader.read_to_end(&mut drain);
+        let stage_dir = match mpu.uploads.lock().unwrap().remove(&upload_id) {
+            Some(d) => d,
+            None => {
+                return Response::from_data(b"NoSuchUpload".to_vec())
+                    .with_status_code(StatusCode(404));
+            }
+        };
+        let mut parts: Vec<PathBuf> = match fs::read_dir(&stage_dir) {
+            Ok(rd) => rd.filter_map(|e| e.ok().map(|x| x.path())).collect(),
+            Err(e) => {
+                return Response::from_data(e.to_string().into_bytes())
+                    .with_status_code(StatusCode(500));
+            }
+        };
+        parts.sort();
+        let assembled = stage_dir.join("assembled.bin");
+        {
+            let mut out = match fs::File::create(&assembled) {
+                Ok(f) => f,
+                Err(e) => {
+                    return Response::from_data(e.to_string().into_bytes())
+                        .with_status_code(StatusCode(500));
+                }
+            };
+            for p in parts {
+                if let Ok(mut pf) = fs::File::open(&p) {
+                    let _ = std::io::copy(&mut pf, &mut out);
+                }
+            }
+        }
+        let mut zfs = match ZilogFs::open(cfg_path) {
+            Ok(z) => z,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Response::from_data(e.to_string().into_bytes())
+                    .with_status_code(StatusCode(500));
+            }
+        };
+        let res = zfs.put_file(vpath, &assembled);
+        let _ = fs::remove_dir_all(&stage_dir);
+        return match res {
+            Ok(entry) => {
+                let xml = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Location>/{}</Location><Bucket>{}</Bucket><Key>{}</Key><ETag>"{}"</ETag></CompleteMultipartUploadResult>"#,
+                    xml_escape(vpath),
+                    xml_escape(bucket),
+                    xml_escape(key),
+                    entry.sha256
+                );
+                xml_response(xml, 200)
+            }
+            Err(e) => Response::from_data(e.to_string().into_bytes())
+                .with_status_code(StatusCode(500)),
+        };
+    }
+
+    // S3A Multipart Upload: DELETE /bucket/key?uploadId=ID -> Abort
+    if method == Method::Delete
+        && let Some(upload_id) = query_param(query, "uploadId")
+    {
+        if let Some(dir) = mpu.uploads.lock().unwrap().remove(&upload_id) {
+            let _ = fs::remove_dir_all(dir);
+        }
+        return Response::from_data(Vec::new()).with_status_code(StatusCode(204));
+    }
+
+    match method {
+        Method::Put => {
+            // S3A CopyObject (`x-amz-copy-source`) used for rename()
+            if let Some(src_raw) = copy_src {
+                let src_vpath = src_raw.trim_start_matches('/').to_string();
+                let mut zfs = match ZilogFs::open(cfg_path) {
+                    Ok(z) => z,
+                    Err(e) => {
+                        return Response::from_data(e.to_string().into_bytes())
+                            .with_status_code(StatusCode(500));
+                    }
+                };
+                return match zfs.get(&src_vpath).and_then(|bytes| zfs.put(vpath, &bytes)) {
+                    Ok(entry) => {
+                        let xml = format!(
+                            r#"<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult><LastModified>2026-12-17T00:00:00.000Z</LastModified><ETag>"{}"</ETag></CopyObjectResult>"#,
+                            entry.sha256
+                        );
+                        xml_response(xml, 200)
+                    }
+                    Err(ZilogError::FileNotFound(_)) => {
+                        Response::from_data(b"NoSuchKey".to_vec()).with_status_code(StatusCode(404))
+                    }
+                    Err(e) => Response::from_data(e.to_string().into_bytes())
+                        .with_status_code(StatusCode(500)),
+                };
+            }
+
+            // S3A directory marker (PUT /bucket/dir/)
+            if key.ends_with('/') {
+                let mut drain = Vec::new();
+                let _ = reader.read_to_end(&mut drain);
+                if let Ok(mut zfs) = ZilogFs::open(cfg_path) {
+                    let _ = zfs.mkdir(vpath);
+                }
+                return Response::from_data(Vec::new())
+                    .with_status_code(StatusCode(200))
+                    .with_header(Header::from_bytes("ETag", "\"d41d8cd98f00b204e9800998ecf8427e\"").unwrap());
+            }
+
+            let mut data = Vec::new();
+            if let Err(e) = reader.read_to_end(&mut data) {
+                return Response::from_data(format!("Read error: {e}").into_bytes())
+                    .with_status_code(StatusCode(400));
+            }
+            let mut zfs = match ZilogFs::open(cfg_path) {
+                Ok(z) => z,
+                Err(e) => {
+                    return Response::from_data(e.to_string().into_bytes())
+                        .with_status_code(StatusCode(500));
+                }
+            };
+            match zfs.put(vpath, &data) {
+                Ok(entry) => Response::from_data(Vec::new())
+                    .with_status_code(StatusCode(200))
+                    .with_header(
+                        Header::from_bytes("ETag", format!("\"{}\"", entry.sha256)).unwrap(),
+                    ),
+                Err(e) => Response::from_data(e.to_string().into_bytes())
+                    .with_status_code(StatusCode(500)),
+            }
+        }
+        Method::Get => {
+            let zfs = match ZilogFs::open_readonly(cfg_path) {
+                Ok(z) => z,
+                Err(e) => {
+                    return Response::from_data(e.to_string().into_bytes())
+                        .with_status_code(StatusCode(500));
+                }
+            };
+            let entry = match zfs.get_entry(vpath) {
+                Ok(e) => e.clone(),
+                Err(ZilogError::FileNotFound(_)) => {
+                    return Response::from_data(b"NoSuchKey".to_vec())
+                        .with_status_code(StatusCode(404));
+                }
+                Err(e) => {
+                    return Response::from_data(e.to_string().into_bytes())
+                        .with_status_code(StatusCode(500));
+                }
+            };
+            match zfs.get(vpath) {
+                Ok(bytes) => {
+                    if let Some((start, end)) = range_hdr.and_then(|r| parse_byte_range(r, bytes.len())) {
+                        let slice = bytes[start..=end].to_vec();
+                        Response::from_data(slice)
+                            .with_status_code(StatusCode(206))
+                            .with_header(
+                                Header::from_bytes(
+                                    "Content-Range",
+                                    format!("bytes {start}-{end}/{}", bytes.len()),
+                                )
+                                .unwrap(),
+                            )
+                            .with_header(
+                                Header::from_bytes("ETag", format!("\"{}\"", entry.sha256)).unwrap(),
+                            )
+                    } else {
+                        Response::from_data(bytes)
+                            .with_status_code(StatusCode(200))
+                            .with_header(
+                                Header::from_bytes("ETag", format!("\"{}\"", entry.sha256)).unwrap(),
+                            )
+                            .with_header(
+                                Header::from_bytes("Content-Type", "application/octet-stream")
+                                    .unwrap(),
+                            )
+                    }
+                }
+                Err(e) => Response::from_data(e.to_string().into_bytes())
+                    .with_status_code(StatusCode(500)),
+            }
+        }
+        Method::Head => {
+            let zfs = match ZilogFs::open_readonly(cfg_path) {
+                Ok(z) => z,
+                Err(_) => {
+                    return Response::from_data(Vec::new()).with_status_code(StatusCode(500));
+                }
+            };
+            if key.ends_with('/') {
+                let norm = vpath.trim_matches('/');
+                let exists = zfs.list_dirs().iter().any(|d| d.virtual_path == norm)
+                    || zfs.list().iter().any(|f| f.virtual_path.starts_with(&format!("{norm}/")));
+                return if exists {
+                    Response::from_data(Vec::new())
+                        .with_status_code(StatusCode(200))
+                        .with_header(Header::from_bytes("Content-Length", "0").unwrap())
+                } else {
+                    Response::from_data(Vec::new()).with_status_code(StatusCode(404))
+                };
+            }
+            match zfs.get_entry(vpath) {
+                Ok(entry) => Response::from_data(Vec::new())
+                    .with_status_code(StatusCode(200))
+                    .with_header(
+                        Header::from_bytes("Content-Length", entry.size.to_string()).unwrap(),
+                    )
+                    .with_header(
+                        Header::from_bytes("ETag", format!("\"{}\"", entry.sha256)).unwrap(),
+                    ),
+                Err(ZilogError::FileNotFound(_)) => {
+                    Response::from_data(Vec::new()).with_status_code(StatusCode(404))
+                }
+                Err(_) => Response::from_data(Vec::new()).with_status_code(StatusCode(500)),
+            }
+        }
+        Method::Delete => {
+            let mut zfs = match ZilogFs::open(cfg_path) {
+                Ok(z) => z,
+                Err(e) => {
+                    return Response::from_data(e.to_string().into_bytes())
+                        .with_status_code(StatusCode(500));
+                }
+            };
+            match zfs.delete(vpath) {
+                Ok(_) | Err(ZilogError::FileNotFound(_)) => {
+                    Response::from_data(Vec::new()).with_status_code(StatusCode(204))
+                }
+                Err(e) => Response::from_data(e.to_string().into_bytes())
+                    .with_status_code(StatusCode(500)),
+            }
+        }
+        _ => Response::from_data(Vec::new()).with_status_code(StatusCode(405)),
+    }
+}
+
+fn parse_byte_range(hdr: &str, total_len: usize) -> Option<(usize, usize)> {
+    if total_len == 0 {
+        return None;
+    }
+    let spec = hdr.strip_prefix("bytes=")?;
+    let (s, e) = spec.split_once('-')?;
+    let start = s.parse::<usize>().ok()?;
+    let end = if e.is_empty() {
+        total_len - 1
+    } else {
+        e.parse::<usize>().ok()?.min(total_len - 1)
+    };
+    (start <= end && start < total_len).then_some((start, end))
+}
+
+fn extract_xml_tags(xml: &str, tag: &str) -> Vec<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(i) = rest.find(&open) {
+        let after = &rest[i + open.len()..];
+        if let Some(j) = after.find(&close) {
+            out.push(after[..j].to_string());
+            rest = &after[j + close.len()..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn xml_response(xml: String, status: u16) -> Response<std::io::Cursor<Vec<u8>>> {
+    Response::from_data(xml.into_bytes())
+        .with_status_code(StatusCode(status))
+        .with_header(Header::from_bytes("Content-Type", "application/xml").unwrap())
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(v.to_string());
+        }
+    }
+    None
+}

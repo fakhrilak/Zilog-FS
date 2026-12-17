@@ -1,0 +1,901 @@
+use crate::error::{Result, ZilogError};
+use crate::fs::ZilogFs;
+use async_trait::async_trait;
+use nfsserve::nfs::{
+    fattr3, fileid3, filename3, ftype3, nfspath3, nfsstat3, nfstime3, sattr3, set_gid3, set_mode3,
+    set_size3, set_uid3, specdata3,
+};
+use nfsserve::tcp::{NFSTcp, NFSTcpListener};
+use nfsserve::vfs::{DirEntry as NfsDirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
+use std::collections::{BTreeSet, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+static STAGE_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct InodeTable {
+    path_to_id: HashMap<String, fileid3>,
+    id_to_path: HashMap<fileid3, (String, bool)>,
+    next_id: fileid3,
+}
+
+impl InodeTable {
+    fn new() -> Self {
+        let mut t = Self {
+            path_to_id: HashMap::new(),
+            id_to_path: HashMap::new(),
+            next_id: 2,
+        };
+        t.path_to_id.insert(String::new(), 1);
+        t.id_to_path.insert(1, (String::new(), true));
+        t
+    }
+
+    fn get_or_alloc(&mut self, vpath: &str, is_dir: bool) -> fileid3 {
+        if let Some(&id) = self.path_to_id.get(vpath) {
+            if let Some(entry) = self.id_to_path.get_mut(&id) {
+                entry.1 = is_dir;
+            }
+            return id;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.path_to_id.insert(vpath.to_string(), id);
+        self.id_to_path.insert(id, (vpath.to_string(), is_dir));
+        id
+    }
+
+    fn remove_path(&mut self, vpath: &str) {
+        if let Some(id) = self.path_to_id.remove(vpath) {
+            self.id_to_path.remove(&id);
+        }
+    }
+
+    fn rename_path(&mut self, src: &str, dst: &str) {
+        if let Some(old_dst_id) = self.path_to_id.remove(dst) {
+            self.id_to_path.remove(&old_dst_id);
+        }
+        if let Some(id) = self.path_to_id.remove(src) {
+            let is_dir = self
+                .id_to_path
+                .get(&id)
+                .map(|(_, d)| *d)
+                .unwrap_or(false);
+            self.path_to_id.insert(dst.to_string(), id);
+            self.id_to_path.insert(id, (dst.to_string(), is_dir));
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StagedFile {
+    temp_path: PathBuf,
+    size: u64,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    seq: u64,
+}
+
+/// Pure-Rust NFSv3 filesystem adapter backed by `ZilogFs`.
+///
+/// Uses a local staging file for incoming NFS `WRITE`s (flushed once on `RENAME` or after a
+/// 500ms write idle debounce) and runs all `ZilogFs` I/O on `tokio::task::spawn_blocking` so
+/// `ls` (`readdir`/`getattr`/`lookup`) stays fast even during large uploads.
+pub struct ZilogNfs {
+    config_path: PathBuf,
+    inodes: Arc<Mutex<InodeTable>>,
+    stage_dir: PathBuf,
+    staged: Arc<Mutex<HashMap<String, StagedFile>>>,
+    next_stage_file: Arc<AtomicU64>,
+}
+
+impl ZilogNfs {
+    pub fn new(config_path: impl AsRef<Path>) -> Self {
+        let inst = STAGE_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_dir =
+            std::env::temp_dir().join(format!("zilog-nfs-stage-{}-{inst}", std::process::id()));
+        let _ = fs::create_dir_all(&stage_dir);
+        Self {
+            config_path: config_path.as_ref().to_path_buf(),
+            inodes: Arc::new(Mutex::new(InodeTable::new())),
+            stage_dir,
+            staged: Arc::new(Mutex::new(HashMap::new())),
+            next_stage_file: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    fn resolve_id(&self, id: fileid3) -> std::result::Result<(String, bool), nfsstat3> {
+        let guard = self.inodes.lock().unwrap();
+        guard
+            .id_to_path
+            .get(&id)
+            .cloned()
+            .ok_or(nfsstat3::NFS3ERR_NOENT)
+    }
+
+    fn make_attr(id: fileid3, is_dir: bool, size: u64, uid: u32, gid: u32, mode: u32) -> fattr3 {
+        let now = nfstime3 {
+            seconds: 1_797_465_600,
+            nseconds: 0,
+        };
+        fattr3 {
+            ftype: if is_dir { ftype3::NF3DIR } else { ftype3::NF3REG },
+            mode,
+            nlink: if is_dir { 2 } else { 1 },
+            uid,
+            gid,
+            size,
+            used: size,
+            rdev: specdata3::default(),
+            fsid: 1,
+            fileid: id,
+            atime: now,
+            mtime: now,
+            ctime: now,
+        }
+    }
+
+    async fn attr_for_path(&self, vpath: &str, id: fileid3) -> std::result::Result<fattr3, nfsstat3> {
+        if let Some(s) = self.staged.lock().unwrap().get(vpath).cloned() {
+            return Ok(Self::make_attr(id, false, s.size, s.uid, s.gid, s.mode));
+        }
+        let cfg = self.config_path.clone();
+        let vp = vpath.to_string();
+        tokio::task::spawn_blocking(move || Self::attr_for_path_sync(&cfg, &vp, id))
+            .await
+            .map_err(|_| nfsstat3::NFS3ERR_IO)?
+    }
+
+    fn attr_for_path_sync(
+        cfg: &Path,
+        vpath: &str,
+        id: fileid3,
+    ) -> std::result::Result<fattr3, nfsstat3> {
+        let zfs = ZilogFs::open_readonly(cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+        if vpath.is_empty() {
+            let d = zfs.get_dir_entry("/");
+            return Ok(Self::make_attr(id, true, 4096, d.uid, d.gid, d.mode));
+        }
+        if let Ok(f) = zfs.get_entry(vpath) {
+            return Ok(Self::make_attr(id, false, f.size, f.uid, f.gid, f.mode));
+        }
+        let prefix = format!("{vpath}/");
+        let is_dir = zfs.list_dirs().iter().any(|d| d.virtual_path == vpath)
+            || zfs.list().iter().any(|f| f.virtual_path.starts_with(&prefix));
+        if is_dir {
+            let d = zfs.get_dir_entry(vpath);
+            return Ok(Self::make_attr(id, true, 4096, d.uid, d.gid, d.mode));
+        }
+        Err(nfsstat3::NFS3ERR_NOENT)
+    }
+
+    fn alloc_stage_path(&self) -> PathBuf {
+        let n = self.next_stage_file.fetch_add(1, Ordering::Relaxed);
+        self.stage_dir.join(format!("stage-{n}.bin"))
+    }
+
+    fn schedule_flush(&self, vpath: String, seq: u64) {
+        let cfg = self.config_path.clone();
+        let staged_map = self.staged.clone();
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(500)))
+                .await;
+            let snapshot = {
+                let guard = staged_map.lock().unwrap();
+                match guard.get(&vpath) {
+                    Some(s) if s.seq == seq => Some(s.clone()),
+                    _ => None,
+                }
+            };
+            let Some(s) = snapshot else {
+                return;
+            };
+            let vp = vpath.clone();
+            let tp = s.temp_path.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let mut zfs = ZilogFs::open(&cfg)?;
+                zfs.put_file(&vp, &tp)?;
+                if s.uid != 0 || s.gid != 0 {
+                    let _ = zfs.chown(&vp, Some(s.uid), Some(s.gid));
+                }
+                if s.mode != 0o644 {
+                    let _ = zfs.chmod(&vp, s.mode);
+                }
+                Ok::<_, ZilogError>(())
+            })
+            .await;
+
+            if matches!(res, Ok(Ok(()))) {
+                let mut guard = staged_map.lock().unwrap();
+                if let Some(cur) = guard.get(&vpath)
+                    && cur.seq == seq
+                {
+                    guard.remove(&vpath);
+                    let _ = fs::remove_file(&s.temp_path);
+                }
+            }
+        });
+    }
+}
+
+impl Drop for ZilogNfs {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.stage_dir);
+    }
+}
+
+#[async_trait]
+impl NFSFileSystem for ZilogNfs {
+    fn capabilities(&self) -> VFSCapabilities {
+        VFSCapabilities::ReadWrite
+    }
+
+    fn root_dir(&self) -> fileid3 {
+        1
+    }
+
+    async fn lookup(
+        &self,
+        dirid: fileid3,
+        filename: &filename3,
+    ) -> std::result::Result<fileid3, nfsstat3> {
+        let (dir_path, is_dir) = self.resolve_id(dirid)?;
+        if !is_dir {
+            return Err(nfsstat3::NFS3ERR_NOTDIR);
+        }
+        let name = std::str::from_utf8(filename.as_ref()).map_err(|_| nfsstat3::NFS3ERR_INVAL)?;
+        if name == "." {
+            return Ok(dirid);
+        }
+        if name == ".." {
+            if dir_path.is_empty() {
+                return Ok(1);
+            }
+            let parent = Path::new(&dir_path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let mut guard = self.inodes.lock().unwrap();
+            return Ok(guard.get_or_alloc(&parent, true));
+        }
+
+        let child = if dir_path.is_empty() {
+            name.to_string()
+        } else {
+            format!("{dir_path}/{name}")
+        };
+
+        if self.staged.lock().unwrap().contains_key(&child) {
+            let mut guard = self.inodes.lock().unwrap();
+            return Ok(guard.get_or_alloc(&child, false));
+        }
+
+        let cfg = self.config_path.clone();
+        let child_cl = child.clone();
+        let found_is_dir = tokio::task::spawn_blocking(move || {
+            let zfs = ZilogFs::open_readonly(&cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            if zfs.get_entry(&child_cl).is_ok() {
+                return Ok(Some(false));
+            }
+            let prefix = format!("{child_cl}/");
+            let child_is_dir = zfs.list_dirs().iter().any(|d| d.virtual_path == child_cl)
+                || zfs.list().iter().any(|f| f.virtual_path.starts_with(&prefix));
+            if child_is_dir {
+                Ok(Some(true))
+            } else {
+                Ok(None)
+            }
+        })
+        .await
+        .map_err(|_| nfsstat3::NFS3ERR_IO)??;
+
+        match found_is_dir {
+            Some(is_d) => {
+                let mut guard = self.inodes.lock().unwrap();
+                Ok(guard.get_or_alloc(&child, is_d))
+            }
+            None => Err(nfsstat3::NFS3ERR_NOENT),
+        }
+    }
+
+    async fn getattr(&self, id: fileid3) -> std::result::Result<fattr3, nfsstat3> {
+        let (vpath, _) = self.resolve_id(id)?;
+        self.attr_for_path(&vpath, id).await
+    }
+
+    async fn setattr(&self, id: fileid3, setattr: sattr3) -> std::result::Result<fattr3, nfsstat3> {
+        let (vpath, is_dir) = self.resolve_id(id)?;
+        let new_uid = match setattr.uid {
+            set_uid3::uid(u) => Some(u),
+            set_uid3::Void => None,
+        };
+        let new_gid = match setattr.gid {
+            set_gid3::gid(g) => Some(g),
+            set_gid3::Void => None,
+        };
+        let new_mode = match setattr.mode {
+            set_mode3::mode(m) => Some(m),
+            set_mode3::Void => None,
+        };
+        let new_size = match setattr.size {
+            set_size3::size(sz) => Some(sz),
+            set_size3::Void => None,
+        };
+
+        // Fast path if file is currently staged.
+        let staged_res = {
+            let mut guard = self.staged.lock().unwrap();
+            if let Some(s) = guard.get_mut(&vpath) {
+                if let Some(u) = new_uid {
+                    s.uid = u;
+                }
+                if let Some(g) = new_gid {
+                    s.gid = g;
+                }
+                if let Some(m) = new_mode {
+                    s.mode = m;
+                }
+                if !is_dir && let Some(sz) = new_size {
+                    if let Ok(f) = OpenOptions::new().write(true).open(&s.temp_path) {
+                        let _ = f.set_len(sz);
+                    }
+                    s.size = sz;
+                }
+                s.seq += 1;
+                Some((s.seq, Self::make_attr(id, false, s.size, s.uid, s.gid, s.mode)))
+            } else {
+                None
+            }
+        };
+        if let Some((seq, attr)) = staged_res {
+            self.schedule_flush(vpath, seq);
+            return Ok(attr);
+        }
+
+        let cfg = self.config_path.clone();
+        let vp = vpath.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut zfs = ZilogFs::open(&cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            let target = if vp.is_empty() { "/" } else { &vp };
+
+            if new_uid.is_some() || new_gid.is_some() {
+                let _ = zfs.chown(target, new_uid, new_gid);
+            }
+            if let Some(m) = new_mode {
+                let _ = zfs.chmod(target, m);
+            }
+            if !is_dir && let Some(sz) = new_size {
+                let mut bytes = zfs.get(target).unwrap_or_default();
+                bytes.resize(sz as usize, 0);
+                zfs.put(target, &bytes).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            }
+            drop(zfs);
+            Self::attr_for_path_sync(&cfg, &vp, id)
+        })
+        .await
+        .map_err(|_| nfsstat3::NFS3ERR_IO)?
+    }
+
+    async fn read(
+        &self,
+        id: fileid3,
+        offset: u64,
+        count: u32,
+    ) -> std::result::Result<(Vec<u8>, bool), nfsstat3> {
+        let (vpath, is_dir) = self.resolve_id(id)?;
+        if is_dir {
+            return Err(nfsstat3::NFS3ERR_ISDIR);
+        }
+
+        if let Some(s) = self.staged.lock().unwrap().get(&vpath).cloned() {
+            let mut file = File::open(&s.temp_path).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            if offset >= s.size {
+                return Ok((Vec::new(), true));
+            }
+            let to_read = (count as u64).min(s.size - offset) as usize;
+            let mut buf = vec![0u8; to_read];
+            file.seek(SeekFrom::Start(offset))
+                .and_then(|_| file.read_exact(&mut buf))
+                .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            let eof = offset + to_read as u64 >= s.size;
+            return Ok((buf, eof));
+        }
+
+        let cfg = self.config_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let zfs = ZilogFs::open_readonly(&cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            let total_size = zfs
+                .get_entry(&vpath)
+                .map_err(|_| nfsstat3::NFS3ERR_NOENT)?
+                .size;
+            let data = zfs
+                .read_range(&vpath, offset, count as usize)
+                .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            let eof = offset.saturating_add(data.len() as u64) >= total_size;
+            Ok((data, eof))
+        })
+        .await
+        .map_err(|_| nfsstat3::NFS3ERR_IO)?
+    }
+
+    async fn write(
+        &self,
+        id: fileid3,
+        offset: u64,
+        data: &[u8],
+    ) -> std::result::Result<fattr3, nfsstat3> {
+        let (vpath, is_dir) = self.resolve_id(id)?;
+        if is_dir {
+            return Err(nfsstat3::NFS3ERR_ISDIR);
+        }
+
+        let existing_stage = self.staged.lock().unwrap().get(&vpath).cloned();
+        let stage = if let Some(s) = existing_stage {
+            s
+        } else {
+            let temp_path = self.alloc_stage_path();
+            let cfg = self.config_path.clone();
+            let vp = vpath.clone();
+            let tp = temp_path.clone();
+            let (init_size, uid, gid, mode) = tokio::task::spawn_blocking(move || {
+                let zfs = ZilogFs::open_readonly(&cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .read(true)
+                    .write(true)
+                    .open(&tp)
+                    .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                if let Ok(entry) = zfs.get_entry(&vp) {
+                    if entry.size > 0 {
+                        let _ = zfs.get_to_writer(&vp, &mut f);
+                    }
+                    Ok::<_, nfsstat3>((entry.size, entry.uid, entry.gid, entry.mode))
+                } else {
+                    Ok((0, 0, 0, 0o644))
+                }
+            })
+            .await
+            .map_err(|_| nfsstat3::NFS3ERR_IO)??;
+
+            let mut guard = self.staged.lock().unwrap();
+            guard
+                .entry(vpath.clone())
+                .or_insert_with(|| StagedFile {
+                    temp_path,
+                    size: init_size,
+                    uid,
+                    gid,
+                    mode,
+                    seq: 1,
+                })
+                .clone()
+        };
+
+        let tp = stage.temp_path.clone();
+        let data_owned = data.to_vec();
+        let new_end = tokio::task::spawn_blocking(move || {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&tp)
+                .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            f.seek(SeekFrom::Start(offset))
+                .and_then(|_| f.write_all(&data_owned))
+                .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            Ok::<_, nfsstat3>(offset + data_owned.len() as u64)
+        })
+        .await
+        .map_err(|_| nfsstat3::NFS3ERR_IO)??;
+
+        let (seq, attr) = {
+            let mut guard = self.staged.lock().unwrap();
+            let s = guard.get_mut(&vpath).ok_or(nfsstat3::NFS3ERR_IO)?;
+            s.size = s.size.max(new_end);
+            s.seq += 1;
+            (
+                s.seq,
+                Self::make_attr(id, false, s.size, s.uid, s.gid, s.mode),
+            )
+        };
+        self.schedule_flush(vpath, seq);
+        Ok(attr)
+    }
+
+    async fn create(
+        &self,
+        dirid: fileid3,
+        filename: &filename3,
+        attr: sattr3,
+    ) -> std::result::Result<(fileid3, fattr3), nfsstat3> {
+        let (dir_path, is_dir) = self.resolve_id(dirid)?;
+        if !is_dir {
+            return Err(nfsstat3::NFS3ERR_NOTDIR);
+        }
+        let name = std::str::from_utf8(filename.as_ref()).map_err(|_| nfsstat3::NFS3ERR_INVAL)?;
+        let child = if dir_path.is_empty() {
+            name.to_string()
+        } else {
+            format!("{dir_path}/{name}")
+        };
+
+        let mode = match attr.mode {
+            set_mode3::mode(m) => m,
+            set_mode3::Void => 0o644,
+        };
+        let uid = match attr.uid {
+            set_uid3::uid(u) => u,
+            set_uid3::Void => 0,
+        };
+        let gid = match attr.gid {
+            set_gid3::gid(g) => g,
+            set_gid3::Void => 0,
+        };
+
+        let temp_path = self.alloc_stage_path();
+        let _ = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temp_path)
+            .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+
+        let seq = {
+            let mut guard = self.staged.lock().unwrap();
+            let s = StagedFile {
+                temp_path,
+                size: 0,
+                uid,
+                gid,
+                mode,
+                seq: 1,
+            };
+            guard.insert(child.clone(), s);
+            1
+        };
+
+        let fid = {
+            let mut guard = self.inodes.lock().unwrap();
+            guard.get_or_alloc(&child, false)
+        };
+        self.schedule_flush(child, seq);
+        Ok((fid, Self::make_attr(fid, false, 0, uid, gid, mode)))
+    }
+
+    async fn create_exclusive(
+        &self,
+        dirid: fileid3,
+        filename: &filename3,
+    ) -> std::result::Result<fileid3, nfsstat3> {
+        let (fid, _) = self.create(dirid, filename, sattr3::default()).await?;
+        Ok(fid)
+    }
+
+    async fn mkdir(
+        &self,
+        dirid: fileid3,
+        dirname: &filename3,
+    ) -> std::result::Result<(fileid3, fattr3), nfsstat3> {
+        let (dir_path, is_dir) = self.resolve_id(dirid)?;
+        if !is_dir {
+            return Err(nfsstat3::NFS3ERR_NOTDIR);
+        }
+        let name = std::str::from_utf8(dirname.as_ref()).map_err(|_| nfsstat3::NFS3ERR_INVAL)?;
+        let child = if dir_path.is_empty() {
+            name.to_string()
+        } else {
+            format!("{dir_path}/{name}")
+        };
+
+        let cfg = self.config_path.clone();
+        let child_cl = child.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut zfs = ZilogFs::open(&cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            zfs.mkdir(&child_cl).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            Ok::<_, nfsstat3>(())
+        })
+        .await
+        .map_err(|_| nfsstat3::NFS3ERR_IO)??;
+
+        let fid = {
+            let mut guard = self.inodes.lock().unwrap();
+            guard.get_or_alloc(&child, true)
+        };
+        let fattr = self.attr_for_path(&child, fid).await?;
+        Ok((fid, fattr))
+    }
+
+    async fn remove(
+        &self,
+        dirid: fileid3,
+        filename: &filename3,
+    ) -> std::result::Result<(), nfsstat3> {
+        let (dir_path, is_dir) = self.resolve_id(dirid)?;
+        if !is_dir {
+            return Err(nfsstat3::NFS3ERR_NOTDIR);
+        }
+        let name = std::str::from_utf8(filename.as_ref()).map_err(|_| nfsstat3::NFS3ERR_INVAL)?;
+        let child = if dir_path.is_empty() {
+            name.to_string()
+        } else {
+            format!("{dir_path}/{name}")
+        };
+
+        let removed_stage = self.staged.lock().unwrap().remove(&child);
+        if let Some(s) = &removed_stage {
+            let _ = fs::remove_file(&s.temp_path);
+        }
+
+        let cfg = self.config_path.clone();
+        let child_cl = child.clone();
+        let had_stage = removed_stage.is_some();
+        tokio::task::spawn_blocking(move || {
+            let mut zfs = ZilogFs::open(&cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            if zfs.get_entry(&child_cl).is_ok() {
+                zfs.delete(&child_cl).map_err(|e| match e {
+                    ZilogError::FileNotFound(_) => nfsstat3::NFS3ERR_NOENT,
+                    ZilogError::PermissionDenied(_) => nfsstat3::NFS3ERR_ACCES,
+                    _ => nfsstat3::NFS3ERR_IO,
+                })?;
+            } else if !had_stage {
+                zfs.rmdir(&child_cl).map_err(|e| match e {
+                    ZilogError::FileNotFound(_) => nfsstat3::NFS3ERR_NOENT,
+                    ZilogError::InvalidPath(_) => nfsstat3::NFS3ERR_NOTEMPTY,
+                    ZilogError::PermissionDenied(_) => nfsstat3::NFS3ERR_ACCES,
+                    _ => nfsstat3::NFS3ERR_IO,
+                })?;
+            }
+            Ok::<_, nfsstat3>(())
+        })
+        .await
+        .map_err(|_| nfsstat3::NFS3ERR_IO)??;
+
+        let mut guard = self.inodes.lock().unwrap();
+        guard.remove_path(&child);
+        Ok(())
+    }
+
+    async fn rename(
+        &self,
+        from_dirid: fileid3,
+        from_filename: &filename3,
+        to_dirid: fileid3,
+        to_filename: &filename3,
+    ) -> std::result::Result<(), nfsstat3> {
+        let (from_dir, _) = self.resolve_id(from_dirid)?;
+        let (to_dir, _) = self.resolve_id(to_dirid)?;
+        let from_name =
+            std::str::from_utf8(from_filename.as_ref()).map_err(|_| nfsstat3::NFS3ERR_INVAL)?;
+        let to_name =
+            std::str::from_utf8(to_filename.as_ref()).map_err(|_| nfsstat3::NFS3ERR_INVAL)?;
+
+        let src = if from_dir.is_empty() {
+            from_name.to_string()
+        } else {
+            format!("{from_dir}/{from_name}")
+        };
+        let dst = if to_dir.is_empty() {
+            to_name.to_string()
+        } else {
+            format!("{to_dir}/{to_name}")
+        };
+
+        let staged_src = self.staged.lock().unwrap().remove(&src);
+        let cfg = self.config_path.clone();
+        let src_cl = src.clone();
+        let dst_cl = dst.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut zfs = ZilogFs::open(&cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            if let Some(s) = staged_src {
+                zfs.put_file(&dst_cl, &s.temp_path)
+                    .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                if s.uid != 0 || s.gid != 0 {
+                    let _ = zfs.chown(&dst_cl, Some(s.uid), Some(s.gid));
+                }
+                if s.mode != 0o644 {
+                    let _ = zfs.chmod(&dst_cl, s.mode);
+                }
+                let _ = fs::remove_file(&s.temp_path);
+                if zfs.get_entry(&src_cl).is_ok() {
+                    let _ = zfs.delete_permanent(&src_cl);
+                }
+            } else {
+                zfs.rename(&src_cl, &dst_cl).map_err(|e| match e {
+                    ZilogError::FileNotFound(_) => nfsstat3::NFS3ERR_NOENT,
+                    ZilogError::PermissionDenied(_) => nfsstat3::NFS3ERR_ACCES,
+                    _ => nfsstat3::NFS3ERR_IO,
+                })?;
+            }
+            Ok::<_, nfsstat3>(())
+        })
+        .await
+        .map_err(|_| nfsstat3::NFS3ERR_IO)??;
+
+        let mut guard = self.inodes.lock().unwrap();
+        guard.rename_path(&src, &dst);
+        Ok(())
+    }
+
+    async fn readdir(
+        &self,
+        dirid: fileid3,
+        start_after: fileid3,
+        max_entries: usize,
+    ) -> std::result::Result<ReadDirResult, nfsstat3> {
+        let (dir_path, is_dir) = self.resolve_id(dirid)?;
+        if !is_dir {
+            return Err(nfsstat3::NFS3ERR_NOTDIR);
+        }
+
+        let prefix = if dir_path.is_empty() {
+            String::new()
+        } else {
+            format!("{dir_path}/")
+        };
+
+        let staged_snapshot: HashMap<String, StagedFile> = self.staged.lock().unwrap().clone();
+        let cfg = self.config_path.clone();
+        let prefix_cl = prefix.clone();
+
+        let (child_dirs, mut child_files_map) = tokio::task::spawn_blocking(move || {
+            let zfs = ZilogFs::open_readonly(&cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            let mut child_dirs = BTreeSet::new();
+            let mut child_files = HashMap::new();
+
+            for d in zfs.list_dirs() {
+                if d.virtual_path.is_empty() {
+                    continue;
+                }
+                let rel = if prefix_cl.is_empty() {
+                    d.virtual_path.as_str()
+                } else if let Some(rest) = d.virtual_path.strip_prefix(&prefix_cl) {
+                    rest
+                } else {
+                    continue;
+                };
+                let first = rel.split('/').next().unwrap_or("");
+                if !first.is_empty() {
+                    child_dirs.insert((first.to_string(), d.uid, d.gid, d.mode));
+                }
+            }
+
+            for f in zfs.list() {
+                let rel = if prefix_cl.is_empty() {
+                    f.virtual_path.as_str()
+                } else if let Some(rest) = f.virtual_path.strip_prefix(&prefix_cl) {
+                    rest
+                } else {
+                    continue;
+                };
+                if let Some((sub, _)) = rel.split_once('/') {
+                    let full_dir = if prefix_cl.is_empty() {
+                        sub.to_string()
+                    } else {
+                        format!("{prefix_cl}{sub}")
+                    };
+                    let dm = zfs.get_dir_entry(&full_dir);
+                    child_dirs.insert((sub.to_string(), dm.uid, dm.gid, dm.mode));
+                } else {
+                    child_files.insert(rel.to_string(), (f.size, f.uid, f.gid, f.mode));
+                }
+            }
+            Ok::<_, nfsstat3>((child_dirs, child_files))
+        })
+        .await
+        .map_err(|_| nfsstat3::NFS3ERR_IO)??;
+
+        for (vpath, s) in staged_snapshot {
+            let rel = if prefix.is_empty() {
+                vpath.as_str()
+            } else if let Some(rest) = vpath.strip_prefix(&prefix) {
+                rest
+            } else {
+                continue;
+            };
+            if !rel.contains('/') && !rel.is_empty() {
+                child_files_map.insert(rel.to_string(), (s.size, s.uid, s.gid, s.mode));
+            }
+        }
+
+        let mut all_entries = Vec::new();
+        {
+            let mut guard = self.inodes.lock().unwrap();
+            let mut seen_dirs = BTreeSet::new();
+            for (dname, uid, gid, mode) in child_dirs {
+                if !seen_dirs.insert(dname.clone()) {
+                    continue;
+                }
+                let full = if prefix.is_empty() {
+                    dname.clone()
+                } else {
+                    format!("{prefix}{dname}")
+                };
+                let fid = guard.get_or_alloc(&full, true);
+                all_entries.push(NfsDirEntry {
+                    fileid: fid,
+                    name: dname.into_bytes().into(),
+                    attr: Self::make_attr(fid, true, 4096, uid, gid, mode),
+                });
+            }
+            let mut sorted_files: Vec<_> = child_files_map.into_iter().collect();
+            sorted_files.sort_by(|a, b| a.0.cmp(&b.0));
+            for (fname, (sz, uid, gid, mode)) in sorted_files {
+                let full = if prefix.is_empty() {
+                    fname.clone()
+                } else {
+                    format!("{prefix}{fname}")
+                };
+                let fid = guard.get_or_alloc(&full, false);
+                all_entries.push(NfsDirEntry {
+                    fileid: fid,
+                    name: fname.into_bytes().into(),
+                    attr: Self::make_attr(fid, false, sz, uid, gid, mode),
+                });
+            }
+        }
+
+        let start_idx = if start_after == 0 {
+            0
+        } else {
+            all_entries
+                .iter()
+                .position(|e| e.fileid == start_after)
+                .map(|i| i + 1)
+                .unwrap_or(all_entries.len())
+        };
+
+        let end = start_idx + max_entries >= all_entries.len();
+        let slice: Vec<NfsDirEntry> = all_entries
+            .into_iter()
+            .skip(start_idx)
+            .take(max_entries)
+            .collect();
+
+        Ok(ReadDirResult {
+            entries: slice,
+            end,
+        })
+    }
+
+    async fn symlink(
+        &self,
+        _dirid: fileid3,
+        _linkname: &filename3,
+        _symlink: &nfspath3,
+        _attr: &sattr3,
+    ) -> std::result::Result<(fileid3, fattr3), nfsstat3> {
+        Err(nfsstat3::NFS3ERR_NOTSUPP)
+    }
+
+    async fn readlink(&self, _id: fileid3) -> std::result::Result<nfspath3, nfsstat3> {
+        Err(nfsstat3::NFS3ERR_NOTSUPP)
+    }
+}
+
+/// Runs a pure-Rust NFSv3 server on `listen` (e.g. `0.0.0.0:2049`) backed by `ZilogFs`.
+pub fn serve_nfs(listen: &str, config_path: &Path) -> Result<()> {
+    let _ = ZilogFs::open_readonly(config_path)?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let cfg = config_path.to_path_buf();
+    let listen_owned = listen.to_string();
+
+    rt.block_on(async move {
+        let fs_impl = ZilogNfs::new(cfg);
+        let listener = NFSTcpListener::bind(&listen_owned, fs_impl)
+            .await
+            .map_err(|e| ZilogError::RemoteError(format!("NFS bind failed on {listen_owned}: {e}")))?;
+        println!("zilog-FS NFSv3 server listening on {listen_owned}");
+        listener
+            .handle_forever()
+            .await
+            .map_err(|e| ZilogError::RemoteError(format!("NFS serve error: {e}")))?;
+        Ok(())
+    })
+}

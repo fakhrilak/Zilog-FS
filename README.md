@@ -1,0 +1,291 @@
+# zilog-FS
+
+**zilog-FS** adalah distributed block-storage virtual filesystem berbasis Rust dengan arsitektur **Master–Worker**, replikasi lintas node/disk yang dapat dikonfigurasi, **chunk striping** (default `128 MiB`), **Active-Active Master HA**, serta dukungan protokol **S3 / S3A** dan **NFSv3**.
+
+---
+
+## 1. Arsitektur & Port Default
+
+- **Master (`zilog-fs master`)**
+  - Menyimpan metadata cluster terpusat di SQLite (`/etc/zilog-fs/zilog-fs.meta`) dan konfigurasi di `/etc/zilog-fs/zilog-fs.toml`.
+  - Mengelola penempatan chunk, replikasi lintas host (jika multi-node, replika diletakkan di host berbeda; jika single-node, diletakkan di disk berbeda), auto-heal/scrub periodik, serta sinkronisasi Active-Active ke Master peer.
+  - Port default:
+    - **`9000`**: S3 / S3A HTTP Gateway
+    - **`9001`**: Master Control API (`/cluster/join`, `/cluster/state`, `/cluster/sync-meta`, `/cluster/binary`)
+    - **`2049`**: NFSv3 TCP Server
+- **Worker (`zilog-fs worker`)**
+  - Menyimpan blok data mentah (`zilog.blk`) pada masing-masing direktori disk yang dikonfigurasi.
+  - Tidak menyimpan file asli secara langsung di filesystem host, melainkan dalam block storage terkelola.
+  - Port default:
+    - **`7001`**: Worker Storage HTTP API (`/disks/<disk-id>/...`)
+
+---
+
+## 2. Build & Instalasi Binary
+
+```bash
+cd /root/zilog-fs
+cargo build --release
+cp target/release/zilog-fs /usr/local/bin/zilog-fs
+```
+
+Opsional, export path config agar tidak perlu menulis `--config` berulang kali:
+```bash
+export ZILOG_FS_CONFIG=/etc/zilog-fs/zilog-fs.toml
+```
+*(Default config sudah mengarah ke `/etc/zilog-fs/zilog-fs.toml`.)*
+
+---
+
+## 3. Setup Cluster (Master, Worker, & Active-Active HA)
+
+### A. Inisialisasi Master Pertama (contoh Node 1: `192.168.100.21`)
+
+1. Inisialisasi cluster tanpa disk lokal (disk akan bergabung melalui service worker):
+   ```bash
+   zilog-fs init --config /etc/zilog-fs/zilog-fs.toml --replication 2 --min-replication 1
+   ```
+2. Install dan jalankan systemd service Master:
+   ```bash
+   zilog-fs install-service master --service-config /etc/zilog-fs/zilog-fs.toml
+   systemctl daemon-reload
+   systemctl enable --now zilog-fs-master.service
+   ```
+3. Ambil cluster join token:
+   ```bash
+   zilog-fs token
+   ```
+
+### B. Setup Worker (di Node 1 maupun Node 2, dst.)
+
+1. Buat konfigurasi worker (`/etc/zilog-fs/worker.toml`). Gunakan `--clean` jika ingin mengosongkan `zilog.blk`/`zilog.meta` lama saat join:
+   ```bash
+   zilog-fs worker-init \
+     --worker-config /etc/zilog-fs/worker.toml \
+     --listen 0.0.0.0:7001 \
+     --advertise http://192.168.100.21:7001 \
+     --master http://192.168.100.21:9001 \
+     --token <CLUSTER_TOKEN> \
+     --clean \
+     --disk /data/01/zilog_fs \
+     --disk /data/02/zilog_fs \
+     --disk /data/03/zilog_fs
+   ```
+   *(ID disk otomatis dibuat acak seperti `d-b2f27167`, dengan deskripsi `<hostname>:<path>`.)*
+2. Install dan jalankan systemd service Worker *(pastikan `--advertise` memakai IP node worker tersebut)*:
+   ```bash
+   zilog-fs install-service worker --service-config /etc/zilog-fs/worker.toml
+   systemctl daemon-reload
+   systemctl enable --now zilog-fs-worker.service
+   # Jika worker.toml diubah saat service sudah berjalan, lakukan restart:
+   systemctl restart zilog-fs-worker.service
+   ```
+3. Verifikasi disk sudah tergabung:
+   ```bash
+   zilog-fs df
+   ```
+
+### C. Menambahkan Active-Active Master Kedua (contoh Node 2: `192.168.100.22`)
+
+1. Join sebagai Master baru dari Master existing:
+   ```bash
+   zilog-fs master-join --peer http://192.168.100.21:9001 --token <CLUSTER_TOKEN>
+   ```
+2. Install dan jalankan service Master di Node 2:
+   ```bash
+   zilog-fs install-service master --service-config /etc/zilog-fs/zilog-fs.toml
+   systemctl daemon-reload
+   systemctl enable --now zilog-fs-master.service
+   ```
+3. Pastikan kedua Master saling terdaftar sebagai peer:
+   ```bash
+   zilog-fs peer ls
+   # Jika perlu menambah/menghapus peer secara manual:
+   zilog-fs peer add http://192.168.100.22:9001
+   zilog-fs peer rm http://192.168.100.22:9001
+   ```
+
+---
+
+## 4. Konfigurasi (`/etc/zilog-fs/zilog-fs.toml`)
+
+Parameter penting di `zilog-fs.toml`:
+```toml
+replication_factor = 2      # Jumlah replika target per chunk/file
+min_replication = 1         # Minimal disk aktif agar cluster tetap hidup
+block_size = 4096           # Ukuran blok internal (bytes)
+batch_size_mb = 128         # Ukuran chunk striping (MiB, default 128 MiB seperti HDFS)
+offline_grace_secs = 300    # Waktu tunggu (detik) sebelum blok disk mati dipindah/re-replicate
+cluster_token = "..."
+peers = ["http://192.168.100.22:9001"]
+```
+
+---
+
+## 5. Operasional CLI Harian
+
+### Upload, Download, & Direktori
+```bash
+# Buat direktori virtual
+zilog-fs mkdir /data1
+
+# Upload file (mendukung '/' atau '<dir>/' untuk mempertahankan nama file asli)
+zilog-fs put /tmp/bigtest_750m.bin /
+zilog-fs put /tmp/file.txt /data1/nama_baru.txt
+
+# Download file
+zilog-fs get /bigtest_750m.bin /tmp/out.bin
+
+# Cetak isi file ke stdout
+zilog-fs cat /data1/nama_baru.txt
+
+# List direktori
+zilog-fs ls /
+zilog-fs ls -l /        # Detail ringkas: permission, owner, size, dan nama
+zilog-fs ls -lH /       # Sama seperti -l dengan ukuran human-readable (MiB/GiB)
+zilog-fs ls -D /        # Menampilkan versi, replica disk beserta worker/path, dan sha256
+
+# Detail lengkap satu file/direktori (versi, sha256, replica disk, & chunk)
+zilog-fs stat /bigtest_750m.bin
+
+# Command dasar Linux / HDFS
+zilog-fs du -h /                 # Pemakaian ruang per subdirektori/file (-s untuk total saja)
+zilog-fs count -h /              # Jumlah direktori, file, dan total ukuran
+zilog-fs mv /data1/a.txt /data1/b.txt
+zilog-fs cp /data1/b.txt /data1/c.txt
+zilog-fs head -n 20 /data1/b.txt
+zilog-fs tail -n 20 /data1/b.txt
+zilog-fs find / --name "*.mp4"
+```
+
+### Trash, Restore, & Hapus Permanen
+```bash
+# Hapus file (otomatis dipindah ke /.Trash/)
+zilog-fs rm /bigtest_750m.bin
+
+# Kembalikan file dari .Trash
+zilog-fs restore /bigtest_750m.bin
+
+# Hapus permanen file atau direktori beserta seluruh isinya secara rekursif
+zilog-fs rm -f /bigtest_750m.bin
+zilog-fs rm -f /testnfs
+# Atau kosongkan seluruh .Trash
+zilog-fs empty-trash
+```
+
+### Ownership & Permissions
+```bash
+zilog-fs chown cml_user1:cml_user1 /test.txt
+zilog-fs chown cml_user1:root /
+zilog-fs chmod 0755 /data1
+```
+
+---
+
+## 6. Monitoring, Decom/Recom, Sync, & Rebalance
+
+```bash
+# Status cluster & jumlah file under-replicated
+zilog-fs status
+zilog-fs status -d      # Sekaligus menampilkan penggunaan disk
+
+# Pemakaian ruang aktual zilog.blk dan filesystem host
+zilog-fs df
+
+# Decommission disk secara aman (selama active >= min_replication)
+zilog-fs decom d-8fcafa45
+
+# Recommission disk lama atau tambah disk baru & auto-sync
+zilog-fs recom d-8fcafa45 -p http://192.168.100.21:7001/disks/d-8fcafa45
+
+# Sinkronisasi manual replika yang under-replicated / rusak
+zilog-fs sync
+
+# Lihat riwayat log sync & rebalance
+zilog-fs sync-status -n 30
+
+# Ratakan distribusi chunk ke semua disk aktif & compact lubang (holes) pada zilog.blk
+zilog-fs rebalance
+```
+
+---
+
+## 7. Operasional S3 & S3A Gateway (Port `9000`)
+
+Master menjalankan S3-compatible HTTP gateway secara otomatis di port `9000` (atau dapat dijalankan terpisah dengan `zilog-fs s3 --listen 0.0.0.0:9000`).
+
+### Menggunakan AWS CLI
+```bash
+aws --endpoint-url http://192.168.100.21:9000 s3 ls
+aws --endpoint-url http://192.168.100.21:9000 s3 mb s3://mybucket
+aws --endpoint-url http://192.168.100.21:9000 s3 cp /tmp/test.bin s3://mybucket/test.bin
+aws --endpoint-url http://192.168.100.21:9000 s3 ls s3://mybucket/
+aws --endpoint-url http://192.168.100.21:9000 s3 cp s3://mybucket/test.bin /tmp/test_dl.bin
+aws --endpoint-url http://192.168.100.21:9000 s3 rm s3://mybucket/test.bin
+```
+*(Path bucket `s3://mybucket/folder/file` dipetakan ke virtual path `/mybucket/folder/file` di zilog-FS.)*
+
+### Menggunakan Hadoop / Apache Spark (`s3a://`)
+Mendukung S3A path-style access, `ListObjectsV2` (delimiter & prefix), `Range` GET, `CopyObject`, `DeleteObjects` (bulk delete), serta Multipart Upload (`CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`, `AbortMultipartUpload`).
+
+Contoh konfigurasi Spark / Hadoop (`core-site.xml` atau `SparkConf`):
+```properties
+spark.hadoop.fs.s3a.endpoint=http://192.168.100.21:9000
+spark.hadoop.fs.s3a.path.style.access=true
+spark.hadoop.fs.s3a.connection.ssl.enabled=false
+spark.hadoop.fs.s3a.access.key=zilog
+spark.hadoop.fs.s3a.secret.key=zilog
+spark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem
+spark.hadoop.fs.s3a.aws.credentials.provider=org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider
+```
+
+Contoh akses di PySpark / Spark:
+```python
+df = spark.read.parquet("s3a://mybucket/dataset/")
+df.write.mode("overwrite").parquet("s3a://mybucket/output/")
+```
+
+---
+
+## 8. Operasional NFSv3 Server (Port `2049`)
+
+Master menjalankan server NFSv3 di port `2049` secara otomatis (atau dapat dijalankan terpisah dengan `zilog-fs nfs --listen 0.0.0.0:2049`).
+
+### Mount dari Linux Client
+Pastikan `nfs-common` (Debian/Ubuntu) atau `nfs-utils` (RHEL/Rocky) sudah terpasang, lalu mount dengan opsi `vers=3,tcp,nolock,port=2049,mountport=2049`:
+```bash
+mkdir -p /mnt/zilog
+mount -t nfs -o vers=3,tcp,nolock,port=2049,mountport=2049 192.168.100.21:/ /mnt/zilog
+```
+*(Catatan Proxmox/LXC: jika client berjalan di dalam container LXC, aktifkan `features: mount=nfs` pada container di host Proxmox agar `mount(2)` tidak ditolak dengan `Permission denied`.)*
+
+Contoh operasi via mount NFS (mendukung `cp`, `rsync`, `mkdir`, `mv`, `rm -rf`):
+```bash
+ls -la /mnt/zilog
+mkdir -p /mnt/zilog/nfs_test
+rsync -av /tmp/sample_dir/ /mnt/zilog/nfs_test/
+cat /mnt/zilog/nfs_test/sample.txt
+rm -rf /mnt/zilog/nfs_test
+```
+
+Unmount:
+```bash
+umount /mnt/zilog
+```
+
+---
+
+## 9. Update Binary & Maintenance
+
+### Update Worker dari Master
+Master menyediakan endpoint binary di `/cluster/binary`. Di node worker (atau node peer), jalankan:
+```bash
+zilog-fs update --master http://192.168.100.21:9001
+```
+*(Perintah ini mengunduh binary terbaru dari Master, mengganti `/usr/local/bin/zilog-fs`, dan me-restart `zilog-fs-worker.service`.)*
+
+### Cek Log Service
+```bash
+journalctl -u zilog-fs-master.service -n 50 --no-pager
+journalctl -u zilog-fs-worker.service -n 50 --no-pager
+```
