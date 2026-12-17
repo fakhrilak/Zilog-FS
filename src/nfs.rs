@@ -14,6 +14,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::sync::RwLock as AsyncRwLock;
 use std::time::{Duration, SystemTime};
 
 static STAGE_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -27,7 +28,9 @@ fn path_to_fileid(vpath: &str) -> fileid3 {
         hash ^= b as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    if hash <= 1 { hash + 2 } else { hash }
+    // Keep bit 63 (and 62) clear so NFSv3 cookies stay positive signed `loff_t` on Linux clients.
+    let masked = hash & 0x3FFF_FFFF_FFFF_FFFF;
+    if masked <= 1 { masked + 2 } else { masked }
 }
 
 #[derive(Default)]
@@ -90,15 +93,23 @@ struct StagedFile {
 }
 
 struct CachedReadState {
-    meta_mtime: Option<SystemTime>,
-    meta_len: u64,
+    meta_stamp: ((Option<SystemTime>, u64), (Option<SystemTime>, u64)),
     zfs: ZilogFs,
 }
+
+#[derive(Clone)]
+struct CachedDirEntry {
+    fileid: fileid3,
+    name: Vec<u8>,
+    attr: fattr3,
+}
+
+type DirListingCache = HashMap<String, Arc<Vec<CachedDirEntry>>>;
 
 /// Pure-Rust NFSv3 filesystem adapter backed by `ZilogFs`.
 ///
 /// Uses a local staging file for incoming NFS `WRITE`s (flushed once on `RENAME` or after a
-/// 500ms write idle debounce) and runs all `ZilogFs` I/O on `tokio::task::spawn_blocking` so
+/// 2s write idle debounce) and runs all `ZilogFs` I/O on `tokio::task::spawn_blocking` so
 /// `ls` (`readdir`/`getattr`/`lookup`) stays fast even during large uploads.
 pub struct ZilogNfs {
     config_path: PathBuf,
@@ -106,8 +117,8 @@ pub struct ZilogNfs {
     stage_dir: PathBuf,
     staged: Arc<Mutex<HashMap<String, StagedFile>>>,
     next_stage_file: Arc<AtomicU64>,
-    read_cache: Arc<Mutex<Option<CachedReadState>>>,
-    write_cache: Arc<Mutex<Option<CachedReadState>>>,
+    read_cache: Arc<AsyncRwLock<Option<CachedReadState>>>,
+    dir_cache: Arc<Mutex<(u64, DirListingCache)>>,
 }
 
 impl ZilogNfs {
@@ -122,17 +133,23 @@ impl ZilogNfs {
             stage_dir,
             staged: Arc::new(Mutex::new(HashMap::new())),
             next_stage_file: Arc::new(AtomicU64::new(1)),
-            read_cache: Arc::new(Mutex::new(None)),
-            write_cache: Arc::new(Mutex::new(None)),
+            read_cache: Arc::new(AsyncRwLock::new(None)),
+            dir_cache: Arc::new(Mutex::new((0, HashMap::new()))),
         }
     }
 
-    fn meta_stamp(cfg: &Path) -> (Option<SystemTime>, u64) {
+    fn meta_stamp(cfg: &Path) -> ((Option<SystemTime>, u64), (Option<SystemTime>, u64)) {
         let meta_path = ClusterMetadata::master_meta_path(cfg);
-        match fs::metadata(&meta_path) {
+        let edits_path = ClusterMetadata::edits_path(cfg);
+        let m1 = match fs::metadata(&meta_path) {
             Ok(m) => (m.modified().ok(), m.len()),
             Err(_) => (None, 0),
-        }
+        };
+        let m2 = match fs::metadata(&edits_path) {
+            Ok(m) => (m.modified().ok(), m.len()),
+            Err(_) => (None, 0),
+        };
+        (m1, m2)
     }
 
     async fn with_readonly<F, R>(&self, f: F) -> std::result::Result<R, nfsstat3>
@@ -142,24 +159,28 @@ impl ZilogNfs {
     {
         let cfg = self.config_path.clone();
         let cache = self.read_cache.clone();
-        let (mtime, len) = Self::meta_stamp(&cfg);
+        let stamp = Self::meta_stamp(&cfg);
         {
-            let guard = cache.lock().unwrap();
+            let guard = cache.read().await;
             if let Some(c) = guard.as_ref()
-                && c.meta_mtime == mtime
-                && c.meta_len == len
+                && c.meta_stamp == stamp
             {
                 return f(&c.zfs);
             }
         }
         tokio::task::spawn_blocking(move || {
+            let mut guard = cache.blocking_write();
+            let cur_stamp = Self::meta_stamp(&cfg);
+            if let Some(c) = guard.as_ref()
+                && c.meta_stamp == cur_stamp
+            {
+                return f(&c.zfs);
+            }
             let zfs = ZilogFs::open_readonly(&cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
             let res = f(&zfs);
-            let (new_mtime, new_len) = Self::meta_stamp(&cfg);
-            let mut guard = cache.lock().unwrap();
+            let new_stamp = Self::meta_stamp(&cfg);
             *guard = Some(CachedReadState {
-                meta_mtime: new_mtime,
-                meta_len: new_len,
+                meta_stamp: new_stamp,
                 zfs,
             });
             res
@@ -170,30 +191,33 @@ impl ZilogNfs {
 
     fn run_locked_write<F, R>(
         cfg: &Path,
-        write_cache: &Arc<Mutex<Option<CachedReadState>>>,
+        cache: &Arc<AsyncRwLock<Option<CachedReadState>>>,
         f: F,
     ) -> std::result::Result<R, nfsstat3>
     where
         F: FnOnce(&mut ZilogFs) -> std::result::Result<R, nfsstat3>,
     {
         let _lock = ZilogFs::lock_cluster(cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
-        let (mtime, len) = Self::meta_stamp(cfg);
-        let mut zfs = {
-            let mut guard = write_cache.lock().unwrap();
-            match guard.take() {
-                Some(c) if c.meta_mtime == mtime && c.meta_len == len => c.zfs,
-                _ => ZilogFs::open_readonly(cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?,
-            }
+        let mut guard = cache.blocking_write();
+        let stamp = Self::meta_stamp(cfg);
+        let need_reload = match guard.as_ref() {
+            Some(c) => c.meta_stamp != stamp,
+            None => true,
         };
-        let res = f(&mut zfs);
-        if res.is_ok() {
-            let (new_mtime, new_len) = Self::meta_stamp(cfg);
-            let mut guard = write_cache.lock().unwrap();
+        if need_reload {
+            let zfs = ZilogFs::open_readonly(cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
             *guard = Some(CachedReadState {
-                meta_mtime: new_mtime,
-                meta_len: new_len,
+                meta_stamp: stamp,
                 zfs,
             });
+        }
+        let c = guard.as_mut().unwrap();
+        let res = f(&mut c.zfs);
+        if res.is_ok() {
+            c.meta_stamp = Self::meta_stamp(cfg);
+        } else {
+            // Invalidate on error so next op reloads clean state.
+            *guard = None;
         }
         res
     }
@@ -291,12 +315,20 @@ impl ZilogNfs {
     }
 
     fn schedule_flush(&self, vpath: String, seq: u64) {
+        // `rsync` and atomic writers stage into hidden `.name.XXXXXX` temp files and commit via
+        // `RENAME` (or clean up via `REMOVE`). Never prematurely flush hidden temp files mid-transfer.
+        let is_hidden_tmp = Path::new(&vpath)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with('.'));
+        if is_hidden_tmp {
+            return;
+        }
         let cfg = self.config_path.clone();
         let staged_map = self.staged.clone();
-        let write_cache = self.write_cache.clone();
+        let write_cache = self.read_cache.clone();
         tokio::spawn(async move {
-            let _ = tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(500)))
-                .await;
+            tokio::time::sleep(Duration::from_millis(2000)).await;
             let snapshot = {
                 let guard = staged_map.lock().unwrap();
                 match guard.get(&vpath) {
@@ -480,24 +512,30 @@ impl NFSFileSystem for ZilogNfs {
             return Ok(attr);
         }
 
+        if new_uid.is_none() && new_gid.is_none() && new_mode.is_none() && new_size.is_none() {
+            return self.attr_for_path(&vpath, id).await;
+        }
+
         let cfg = self.config_path.clone();
+        let cache = self.read_cache.clone();
         let vp = vpath.clone();
         tokio::task::spawn_blocking(move || {
-            let mut zfs = ZilogFs::open(&cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
-            let target = if vp.is_empty() { "/" } else { &vp };
+            Self::run_locked_write(&cfg, &cache, |zfs| {
+                let target = if vp.is_empty() { "/" } else { &vp };
 
-            if new_uid.is_some() || new_gid.is_some() {
-                let _ = zfs.chown(target, new_uid, new_gid);
-            }
-            if let Some(m) = new_mode {
-                let _ = zfs.chmod(target, m);
-            }
-            if !is_dir && let Some(sz) = new_size {
-                let mut bytes = zfs.get(target).unwrap_or_default();
-                bytes.resize(sz as usize, 0);
-                zfs.put(target, &bytes).map_err(|_| nfsstat3::NFS3ERR_IO)?;
-            }
-            Self::attr_for_path_with_zfs(&zfs, &vp, id)
+                if new_uid.is_some() || new_gid.is_some() {
+                    let _ = zfs.chown(target, new_uid, new_gid);
+                }
+                if let Some(m) = new_mode {
+                    let _ = zfs.chmod(target, m);
+                }
+                if !is_dir && let Some(sz) = new_size {
+                    let mut bytes = zfs.get(target).unwrap_or_default();
+                    bytes.resize(sz as usize, 0);
+                    zfs.put(target, &bytes).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                }
+                Self::attr_for_path_with_zfs(zfs, &vp, id)
+            })
         })
         .await
         .map_err(|_| nfsstat3::NFS3ERR_IO)?
@@ -713,11 +751,12 @@ impl NFSFileSystem for ZilogNfs {
         };
 
         let cfg = self.config_path.clone();
+        let cache = self.read_cache.clone();
         let child_cl = child.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut zfs = ZilogFs::open(&cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
-            zfs.mkdir(&child_cl).map_err(|_| nfsstat3::NFS3ERR_IO)?;
-            Ok::<_, nfsstat3>(())
+        let dir_entry = tokio::task::spawn_blocking(move || {
+            Self::run_locked_write(&cfg, &cache, |zfs| {
+                zfs.mkdir(&child_cl).map_err(|_| nfsstat3::NFS3ERR_IO)
+            })
         })
         .await
         .map_err(|_| nfsstat3::NFS3ERR_IO)??;
@@ -726,8 +765,10 @@ impl NFSFileSystem for ZilogNfs {
             let mut guard = self.inodes.lock().unwrap();
             guard.get_or_alloc(&child, true)
         };
-        let fattr = self.attr_for_path(&child, fid).await?;
-        Ok((fid, fattr))
+        Ok((
+            fid,
+            Self::make_attr(fid, true, 4096, dir_entry.uid, dir_entry.gid, dir_entry.mode),
+        ))
     }
 
     async fn remove(
@@ -752,25 +793,27 @@ impl NFSFileSystem for ZilogNfs {
         }
 
         let cfg = self.config_path.clone();
+        let cache = self.read_cache.clone();
         let child_cl = child.clone();
         let had_stage = removed_stage.is_some();
         tokio::task::spawn_blocking(move || {
-            let mut zfs = ZilogFs::open(&cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
-            if zfs.get_entry(&child_cl).is_ok() {
-                zfs.delete(&child_cl).map_err(|e| match e {
-                    ZilogError::FileNotFound(_) => nfsstat3::NFS3ERR_NOENT,
-                    ZilogError::PermissionDenied(_) => nfsstat3::NFS3ERR_ACCES,
-                    _ => nfsstat3::NFS3ERR_IO,
-                })?;
-            } else if !had_stage {
-                zfs.rmdir(&child_cl).map_err(|e| match e {
-                    ZilogError::FileNotFound(_) => nfsstat3::NFS3ERR_NOENT,
-                    ZilogError::InvalidPath(_) => nfsstat3::NFS3ERR_NOTEMPTY,
-                    ZilogError::PermissionDenied(_) => nfsstat3::NFS3ERR_ACCES,
-                    _ => nfsstat3::NFS3ERR_IO,
-                })?;
-            }
-            Ok::<_, nfsstat3>(())
+            Self::run_locked_write(&cfg, &cache, |zfs| {
+                if zfs.get_entry(&child_cl).is_ok() {
+                    zfs.delete(&child_cl).map_err(|e| match e {
+                        ZilogError::FileNotFound(_) => nfsstat3::NFS3ERR_NOENT,
+                        ZilogError::PermissionDenied(_) => nfsstat3::NFS3ERR_ACCES,
+                        _ => nfsstat3::NFS3ERR_IO,
+                    })?;
+                } else if !had_stage {
+                    zfs.rmdir(&child_cl).map_err(|e| match e {
+                        ZilogError::FileNotFound(_) => nfsstat3::NFS3ERR_NOENT,
+                        ZilogError::InvalidPath(_) => nfsstat3::NFS3ERR_NOTEMPTY,
+                        ZilogError::PermissionDenied(_) => nfsstat3::NFS3ERR_ACCES,
+                        _ => nfsstat3::NFS3ERR_IO,
+                    })?;
+                }
+                Ok(())
+            })
         })
         .await
         .map_err(|_| nfsstat3::NFS3ERR_IO)??;
@@ -807,7 +850,7 @@ impl NFSFileSystem for ZilogNfs {
 
         let staged_src = self.staged.lock().unwrap().remove(&src);
         let cfg = self.config_path.clone();
-        let write_cache = self.write_cache.clone();
+        let write_cache = self.read_cache.clone();
         let src_cl = src.clone();
         let dst_cl = dst.clone();
         tokio::task::spawn_blocking(move || {
@@ -855,104 +898,153 @@ impl NFSFileSystem for ZilogNfs {
         };
 
         let staged_snapshot: HashMap<String, StagedFile> = self.staged.lock().unwrap().clone();
-        let prefix_cl = prefix.clone();
-
-        let (child_dirs, mut child_files_map) = self
-            .with_readonly(move |zfs| {
-                let mut child_dirs = BTreeSet::new();
-                let mut child_files = HashMap::new();
-
-                for d in zfs.list_dirs_with_prefix(&prefix_cl) {
-                    if d.virtual_path.is_empty() {
-                        continue;
-                    }
-                    let rel = if prefix_cl.is_empty() {
-                        d.virtual_path.as_str()
-                    } else if let Some(rest) = d.virtual_path.strip_prefix(&prefix_cl) {
-                        rest
-                    } else {
-                        continue;
-                    };
-                    let first = rel.split('/').next().unwrap_or("");
-                    if !first.is_empty() {
-                        child_dirs.insert((first.to_string(), d.uid, d.gid, d.mode));
-                    }
-                }
-
-                for f in zfs.list_files_with_prefix(&prefix_cl) {
-                    let rel = if prefix_cl.is_empty() {
-                        f.virtual_path.as_str()
-                    } else if let Some(rest) = f.virtual_path.strip_prefix(&prefix_cl) {
-                        rest
-                    } else {
-                        continue;
-                    };
-                    if let Some((sub, _)) = rel.split_once('/') {
-                        let full_dir = if prefix_cl.is_empty() {
-                            sub.to_string()
-                        } else {
-                            format!("{prefix_cl}{sub}")
-                        };
-                        let dm = zfs.get_dir_entry(&full_dir);
-                        child_dirs.insert((sub.to_string(), dm.uid, dm.gid, dm.mode));
-                    } else {
-                        child_files.insert(rel.to_string(), (f.size, f.uid, f.gid, f.mode));
-                    }
-                }
-
-                Ok((child_dirs, child_files))
-            })
-            .await?;
-
-        for (vpath, s) in staged_snapshot {
+        let has_staged_here = staged_snapshot.keys().any(|vpath| {
             let rel = if prefix.is_empty() {
                 vpath.as_str()
             } else if let Some(rest) = vpath.strip_prefix(&prefix) {
                 rest
             } else {
-                continue;
+                return false;
             };
-            if !rel.contains('/') && !rel.is_empty() {
-                child_files_map.insert(rel.to_string(), (s.size, s.uid, s.gid, s.mode));
-            }
-        }
+            !rel.contains('/') && !rel.is_empty()
+        });
 
-        let mut all_entries = Vec::new();
-        {
-            let mut guard = self.inodes.lock().unwrap();
-            let mut seen_dirs = BTreeSet::new();
-            for (dname, uid, gid, mode) in child_dirs {
-                if !seen_dirs.insert(dname.clone()) {
+        let cur_ver = self
+            .with_readonly(|zfs| Ok(zfs.metadata_version()))
+            .await?;
+
+        let cached_entries = if !has_staged_here {
+            let guard = self.dir_cache.lock().unwrap();
+            if guard.0 == cur_ver {
+                guard.1.get(&dir_path).cloned()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let all_entries: Arc<Vec<CachedDirEntry>> = if let Some(entries) = cached_entries {
+            entries
+        } else {
+            let prefix_cl = prefix.clone();
+            let (child_dirs, mut child_files_map) = self
+                .with_readonly(move |zfs| {
+                    let mut child_dirs = BTreeSet::new();
+                    let mut seen_sub = std::collections::HashSet::new();
+                    let mut child_files = HashMap::new();
+
+                    for d in zfs.list_dirs_with_prefix(&prefix_cl) {
+                        if d.virtual_path.is_empty() {
+                            continue;
+                        }
+                        let rel = if prefix_cl.is_empty() {
+                            d.virtual_path.as_str()
+                        } else if let Some(rest) = d.virtual_path.strip_prefix(&prefix_cl) {
+                            rest
+                        } else {
+                            continue;
+                        };
+                        let first = rel.split('/').next().unwrap_or("");
+                        if !first.is_empty() && seen_sub.insert(first.to_string()) {
+                            let full_dir = if prefix_cl.is_empty() {
+                                first.to_string()
+                            } else {
+                                format!("{prefix_cl}{first}")
+                            };
+                            let dm = zfs.get_dir_entry(&full_dir);
+                            child_dirs.insert((first.to_string(), dm.uid, dm.gid, dm.mode));
+                        }
+                    }
+
+                    for f in zfs.list_files_with_prefix(&prefix_cl) {
+                        let rel = if prefix_cl.is_empty() {
+                            f.virtual_path.as_str()
+                        } else if let Some(rest) = f.virtual_path.strip_prefix(&prefix_cl) {
+                            rest
+                        } else {
+                            continue;
+                        };
+                        if let Some((sub, _)) = rel.split_once('/') {
+                            if seen_sub.insert(sub.to_string()) {
+                                let full_dir = if prefix_cl.is_empty() {
+                                    sub.to_string()
+                                } else {
+                                    format!("{prefix_cl}{sub}")
+                                };
+                                let dm = zfs.get_dir_entry(&full_dir);
+                                child_dirs.insert((sub.to_string(), dm.uid, dm.gid, dm.mode));
+                            }
+                        } else {
+                            child_files.insert(rel.to_string(), (f.size, f.uid, f.gid, f.mode));
+                        }
+                    }
+
+                    Ok((child_dirs, child_files))
+                })
+                .await?;
+
+            for (vpath, s) in staged_snapshot {
+                let rel = if prefix.is_empty() {
+                    vpath.as_str()
+                } else if let Some(rest) = vpath.strip_prefix(&prefix) {
+                    rest
+                } else {
                     continue;
+                };
+                if !rel.contains('/') && !rel.is_empty() {
+                    child_files_map.insert(rel.to_string(), (s.size, s.uid, s.gid, s.mode));
                 }
-                let full = if prefix.is_empty() {
-                    dname.clone()
-                } else {
-                    format!("{prefix}{dname}")
-                };
-                let fid = guard.get_or_alloc(&full, true);
-                all_entries.push(NfsDirEntry {
-                    fileid: fid,
-                    name: dname.into_bytes().into(),
-                    attr: Self::make_attr(fid, true, 4096, uid, gid, mode),
-                });
             }
-            let mut sorted_files: Vec<_> = child_files_map.into_iter().collect();
-            sorted_files.sort_by(|a, b| a.0.cmp(&b.0));
-            for (fname, (sz, uid, gid, mode)) in sorted_files {
-                let full = if prefix.is_empty() {
-                    fname.clone()
-                } else {
-                    format!("{prefix}{fname}")
-                };
-                let fid = guard.get_or_alloc(&full, false);
-                all_entries.push(NfsDirEntry {
-                    fileid: fid,
-                    name: fname.into_bytes().into(),
-                    attr: Self::make_attr(fid, false, sz, uid, gid, mode),
-                });
+
+            let mut entries = Vec::with_capacity(child_dirs.len() + child_files_map.len());
+            {
+                let mut guard = self.inodes.lock().unwrap();
+                let mut seen_dirs = BTreeSet::new();
+                for (dname, uid, gid, mode) in child_dirs {
+                    if !seen_dirs.insert(dname.clone()) {
+                        continue;
+                    }
+                    let full = if prefix.is_empty() {
+                        dname.clone()
+                    } else {
+                        format!("{prefix}{dname}")
+                    };
+                    let fid = guard.get_or_alloc(&full, true);
+                    entries.push(CachedDirEntry {
+                        fileid: fid,
+                        name: dname.into_bytes(),
+                        attr: Self::make_attr(fid, true, 4096, uid, gid, mode),
+                    });
+                }
+                let mut sorted_files: Vec<_> = child_files_map.into_iter().collect();
+                sorted_files.sort_by(|a, b| a.0.cmp(&b.0));
+                for (fname, (sz, uid, gid, mode)) in sorted_files {
+                    let full = if prefix.is_empty() {
+                        fname.clone()
+                    } else {
+                        format!("{prefix}{fname}")
+                    };
+                    let fid = guard.get_or_alloc(&full, false);
+                    entries.push(CachedDirEntry {
+                        fileid: fid,
+                        name: fname.into_bytes(),
+                        attr: Self::make_attr(fid, false, sz, uid, gid, mode),
+                    });
+                }
             }
-        }
+
+            let arc_entries = Arc::new(entries);
+            if !has_staged_here {
+                let mut guard = self.dir_cache.lock().unwrap();
+                if guard.0 != cur_ver {
+                    guard.0 = cur_ver;
+                    guard.1.clear();
+                }
+                guard.1.insert(dir_path.clone(), Arc::clone(&arc_entries));
+            }
+            arc_entries
+        };
 
         let start_idx = if start_after == 0 {
             0
@@ -966,9 +1058,14 @@ impl NFSFileSystem for ZilogNfs {
 
         let end = start_idx + max_entries >= all_entries.len();
         let slice: Vec<NfsDirEntry> = all_entries
-            .into_iter()
+            .iter()
             .skip(start_idx)
             .take(max_entries)
+            .map(|e| NfsDirEntry {
+                fileid: e.fileid,
+                name: e.name.clone().into(),
+                attr: e.attr,
+            })
             .collect();
 
         Ok(ReadDirResult {

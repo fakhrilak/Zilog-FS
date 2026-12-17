@@ -16,7 +16,7 @@ pub use peer::{
 
 use crate::config::{DiskConfig, DiskState, ZilogConfig};
 use crate::error::Result;
-use crate::metadata::ClusterMetadata;
+use crate::metadata::{ClusterMetadata, MetadataEdit};
 use io::ensure_disk_for_config;
 use peer::{acquire_cluster_lock, enqueue_peer_sync, is_peer_in_backoff};
 use std::fs::{self, File};
@@ -200,11 +200,58 @@ impl ZilogFs {
                 &self.config.cluster_token,
             );
         } else if self.config.peers.iter().any(|p| !is_peer_in_backoff(p)) {
-            let master_path = ClusterMetadata::master_meta_path(&self.config_path);
-            if let Ok(db_bytes) = fs::read(&master_path) {
+            if let Ok(db_bytes) = self.metadata.encode_sqlite_bytes() {
                 self.sync_peers_with_bytes(&db_bytes);
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn save_dir_and_sync_peers(&mut self, dir_vpath: &str) -> Result<()> {
+        let Some(dir) = self.metadata.dirs.get(dir_vpath).cloned() else {
+            return self.save_and_sync_peers();
+        };
+        self.metadata.version += 1;
+        let edit = MetadataEdit::UpsertDir {
+            version: self.metadata.version,
+            dir,
+        };
+        self.metadata.append_edit_for_master(&self.config_path, &edit)?;
+        enqueue_peer_sync(
+            &self.config_path,
+            &self.config.peers,
+            &self.config.cluster_token,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn save_rename_and_sync_peers(&mut self, src: &str, dst: &str) -> Result<()> {
+        let mut touched_dirs = Vec::new();
+        let mut cur = Path::new(dst).parent();
+        while let Some(p) = cur {
+            let s = p.to_string_lossy();
+            if s.is_empty() {
+                break;
+            }
+            if let Some(d) = self.metadata.dirs.get(s.as_ref()) {
+                touched_dirs.push(d.clone());
+            }
+            cur = p.parent();
+        }
+        self.metadata.version += 1;
+        let edit = MetadataEdit::RenameFile {
+            version: self.metadata.version,
+            src: src.to_string(),
+            dst: dst.to_string(),
+            touched_dirs,
+            allocators: self.metadata.allocators.clone(),
+        };
+        self.metadata.append_edit_for_master(&self.config_path, &edit)?;
+        enqueue_peer_sync(
+            &self.config_path,
+            &self.config.peers,
+            &self.config.cluster_token,
+        );
         Ok(())
     }
 

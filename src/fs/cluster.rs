@@ -10,6 +10,42 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 impl ZilogFs {
+    /// Returns true if any non-empty file has at least 1 active replica but fewer than target replication.
+    pub fn has_repairable_under_replicated(&self) -> bool {
+        let active_set: HashSet<&str> = self
+            .config
+            .active_disks()
+            .into_iter()
+            .map(|d| d.id.as_str())
+            .collect();
+        let target = self.config.replication_factor.min(active_set.len());
+        if target <= 1 {
+            return false;
+        }
+        self.metadata.files.values().any(|entry| {
+            if entry.size == 0 {
+                return false;
+            }
+            if entry.chunks.is_empty() {
+                let n = entry
+                    .replica_blocks
+                    .keys()
+                    .filter(|id| active_set.contains(id.as_str()))
+                    .count();
+                n >= 1 && n < target
+            } else {
+                entry.chunks.iter().any(|c| {
+                    let n = c
+                        .replica_blocks
+                        .keys()
+                        .filter(|id| active_set.contains(id.as_str()))
+                        .count();
+                    n >= 1 && n < target
+                })
+            }
+        })
+    }
+
     /// Returns a snapshot of cluster status and replication health.
     pub fn status(&self) -> ClusterStatus {
         let active_disks: Vec<DiskConfig> = self
@@ -51,6 +87,9 @@ impl ZilogFs {
             .files
             .values()
             .filter(|entry| {
+                if entry.size == 0 {
+                    return false;
+                }
                 let is_healthy_map = |rep_map: &BTreeMap<String, Vec<u64>>| {
                     let healthy_count = rep_map
                         .iter()
@@ -365,6 +404,15 @@ impl ZilogFs {
     /// Repairs under-replicated files, evicts disks offline >= `offline_grace_secs`,
     /// and removes stale/corrupt block pointers across all active disks.
     pub fn sync(&mut self) -> Result<SyncReport> {
+        self.sync_internal(false)
+    }
+
+    /// Fast background scrub: only checks and repairs files currently below target replication.
+    pub fn sync_under_replicated(&mut self) -> Result<SyncReport> {
+        self.sync_internal(true)
+    }
+
+    fn sync_internal(&mut self, only_under_replicated: bool) -> Result<SyncReport> {
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -429,10 +477,35 @@ impl ZilogFs {
         let mut under_replicated_remaining = 0usize;
         let mut unrecoverable_files = Vec::new();
 
+        let active_set: HashSet<String> = active_ids.iter().cloned().collect();
         let vpaths: Vec<String> = self.metadata.files.keys().cloned().collect();
         for vpath in vpaths {
-            files_checked += 1;
             let mut entry = self.metadata.files.get(&vpath).unwrap().clone();
+            if entry.size == 0 {
+                continue;
+            }
+            if only_under_replicated {
+                let is_ok = if entry.chunks.is_empty() {
+                    entry
+                        .replica_blocks
+                        .keys()
+                        .filter(|id| active_set.contains(*id))
+                        .count()
+                        >= target_count
+                } else {
+                    entry.chunks.iter().all(|c| {
+                        c.replica_blocks
+                            .keys()
+                            .filter(|id| active_set.contains(*id))
+                            .count()
+                            >= target_count
+                    })
+                };
+                if is_ok {
+                    continue;
+                }
+            }
+            files_checked += 1;
 
             if entry.chunks.is_empty() {
                 let (created, synced, under, unrec) = self.sync_replica_map(
@@ -487,15 +560,19 @@ impl ZilogFs {
             }
         }
 
-        self.reclaim_orphan_blocks();
-        self.compact_all_active_disks();
-        self.save_and_sync_peers()?;
+        if !only_under_replicated || replicas_created > 0 || bytes_synced > 0 {
+            self.reclaim_orphan_blocks();
+            self.compact_all_active_disks();
+            self.save_and_sync_peers()?;
+        }
 
-        log_events.push(format!(
-            "SUMMARY files_checked={files_checked} replicas_created={replicas_created} bytes_synced={bytes_synced} under_replicated={under_replicated_remaining} unrecoverable={}",
-            unrecoverable_files.len()
-        ));
-        let _ = append_sync_log(&self.config_path, "SYNC", &log_events);
+        if !only_under_replicated || files_checked > 0 {
+            log_events.push(format!(
+                "SUMMARY files_checked={files_checked} replicas_created={replicas_created} bytes_synced={bytes_synced} under_replicated={under_replicated_remaining} unrecoverable={}",
+                unrecoverable_files.len()
+            ));
+            let _ = append_sync_log(&self.config_path, "SYNC", &log_events);
+        }
 
         Ok(SyncReport {
             files_checked,

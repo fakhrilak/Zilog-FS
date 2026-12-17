@@ -15,9 +15,12 @@ serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
 tiny_http = "0.12"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "io-util", "time"] }
 toml = "0.8"
 ureq = "2"
 
 [dev-dependencies]
 tempfile = "3"
+
+[patch.crates-io]
+nfsserve = { path = "vendor/nfsserve" }

@@ -9,6 +9,34 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const WORKER_HEALTH_TTL: Duration = Duration::from_secs(5);
+static WORKER_HEALTH_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Option<u64>)>>> =
+    OnceLock::new();
+
+fn cached_remote_health(ep: &str) -> Option<Option<u64>> {
+    let cache = WORKER_HEALTH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    {
+        let guard = cache.lock().unwrap();
+        if let Some(&(ts, avail)) = guard.get(ep)
+            && now.duration_since(ts) < WORKER_HEALTH_TTL
+        {
+            return Some(avail);
+        }
+    }
+    if let Ok(st) = crate::worker::remote_health(ep) {
+        let mut guard = cache.lock().unwrap();
+        guard.insert(ep.to_string(), (now, st.fs_avail));
+        Some(st.fs_avail)
+    } else {
+        let mut guard = cache.lock().unwrap();
+        guard.remove(ep);
+        None
+    }
+}
 
 impl ZilogFs {
     /// Writes or overwrites a file as fixed-size blocks in `zilog.blk`,
@@ -151,9 +179,7 @@ impl ZilogFs {
                 .map(|d| {
                     s.spawn(move || {
                         if let Some(ep) = d.endpoint() {
-                            crate::worker::remote_health(ep)
-                                .ok()
-                                .map(|st| (d.id, st.fs_avail))
+                            cached_remote_health(ep).map(|avail| (d.id, avail))
                         } else if ensure_disk_layout(&d.path).is_ok() {
                             let (_, avail) = stat_fs_bytes(&d.path);
                             Some((d.id, avail))
@@ -431,6 +457,9 @@ impl ZilogFs {
             .get(&vpath)
             .ok_or_else(|| ZilogError::FileNotFound(vpath.clone()))?;
         check_posix_perm(entry.uid, entry.gid, entry.mode, false, &vpath)?;
+        if entry.size == 0 {
+            return Ok(Vec::new());
+        }
 
         self.read_verified_from_replicas(entry, None)
     }
@@ -444,6 +473,9 @@ impl ZilogFs {
             .get(&vpath)
             .ok_or_else(|| ZilogError::FileNotFound(vpath.clone()))?;
         check_posix_perm(entry.uid, entry.gid, entry.mode, false, &vpath)?;
+        if entry.size == 0 {
+            return Ok(0);
+        }
 
         if entry.chunks.is_empty() {
             return self.stream_replica_map_to_writer(
@@ -768,6 +800,59 @@ pub(crate) fn ensure_disk_layout(disk_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Coalesces contiguous `block_ids` into large sequential writes instead of 4KB per-block syscalls.
+pub(crate) fn write_contiguous_blocks(
+    file: &mut File,
+    block_ids: &[u64],
+    data: &[u8],
+    block_size: usize,
+) -> std::io::Result<()> {
+    let mut i = 0;
+    let mut pad_buf = vec![0u8; block_size];
+    while i < block_ids.len() {
+        let start_blk = block_ids[i];
+        let mut run_len = 1usize;
+        while i + run_len < block_ids.len()
+            && block_ids[i + run_len] == start_blk + run_len as u64
+        {
+            run_len += 1;
+        }
+
+        let offset = start_blk * block_size as u64;
+        file.seek(SeekFrom::Start(offset))?;
+
+        let data_start = i * block_size;
+        let full_blocks_end = (i + run_len) * block_size;
+        if full_blocks_end <= data.len() {
+            file.write_all(&data[data_start..full_blocks_end])?;
+        } else {
+            let full_end_idx = if data.len() > data_start {
+                ((data.len() - data_start) / block_size) * block_size + data_start
+            } else {
+                data_start
+            };
+            if full_end_idx > data_start {
+                file.write_all(&data[data_start..full_end_idx])?;
+            }
+            let written_blocks = (full_end_idx - data_start) / block_size;
+            for b in written_blocks..run_len {
+                let b_start = (i + b) * block_size;
+                let b_end = (b_start + block_size).min(data.len());
+                let slice = if b_start < data.len() {
+                    &data[b_start..b_end]
+                } else {
+                    &[]
+                };
+                pad_buf.fill(0);
+                pad_buf[..slice.len()].copy_from_slice(slice);
+                file.write_all(&pad_buf)?;
+            }
+        }
+        i += run_len;
+    }
+    Ok(())
+}
+
 pub(crate) fn write_blocks_to_disk(
     disk_path: &Path,
     block_ids: &[u64],
@@ -782,20 +867,12 @@ pub(crate) fn write_blocks_to_disk(
         .write(true)
         .open(&blk_path)?;
 
-    let mut buf = vec![0u8; block_size];
-    for (idx, &block_id) in block_ids.iter().enumerate() {
-        let start = idx * block_size;
-        let end = (start + block_size).min(data.len());
-        let slice = &data[start..end];
-
-        buf.fill(0);
-        buf[..slice.len()].copy_from_slice(slice);
-
-        let offset = block_id * block_size as u64;
-        file.seek(SeekFrom::Start(offset))?;
-        file.write_all(&buf)?;
+    write_contiguous_blocks(&mut file, block_ids, data, block_size)?;
+    if data.len() >= 16 * 1024 * 1024 {
+        file.sync_data()?;
+    } else {
+        file.flush()?;
     }
-    file.sync_data()?;
     Ok(())
 }
 

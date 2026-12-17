@@ -50,11 +50,16 @@ fn peer_sync_queue() -> &'static (Mutex<PendingPeerSyncMap>, Condvar) {
         std::thread::spawn(|| {
             let (lock, cvar) = peer_sync_queue();
             loop {
-                let batch: PendingPeerSyncMap = {
+                {
                     let mut guard = lock.lock().unwrap();
                     while guard.is_empty() {
                         guard = cvar.wait(guard).unwrap();
                     }
+                }
+                // Coalesce rapid bursts (e.g. rsync / bulk uploads) into one snapshot push every 5s.
+                std::thread::sleep(Duration::from_secs(5));
+                let batch: PendingPeerSyncMap = {
+                    let mut guard = lock.lock().unwrap();
                     std::mem::take(&mut *guard)
                 };
                 for (config_path, (peers, token)) in batch {
@@ -66,8 +71,20 @@ fn peer_sync_queue() -> &'static (Mutex<PendingPeerSyncMap>, Condvar) {
                         continue;
                     }
                     let master_path = ClusterMetadata::master_meta_path(&config_path);
-                    let Ok(db_bytes) = fs::read(&master_path) else {
-                        continue;
+                    let edits_path = ClusterMetadata::edits_path(&config_path);
+                    let db_bytes = if edits_path.exists() {
+                        let Ok(meta) = ClusterMetadata::load_for_master(&config_path, &[]) else {
+                            continue;
+                        };
+                        let Ok(bytes) = meta.encode_sqlite_bytes() else {
+                            continue;
+                        };
+                        bytes
+                    } else {
+                        let Ok(bytes) = fs::read(&master_path) else {
+                            continue;
+                        };
+                        bytes
                     };
                     let cfg_toml = fs::read_to_string(&config_path).unwrap_or_default();
                     for peer in active_peers {
@@ -145,6 +162,7 @@ impl ZilogFs {
         let tmp_path = master_path.with_extension("meta.tmp");
         fs::write(&tmp_path, db_bytes)?;
         fs::rename(&tmp_path, &master_path)?;
+        let _ = fs::remove_file(ClusterMetadata::edits_path(&self.config_path));
         Ok(true)
     }
 

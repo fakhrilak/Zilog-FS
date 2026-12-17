@@ -3,7 +3,8 @@ use crate::error::Result;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 const META_FILE: &str = "zilog.meta";
@@ -141,107 +142,209 @@ pub struct ClusterMetadata {
     pub disk_offline_since: BTreeMap<String, u64>,
 }
 
+const EDIT_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Append-only metadata mutation record (HDFS NameNode `edits` log style).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum MetadataEdit {
+    UpsertFile {
+        version: u64,
+        entry: FileEntry,
+        touched_dirs: Vec<DirEntry>,
+        allocators: BTreeMap<String, DiskAllocator>,
+    },
+    DeleteFile {
+        version: u64,
+        virtual_path: String,
+        allocators: BTreeMap<String, DiskAllocator>,
+    },
+    UpsertDir {
+        version: u64,
+        dir: DirEntry,
+    },
+    DeleteDir {
+        version: u64,
+        virtual_path: String,
+    },
+    RenameFile {
+        version: u64,
+        src: String,
+        dst: String,
+        touched_dirs: Vec<DirEntry>,
+        allocators: BTreeMap<String, DiskAllocator>,
+    },
+}
+
 impl ClusterMetadata {
     /// Returns the metadata file path on a specific disk.
     pub fn meta_path(disk_path: &Path) -> PathBuf {
         disk_path.join(META_FILE)
     }
 
-    /// Returns the Master-local metadata file path (`<config>.meta`).
+    /// Returns the Master-local metadata `fsimage` path (`<config>.meta`).
     pub fn master_meta_path(config_path: &Path) -> PathBuf {
         config_path.with_extension("meta")
     }
 
-    /// Loads metadata from the Master's local SQLite file (auto-migrating from legacy disk `zilog.meta` if needed).
+    /// Returns the Master-local append-only `edits` log path (`<config>.edits`).
+    pub fn edits_path(config_path: &Path) -> PathBuf {
+        config_path.with_extension("edits")
+    }
+
+    /// Loads metadata from the Master's `fsimage` (`<config>.meta`) and replays any `<config>.edits`.
     pub fn load_for_master(config_path: &Path, active_disks: &[&DiskConfig]) -> Result<Self> {
         let master_path = Self::master_meta_path(config_path);
-        if master_path.exists() {
+        let mut meta = if master_path.exists() {
             let mut first = [0u8; 1];
             let n = fs::File::open(&master_path)
                 .and_then(|mut f| std::io::Read::read(&mut f, &mut first))
                 .unwrap_or(0);
             if n == 0 || first[0] == b'{' {
                 let bytes = fs::read(&master_path)?;
-                return Self::decode_bytes(&bytes);
+                Self::decode_bytes(&bytes)?
+            } else {
+                Self::load_sqlite_file(&master_path)?
             }
-            return Self::load_sqlite_file(&master_path);
-        }
-        // Fallback: migrate once from legacy per-disk `zilog.meta` if present.
-        Self::load_from_disks(active_disks)
+        } else {
+            Self::load_from_disks(active_disks)?
+        };
+        meta.replay_edits(config_path)?;
+        Ok(meta)
     }
 
-    /// Incrementally upserts a single file, its parent dirs, and allocators into `<config>.meta` in O(1) time.
-    /// Falls back to a full `save_for_master` if `<config>.meta` does not exist yet or is legacy JSON.
+    fn replay_edits(&mut self, config_path: &Path) -> Result<()> {
+        let edits_path = Self::edits_path(config_path);
+        if !edits_path.exists() {
+            return Ok(());
+        }
+        let file = fs::File::open(&edits_path)?;
+        let reader = BufReader::new(file);
+        for line in reader.lines() {
+            let line = line?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(edit) = serde_json::from_str::<MetadataEdit>(trimmed) else {
+                continue;
+            };
+            match edit {
+                MetadataEdit::UpsertFile {
+                    version,
+                    entry,
+                    touched_dirs,
+                    allocators,
+                } => {
+                    if version <= self.version {
+                        continue;
+                    }
+                    self.version = version;
+                    for d in touched_dirs {
+                        self.dirs.entry(d.virtual_path.clone()).or_insert(d);
+                    }
+                    self.files.insert(entry.virtual_path.clone(), entry);
+                    self.allocators = allocators;
+                }
+                MetadataEdit::DeleteFile {
+                    version,
+                    virtual_path,
+                    allocators,
+                } => {
+                    if version <= self.version {
+                        continue;
+                    }
+                    self.version = version;
+                    self.files.remove(&virtual_path);
+                    self.allocators = allocators;
+                }
+                MetadataEdit::UpsertDir { version, dir } => {
+                    if version <= self.version {
+                        continue;
+                    }
+                    self.version = version;
+                    self.dirs.insert(dir.virtual_path.clone(), dir);
+                }
+                MetadataEdit::DeleteDir {
+                    version,
+                    virtual_path,
+                } => {
+                    if version <= self.version {
+                        continue;
+                    }
+                    self.version = version;
+                    self.dirs.remove(&virtual_path);
+                }
+                MetadataEdit::RenameFile {
+                    version,
+                    src,
+                    dst,
+                    touched_dirs,
+                    allocators,
+                } => {
+                    if version <= self.version {
+                        continue;
+                    }
+                    self.version = version;
+                    for d in touched_dirs {
+                        self.dirs.entry(d.virtual_path.clone()).or_insert(d);
+                    }
+                    if let Some(mut entry) = self.files.remove(&src) {
+                        entry.virtual_path = dst.clone();
+                        self.files.insert(dst, entry);
+                    }
+                    self.allocators = allocators;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends a single edit record to `<config>.edits` in O(1) time (HDFS NameNode style),
+    /// auto-checkpointing to `<config>.meta` when the edits log exceeds `EDIT_CHECKPOINT_BYTES`.
+    pub fn append_edit_for_master(&mut self, config_path: &Path, edit: &MetadataEdit) -> Result<()> {
+        let master_path = Self::master_meta_path(config_path);
+        if !master_path.exists() {
+            self.save_for_master(config_path)?;
+            return Ok(());
+        }
+        let edits_path = Self::edits_path(config_path);
+        if let Some(parent) = edits_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut line = serde_json::to_string(edit)?;
+        line.push('\n');
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&edits_path)?;
+            f.write_all(line.as_bytes())?;
+            f.flush()?;
+        }
+        if fs::metadata(&edits_path).is_ok_and(|m| m.len() >= EDIT_CHECKPOINT_BYTES) {
+            self.save_for_master(config_path)?;
+        }
+        Ok(())
+    }
+
+    /// Incrementally records a single file upsert via the append-only `<config>.edits` log.
     pub fn save_file_upsert_for_master(
         &mut self,
         config_path: &Path,
         entry: &FileEntry,
         touched_dirs: &[DirEntry],
     ) -> Result<()> {
-        let master_path = Self::master_meta_path(config_path);
-        let is_sqlite = master_path.exists() && {
-            let mut first = [0u8; 1];
-            let n = fs::File::open(&master_path)
-                .and_then(|mut f| std::io::Read::read(&mut f, &mut first))
-                .unwrap_or(0);
-            n > 0 && first[0] != b'{'
-        };
-        if !is_sqlite {
-            self.save_for_master(config_path)?;
-            return Ok(());
-        }
-
-        let mut conn = Connection::open(&master_path)?;
-        // Ensure `chunks_json` column exists on older SQLite files before incremental upsert.
-        if conn.prepare("SELECT chunks_json FROM files LIMIT 0").is_err() {
-            self.save_for_master(config_path)?;
-            return Ok(());
-        }
-
         self.version += 1;
-        conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL;")?;
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT OR REPLACE INTO cluster_info (id, version) VALUES (1, ?1)",
-            params![self.version as i64],
-        )?;
-        {
-            let rep_json = serde_json::to_string(&entry.replica_blocks)?;
-            let chunks_json = serde_json::to_string(&entry.chunks)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO files (virtual_path, size, sha256, version, uid, gid, mode, replica_blocks_json, chunks_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    entry.virtual_path,
-                    entry.size as i64,
-                    entry.sha256,
-                    entry.version as i64,
-                    entry.uid,
-                    entry.gid,
-                    entry.mode,
-                    rep_json,
-                    chunks_json,
-                ],
-            )?;
-        }
-        if !touched_dirs.is_empty() {
-            let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO dirs (virtual_path, uid, gid, mode) VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for d in touched_dirs {
-                stmt.execute(params![d.virtual_path, d.uid, d.gid, d.mode])?;
-            }
-        }
-        {
-            let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO allocators (disk_id, next_block, free_blocks_json) VALUES (?1, ?2, ?3)",
-            )?;
-            for (disk_id, alloc) in &self.allocators {
-                let free_json = serde_json::to_string(&alloc.free_blocks)?;
-                stmt.execute(params![disk_id, alloc.next_block as i64, free_json])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
+        let edit = MetadataEdit::UpsertFile {
+            version: self.version,
+            entry: entry.clone(),
+            touched_dirs: touched_dirs.to_vec(),
+            allocators: self.allocators.clone(),
+        };
+        self.append_edit_for_master(config_path, &edit)
     }
 
     /// Saves metadata locally on the Master (`<config>.meta`) without pushing full DB to workers.
@@ -257,6 +360,7 @@ impl ClusterMetadata {
         let tmp_path = master_path.with_extension("meta.tmp");
         fs::write(&tmp_path, &db_bytes)?;
         fs::rename(&tmp_path, &master_path)?;
+        let _ = fs::remove_file(Self::edits_path(config_path));
         Ok(db_bytes)
     }
 

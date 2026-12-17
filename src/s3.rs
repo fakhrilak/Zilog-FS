@@ -46,9 +46,13 @@ pub fn serve_master(
         let bg_cfg = Arc::clone(&cfg_path);
         thread::spawn(move || loop {
             thread::sleep(Duration::from_secs(scrub_interval_secs));
-            if let Ok(mut zfs) = ZilogFs::open(bg_cfg.as_path()) {
+            let needs_sync = match ZilogFs::open_readonly(bg_cfg.as_path()) {
+                Ok(zfs) => zfs.has_repairable_under_replicated(),
+                Err(_) => false,
+            };
+            if needs_sync && let Ok(mut zfs) = ZilogFs::open(bg_cfg.as_path()) {
                 let _ = zfs.pull_from_peers();
-                let _ = zfs.sync();
+                let _ = zfs.sync_under_replicated();
             }
         });
     }
@@ -238,13 +242,13 @@ fn run_vip_ha_loop(vip: &str, iface: &str, priority: u32, peers: &[String]) {
     }
 
     let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_millis(400))
-        .timeout(Duration::from_millis(600))
+        .timeout_connect(Duration::from_millis(500))
+        .timeout(Duration::from_millis(1000))
         .build();
 
     loop {
         let any_peer_up = peers.iter().any(|p| {
-            let url = format!("{}/cluster/status", p.trim_end_matches('/'));
+            let url = format!("{}/cluster/ping", p.trim_end_matches('/'));
             agent.get(&url).call().is_ok()
         });
         if any_peer_up {
@@ -252,7 +256,7 @@ fn run_vip_ha_loop(vip: &str, iface: &str, priority: u32, peers: &[String]) {
             set_vip(false, &mut holding);
         } else {
             miss_count = miss_count.saturating_add(1);
-            if miss_count >= 2 {
+            if miss_count >= 3 {
                 set_vip(true, &mut holding);
             }
         }
@@ -279,6 +283,9 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                 .map(|h| h.value.as_str().to_string());
 
             let resp = match (method, path) {
+            (Method::Get, "/cluster/ping") => {
+                Response::from_data(b"pong\n".to_vec()).with_status_code(StatusCode(200))
+            }
             (Method::Post, "/cluster/join") => {
                 let mut body = String::new();
                 if let Err(e) = req.as_reader().read_to_string(&mut body) {

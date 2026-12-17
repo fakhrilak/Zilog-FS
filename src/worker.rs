@@ -348,25 +348,15 @@ fn handle_write_blocks(
         }
     };
 
-    let mut buf = vec![0u8; block_size];
-    for (idx, &block_id) in ids.iter().enumerate() {
-        let start = idx * block_size;
-        let end = (start + block_size).min(data.len());
-        let slice = if start < data.len() {
-            &data[start..end]
-        } else {
-            &[]
-        };
-        buf.fill(0);
-        buf[..slice.len()].copy_from_slice(slice);
-
-        let offset = block_id * block_size as u64;
-        if let Err(e) = file.seek(SeekFrom::Start(offset)).and_then(|_| file.write_all(&buf)) {
-            return Response::from_data(format!("Write error: {e}").into_bytes())
-                .with_status_code(StatusCode(500));
-        }
+    if let Err(e) = crate::fs::io::write_contiguous_blocks(&mut file, &ids, &data, block_size) {
+        return Response::from_data(format!("Write error: {e}").into_bytes())
+            .with_status_code(StatusCode(500));
     }
-    let _ = file.sync_data();
+    if data.len() >= 16 * 1024 * 1024 {
+        let _ = file.sync_data();
+    } else {
+        let _ = file.flush();
+    }
     Response::from_data(b"OK".to_vec()).with_status_code(StatusCode(200))
 }
 

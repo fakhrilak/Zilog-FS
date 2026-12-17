@@ -166,7 +166,8 @@ impl ZilogFs {
             })
             .clone();
 
-        self.save_and_sync_peers()?;
+        let vpath_key = dir.virtual_path.clone();
+        self.save_dir_and_sync_peers(&vpath_key)?;
         Ok(dir)
     }
 
@@ -199,12 +200,11 @@ impl ZilogFs {
         if let Some(mut entry) = self.metadata.files.remove(&src) {
             if let Some(old_dst) = self.metadata.files.remove(&dst) {
                 self.free_entry_blocks(&old_dst);
-                self.reclaim_orphan_blocks();
             }
             entry.virtual_path = dst.clone();
             self.ensure_parent_dirs(&dst);
-            self.metadata.files.insert(dst, entry);
-            self.save_and_sync_peers()?;
+            self.metadata.files.insert(dst.clone(), entry);
+            self.save_rename_and_sync_peers(&src, &dst)?;
             return Ok(());
         }
 
@@ -284,24 +284,40 @@ impl ZilogFs {
                 .dirs
                 .entry(String::new())
                 .or_insert_with(|| DirEntry::with_defaults(String::new()));
-            if let Some(u) = uid {
+            let mut changed = false;
+            if let Some(u) = uid
+                && dir.uid != u
+            {
                 dir.uid = u;
+                changed = true;
             }
-            if let Some(g) = gid {
+            if let Some(g) = gid
+                && dir.gid != g
+            {
                 dir.gid = g;
+                changed = true;
             }
             let out = dir.clone();
-            self.save_and_sync_peers()?;
+            if changed {
+                self.save_dir_and_sync_peers("")?;
+            }
             return Ok(out);
         }
 
         let vpath = normalize_virtual_path(virtual_path)?;
         if let Some(entry) = self.metadata.files.get_mut(&vpath) {
-            if let Some(u) = uid {
+            let mut changed = false;
+            if let Some(u) = uid
+                && entry.uid != u
+            {
                 entry.uid = u;
+                changed = true;
             }
-            if let Some(g) = gid {
+            if let Some(g) = gid
+                && entry.gid != g
+            {
                 entry.gid = g;
+                changed = true;
             }
             let out = DirEntry {
                 virtual_path: entry.virtual_path.clone(),
@@ -309,7 +325,9 @@ impl ZilogFs {
                 gid: entry.gid,
                 mode: entry.mode,
             };
-            self.save_and_sync_peers()?;
+            if changed {
+                self.save_file_and_sync_peers(&vpath, true)?;
+            }
             return Ok(out);
         }
 
@@ -318,15 +336,24 @@ impl ZilogFs {
                 .metadata
                 .dirs
                 .entry(vpath.clone())
-                .or_insert_with(|| DirEntry::with_defaults(vpath));
-            if let Some(u) = uid {
+                .or_insert_with(|| DirEntry::with_defaults(vpath.clone()));
+            let mut changed = false;
+            if let Some(u) = uid
+                && dir.uid != u
+            {
                 dir.uid = u;
+                changed = true;
             }
-            if let Some(g) = gid {
+            if let Some(g) = gid
+                && dir.gid != g
+            {
                 dir.gid = g;
+                changed = true;
             }
             let out = dir.clone();
-            self.save_and_sync_peers()?;
+            if changed {
+                self.save_dir_and_sync_peers(&vpath)?;
+            }
             return Ok(out);
         }
 
@@ -335,6 +362,7 @@ impl ZilogFs {
 
     /// Updates POSIX mode bits on a file or directory (including `/`).
     pub fn chmod(&mut self, virtual_path: &str, mode: u32) -> Result<DirEntry> {
+        let masked = mode & 0o7777;
         let trimmed = virtual_path.trim_matches('/');
         if trimmed.is_empty() {
             let dir = self
@@ -342,22 +370,28 @@ impl ZilogFs {
                 .dirs
                 .entry(String::new())
                 .or_insert_with(|| DirEntry::with_defaults(String::new()));
-            dir.mode = mode & 0o7777;
+            let changed = dir.mode != masked;
+            dir.mode = masked;
             let out = dir.clone();
-            self.save_and_sync_peers()?;
+            if changed {
+                self.save_dir_and_sync_peers("")?;
+            }
             return Ok(out);
         }
 
         let vpath = normalize_virtual_path(virtual_path)?;
         if let Some(entry) = self.metadata.files.get_mut(&vpath) {
-            entry.mode = mode & 0o7777;
+            let changed = entry.mode != masked;
+            entry.mode = masked;
             let out = DirEntry {
                 virtual_path: entry.virtual_path.clone(),
                 uid: entry.uid,
                 gid: entry.gid,
                 mode: entry.mode,
             };
-            self.save_and_sync_peers()?;
+            if changed {
+                self.save_file_and_sync_peers(&vpath, true)?;
+            }
             return Ok(out);
         }
 
@@ -366,10 +400,13 @@ impl ZilogFs {
                 .metadata
                 .dirs
                 .entry(vpath.clone())
-                .or_insert_with(|| DirEntry::with_defaults(vpath));
-            dir.mode = mode & 0o7777;
+                .or_insert_with(|| DirEntry::with_defaults(vpath.clone()));
+            let changed = dir.mode != masked;
+            dir.mode = masked;
             let out = dir.clone();
-            self.save_and_sync_peers()?;
+            if changed {
+                self.save_dir_and_sync_peers(&vpath)?;
+            }
             return Ok(out);
         }
 
