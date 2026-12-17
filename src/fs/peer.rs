@@ -128,9 +128,12 @@ impl ZilogFs {
         }
 
         if let Ok(incoming_cfg) = toml::from_str::<ZilogConfig>(peer_cfg_toml) {
-            // Preserve local peers list while syncing disks/replication settings.
+            // Preserve local peers and VIP settings while syncing disks/replication settings.
             let mut merged = incoming_cfg;
             merged.peers = self.config.peers.clone();
+            merged.vip = self.config.vip.clone();
+            merged.vip_interface = self.config.vip_interface.clone();
+            merged.vip_priority = self.config.vip_priority;
             if merged.validate().is_ok() {
                 self.config = merged;
                 let _ = self.config.save(&self.config_path);

@@ -118,7 +118,15 @@ batch_size_mb = 128         # Ukuran chunk striping (MiB, default 128 MiB sepert
 offline_grace_secs = 300    # Waktu tunggu (detik) sebelum blok disk mati dipindah/re-replicate
 cluster_token = "..."
 peers = ["http://192.168.100.22:9001"]
+
+# Opsional: Built-in VIP HA (tanpa aplikasi pihak ke-3 seperti Keepalived/HAProxy)
+# Catatan: belum ada flag di `zilog-fs init`, atur manual di masing-masing Master.
+vip = "192.168.100.20/24"   # IP virtual kosong di subnet yang sama
+vip_interface = "eth0"      # Interface jaringan Master
+vip_priority = 100          # >= 100 = Primary (pegang VIP), < 100 (mis. 50) = Backup
 ```
+
+*(Jika memakai `vip`, disarankan menambahkan `ExecStopPost=-/sbin/ip addr del 192.168.100.20/24 dev eth0` di `[Service]` pada `/etc/systemd/system/zilog-fs-master.service` agar VIP langsung dilepas saat service Master di-stop.)*
 
 ---
 
@@ -252,11 +260,12 @@ df.write.mode("overwrite").parquet("s3a://mybucket/output/")
 Master menjalankan server NFSv3 di port `2049` secara otomatis (atau dapat dijalankan terpisah dengan `zilog-fs nfs --listen 0.0.0.0:2049`).
 
 ### Mount dari Linux Client
-Pastikan `nfs-common` (Debian/Ubuntu) atau `nfs-utils` (RHEL/Rocky) sudah terpasang, lalu mount dengan opsi `vers=3,tcp,nolock,port=2049,mountport=2049`:
+Pastikan `nfs-common` (Debian/Ubuntu) atau `nfs-utils` (RHEL/Rocky) sudah terpasang, lalu mount ke VIP (atau IP Master) dengan opsi `vers=3,tcp,nolock,port=2049,mountport=2049`:
 ```bash
 mkdir -p /mnt/zilog
-mount -t nfs -o vers=3,tcp,nolock,port=2049,mountport=2049 192.168.100.21:/ /mnt/zilog
+mount -t nfs -o vers=3,tcp,nolock,port=2049,mountport=2049 192.168.100.20:/ /mnt/zilog
 ```
+*(Tips failover: tambahkan `soft,timeo=30,retrans=2` di `-o` agar client cepat reconnect saat VIP berpindah antar Master. Jika client belum memasang `nfs-common` sehingga muncul error `NFS: mount program didn't pass remote address`, tambahkan `addr=192.168.100.20` secara eksplisit di `-o`.)*
 *(Catatan Proxmox/LXC: jika client berjalan di dalam container LXC, aktifkan `features: mount=nfs` pada container di host Proxmox agar `mount(2)` tidak ditolak dengan `Permission denied`.)*
 
 Contoh operasi via mount NFS (mendukung `cp`, `rsync`, `mkdir`, `mv`, `rm -rf`):

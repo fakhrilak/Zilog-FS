@@ -63,6 +63,17 @@ pub fn serve_master(
         });
     }
 
+    if let Ok(zfs) = ZilogFs::open_readonly(config_path)
+        && let (Some(vip), Some(iface)) = (
+            zfs.config().vip.clone(),
+            zfs.config().vip_interface.clone(),
+        )
+    {
+        let priority = zfs.config().vip_priority;
+        let peers = zfs.config().peers.clone();
+        thread::spawn(move || run_vip_ha_loop(&vip, &iface, priority, &peers));
+    }
+
     let server = Server::http(s3_listen).map_err(|e| {
         ZilogError::RemoteError(format!("Failed to bind S3 gateway on {s3_listen}: {e}"))
     })?;
@@ -120,6 +131,133 @@ pub fn serve_master(
     }
 
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn send_gratuitous_arp(iface: &str, ip_str: &str) {
+    let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() else {
+        return;
+    };
+    let Ok(mac_str) = std::fs::read_to_string(format!("/sys/class/net/{iface}/address")) else {
+        return;
+    };
+    let mac_bytes: Vec<u8> = mac_str
+        .trim()
+        .split(':')
+        .filter_map(|h| u8::from_str_radix(h, 16).ok())
+        .collect();
+    if mac_bytes.len() != 6 {
+        return;
+    }
+    let Ok(c_iface) = std::ffi::CString::new(iface) else {
+        return;
+    };
+    let ifindex = unsafe { libc::if_nametoindex(c_iface.as_ptr()) };
+    if ifindex == 0 {
+        return;
+    }
+    let mut pkt = [0u8; 42];
+    pkt[0..6].fill(0xff); // dst broadcast
+    pkt[6..12].copy_from_slice(&mac_bytes); // src mac
+    pkt[12..14].copy_from_slice(&[0x08, 0x06]); // ARP
+    pkt[14..16].copy_from_slice(&[0x00, 0x01]); // Ethernet
+    pkt[16..18].copy_from_slice(&[0x08, 0x00]); // IPv4
+    pkt[18] = 6;
+    pkt[19] = 4;
+    pkt[20..22].copy_from_slice(&[0x00, 0x02]); // ARP Reply (Gratuitous)
+    pkt[22..28].copy_from_slice(&mac_bytes);
+    pkt[28..32].copy_from_slice(&ip.octets());
+    pkt[32..38].fill(0xff);
+    pkt[38..42].copy_from_slice(&ip.octets());
+
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_PACKET,
+            libc::SOCK_RAW,
+            (libc::ETH_P_ARP as u16).to_be() as i32,
+        )
+    };
+    if fd < 0 {
+        return;
+    }
+    let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+    addr.sll_family = libc::AF_PACKET as u16;
+    addr.sll_protocol = (libc::ETH_P_ARP as u16).to_be();
+    addr.sll_ifindex = ifindex as i32;
+    addr.sll_halen = 6;
+    addr.sll_addr[0..6].fill(0xff);
+
+    for _ in 0..3 {
+        unsafe {
+            libc::sendto(
+                fd,
+                pkt.as_ptr() as *const libc::c_void,
+                pkt.len(),
+                0,
+                &addr as *const libc::sockaddr_ll as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+            );
+        }
+    }
+    unsafe { libc::close(fd) };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn send_gratuitous_arp(_iface: &str, _ip_str: &str) {}
+
+fn run_vip_ha_loop(vip: &str, iface: &str, priority: u32, peers: &[String]) {
+    let ip_only = vip.split('/').next().unwrap_or(vip);
+    let is_primary = priority >= 100 || peers.is_empty();
+    let mut holding = false;
+    let mut miss_count = 0u32;
+
+    let set_vip = |enable: bool, holding_flag: &mut bool| {
+        if enable && !*holding_flag {
+            let status = std::process::Command::new("ip")
+                .args(["addr", "replace", vip, "dev", iface])
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                send_gratuitous_arp(iface, ip_only);
+                *holding_flag = true;
+                println!("VIP {vip} claimed on {iface} (priority={priority})");
+            }
+        } else if !enable && *holding_flag {
+            let _ = std::process::Command::new("ip")
+                .args(["addr", "del", vip, "dev", iface])
+                .status();
+            *holding_flag = false;
+            println!("VIP {vip} released from {iface}");
+        }
+    };
+
+    if is_primary {
+        set_vip(true, &mut holding);
+        loop {
+            thread::sleep(Duration::from_secs(2));
+        }
+    }
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(400))
+        .timeout(Duration::from_millis(600))
+        .build();
+
+    loop {
+        let any_peer_up = peers.iter().any(|p| {
+            let url = format!("{}/cluster/status", p.trim_end_matches('/'));
+            agent.get(&url).call().is_ok()
+        });
+        if any_peer_up {
+            miss_count = 0;
+            set_vip(false, &mut holding);
+        } else {
+            miss_count = miss_count.saturating_add(1);
+            if miss_count >= 2 {
+                set_vip(true, &mut holding);
+            }
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
 }
 
 fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {

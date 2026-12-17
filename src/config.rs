@@ -69,8 +69,18 @@ pub struct ZilogConfig {
     pub cluster_token: String,
     #[serde(default)]
     pub peers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vip_interface: Option<String>,
+    #[serde(default = "default_vip_priority")]
+    pub vip_priority: u32,
     #[serde(default)]
     pub disks: Vec<DiskConfig>,
+}
+
+fn default_vip_priority() -> u32 {
+    100
 }
 
 fn default_block_size() -> usize {
@@ -121,6 +131,9 @@ impl ZilogConfig {
             offline_grace_secs: default_offline_grace_secs(),
             cluster_token: Self::generate_token(),
             peers: Vec::new(),
+            vip: None,
+            vip_interface: None,
+            vip_priority: default_vip_priority(),
             disks,
         };
         cfg.validate()?;

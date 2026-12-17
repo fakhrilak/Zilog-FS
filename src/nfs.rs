@@ -3,8 +3,8 @@ use crate::fs::ZilogFs;
 use crate::metadata::ClusterMetadata;
 use async_trait::async_trait;
 use nfsserve::nfs::{
-    fattr3, fileid3, filename3, ftype3, nfspath3, nfsstat3, nfstime3, sattr3, set_gid3, set_mode3,
-    set_size3, set_uid3, specdata3,
+    fattr3, fileid3, filename3, ftype3, nfs_fh3, nfspath3, nfsstat3, nfstime3, sattr3, set_gid3,
+    set_mode3, set_size3, set_uid3, specdata3,
 };
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use nfsserve::vfs::{DirEntry as NfsDirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
@@ -18,11 +18,22 @@ use std::time::{Duration, SystemTime};
 
 static STAGE_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+fn path_to_fileid(vpath: &str) -> fileid3 {
+    if vpath.is_empty() {
+        return 1;
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in vpath.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    if hash <= 1 { hash + 2 } else { hash }
+}
+
 #[derive(Default)]
 struct InodeTable {
     path_to_id: HashMap<String, fileid3>,
     id_to_path: HashMap<fileid3, (String, bool)>,
-    next_id: fileid3,
 }
 
 impl InodeTable {
@@ -30,7 +41,6 @@ impl InodeTable {
         let mut t = Self {
             path_to_id: HashMap::new(),
             id_to_path: HashMap::new(),
-            next_id: 2,
         };
         t.path_to_id.insert(String::new(), 1);
         t.id_to_path.insert(1, (String::new(), true));
@@ -38,14 +48,7 @@ impl InodeTable {
     }
 
     fn get_or_alloc(&mut self, vpath: &str, is_dir: bool) -> fileid3 {
-        if let Some(&id) = self.path_to_id.get(vpath) {
-            if let Some(entry) = self.id_to_path.get_mut(&id) {
-                entry.1 = is_dir;
-            }
-            return id;
-        }
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = path_to_fileid(vpath);
         self.path_to_id.insert(vpath.to_string(), id);
         self.id_to_path.insert(id, (vpath.to_string(), is_dir));
         id
@@ -54,22 +57,25 @@ impl InodeTable {
     fn remove_path(&mut self, vpath: &str) {
         if let Some(id) = self.path_to_id.remove(vpath) {
             self.id_to_path.remove(&id);
+        } else {
+            let id = path_to_fileid(vpath);
+            self.id_to_path.remove(&id);
         }
     }
 
     fn rename_path(&mut self, src: &str, dst: &str) {
-        if let Some(old_dst_id) = self.path_to_id.remove(dst) {
-            self.id_to_path.remove(&old_dst_id);
-        }
-        if let Some(id) = self.path_to_id.remove(src) {
-            let is_dir = self
-                .id_to_path
-                .get(&id)
-                .map(|(_, d)| *d)
-                .unwrap_or(false);
-            self.path_to_id.insert(dst.to_string(), id);
-            self.id_to_path.insert(id, (dst.to_string(), is_dir));
-        }
+        let src_id = self
+            .path_to_id
+            .remove(src)
+            .unwrap_or_else(|| path_to_fileid(src));
+        let is_dir = self
+            .id_to_path
+            .remove(&src_id)
+            .map(|(_, d)| d)
+            .unwrap_or(false);
+        let dst_id = path_to_fileid(dst);
+        self.path_to_id.insert(dst.to_string(), dst_id);
+        self.id_to_path.insert(dst_id, (dst.to_string(), is_dir));
     }
 }
 
@@ -192,13 +198,41 @@ impl ZilogNfs {
         res
     }
 
-    fn resolve_id(&self, id: fileid3) -> std::result::Result<(String, bool), nfsstat3> {
-        let guard = self.inodes.lock().unwrap();
-        guard
-            .id_to_path
-            .get(&id)
-            .cloned()
-            .ok_or(nfsstat3::NFS3ERR_NOENT)
+    async fn resolve_id(&self, id: fileid3) -> std::result::Result<(String, bool), nfsstat3> {
+        if let Some(hit) = self.inodes.lock().unwrap().id_to_path.get(&id).cloned() {
+            return Ok(hit);
+        }
+        {
+            let staged = self.staged.lock().unwrap();
+            for vpath in staged.keys() {
+                if path_to_fileid(vpath) == id {
+                    let mut inodes = self.inodes.lock().unwrap();
+                    inodes.get_or_alloc(vpath, false);
+                    return Ok((vpath.clone(), false));
+                }
+            }
+        }
+        let found = self
+            .with_readonly(move |zfs| {
+                for d in zfs.list_dirs() {
+                    if path_to_fileid(&d.virtual_path) == id {
+                        return Ok(Some((d.virtual_path.clone(), true)));
+                    }
+                }
+                for f in zfs.list() {
+                    if path_to_fileid(&f.virtual_path) == id {
+                        return Ok(Some((f.virtual_path.clone(), false)));
+                    }
+                }
+                Ok(None)
+            })
+            .await?;
+        if let Some((vpath, is_dir)) = found {
+            let mut inodes = self.inodes.lock().unwrap();
+            inodes.get_or_alloc(&vpath, is_dir);
+            return Ok((vpath, is_dir));
+        }
+        Err(nfsstat3::NFS3ERR_NOENT)
     }
 
     fn make_attr(id: fileid3, is_dir: bool, size: u64, uid: u32, gid: u32, mode: u32) -> fattr3 {
@@ -313,12 +347,32 @@ impl NFSFileSystem for ZilogNfs {
         1
     }
 
+    fn id_to_fh(&self, id: fileid3) -> nfs_fh3 {
+        const ZILOG_FH_MAGIC: u64 = 0x5A49_4C4F_4746_5331; // "ZILOGFS1"
+        let mut data = Vec::with_capacity(16);
+        data.extend_from_slice(&ZILOG_FH_MAGIC.to_le_bytes());
+        data.extend_from_slice(&id.to_le_bytes());
+        nfs_fh3 { data }
+    }
+
+    fn fh_to_id(&self, fh: &nfs_fh3) -> std::result::Result<fileid3, nfsstat3> {
+        const ZILOG_FH_MAGIC: u64 = 0x5A49_4C4F_4746_5331;
+        if fh.data.len() != 16 {
+            return Err(nfsstat3::NFS3ERR_BADHANDLE);
+        }
+        let magic = u64::from_le_bytes(fh.data[0..8].try_into().unwrap());
+        if magic != ZILOG_FH_MAGIC {
+            return Err(nfsstat3::NFS3ERR_STALE);
+        }
+        Ok(u64::from_le_bytes(fh.data[8..16].try_into().unwrap()))
+    }
+
     async fn lookup(
         &self,
         dirid: fileid3,
         filename: &filename3,
     ) -> std::result::Result<fileid3, nfsstat3> {
-        let (dir_path, is_dir) = self.resolve_id(dirid)?;
+        let (dir_path, is_dir) = self.resolve_id(dirid).await?;
         if !is_dir {
             return Err(nfsstat3::NFS3ERR_NOTDIR);
         }
@@ -373,12 +427,12 @@ impl NFSFileSystem for ZilogNfs {
     }
 
     async fn getattr(&self, id: fileid3) -> std::result::Result<fattr3, nfsstat3> {
-        let (vpath, _) = self.resolve_id(id)?;
+        let (vpath, _) = self.resolve_id(id).await?;
         self.attr_for_path(&vpath, id).await
     }
 
     async fn setattr(&self, id: fileid3, setattr: sattr3) -> std::result::Result<fattr3, nfsstat3> {
-        let (vpath, is_dir) = self.resolve_id(id)?;
+        let (vpath, is_dir) = self.resolve_id(id).await?;
         let new_uid = match setattr.uid {
             set_uid3::uid(u) => Some(u),
             set_uid3::Void => None,
@@ -455,7 +509,7 @@ impl NFSFileSystem for ZilogNfs {
         offset: u64,
         count: u32,
     ) -> std::result::Result<(Vec<u8>, bool), nfsstat3> {
-        let (vpath, is_dir) = self.resolve_id(id)?;
+        let (vpath, is_dir) = self.resolve_id(id).await?;
         if is_dir {
             return Err(nfsstat3::NFS3ERR_ISDIR);
         }
@@ -494,7 +548,7 @@ impl NFSFileSystem for ZilogNfs {
         offset: u64,
         data: &[u8],
     ) -> std::result::Result<fattr3, nfsstat3> {
-        let (vpath, is_dir) = self.resolve_id(id)?;
+        let (vpath, is_dir) = self.resolve_id(id).await?;
         if is_dir {
             return Err(nfsstat3::NFS3ERR_ISDIR);
         }
@@ -579,7 +633,7 @@ impl NFSFileSystem for ZilogNfs {
         filename: &filename3,
         attr: sattr3,
     ) -> std::result::Result<(fileid3, fattr3), nfsstat3> {
-        let (dir_path, is_dir) = self.resolve_id(dirid)?;
+        let (dir_path, is_dir) = self.resolve_id(dirid).await?;
         if !is_dir {
             return Err(nfsstat3::NFS3ERR_NOTDIR);
         }
@@ -647,7 +701,7 @@ impl NFSFileSystem for ZilogNfs {
         dirid: fileid3,
         dirname: &filename3,
     ) -> std::result::Result<(fileid3, fattr3), nfsstat3> {
-        let (dir_path, is_dir) = self.resolve_id(dirid)?;
+        let (dir_path, is_dir) = self.resolve_id(dirid).await?;
         if !is_dir {
             return Err(nfsstat3::NFS3ERR_NOTDIR);
         }
@@ -681,7 +735,7 @@ impl NFSFileSystem for ZilogNfs {
         dirid: fileid3,
         filename: &filename3,
     ) -> std::result::Result<(), nfsstat3> {
-        let (dir_path, is_dir) = self.resolve_id(dirid)?;
+        let (dir_path, is_dir) = self.resolve_id(dirid).await?;
         if !is_dir {
             return Err(nfsstat3::NFS3ERR_NOTDIR);
         }
@@ -733,8 +787,8 @@ impl NFSFileSystem for ZilogNfs {
         to_dirid: fileid3,
         to_filename: &filename3,
     ) -> std::result::Result<(), nfsstat3> {
-        let (from_dir, _) = self.resolve_id(from_dirid)?;
-        let (to_dir, _) = self.resolve_id(to_dirid)?;
+        let (from_dir, _) = self.resolve_id(from_dirid).await?;
+        let (to_dir, _) = self.resolve_id(to_dirid).await?;
         let from_name =
             std::str::from_utf8(from_filename.as_ref()).map_err(|_| nfsstat3::NFS3ERR_INVAL)?;
         let to_name =
@@ -789,7 +843,7 @@ impl NFSFileSystem for ZilogNfs {
         start_after: fileid3,
         max_entries: usize,
     ) -> std::result::Result<ReadDirResult, nfsstat3> {
-        let (dir_path, is_dir) = self.resolve_id(dirid)?;
+        let (dir_path, is_dir) = self.resolve_id(dirid).await?;
         if !is_dir {
             return Err(nfsstat3::NFS3ERR_NOTDIR);
         }
