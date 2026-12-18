@@ -76,4 +76,7 @@ pub enum ZilogError {
 
     #[error("Remote worker error: {0}")]
     RemoteError(String),
+
+    #[error("Insufficient disk space: {0}")]
+    InsufficientSpace(String),
 }

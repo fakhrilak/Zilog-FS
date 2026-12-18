@@ -5,13 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 static MPU_COUNTER: AtomicU64 = AtomicU64::new(1);
+static HOLDING_VIP: AtomicBool = AtomicBool::new(false);
 
 struct MultipartState {
     uploads: Mutex<BTreeMap<String, PathBuf>>,
@@ -47,7 +48,15 @@ pub fn serve_master(
         thread::spawn(move || loop {
             thread::sleep(Duration::from_secs(scrub_interval_secs));
             let needs_sync = match ZilogFs::open_readonly(bg_cfg.as_path()) {
-                Ok(zfs) => zfs.has_repairable_under_replicated(),
+                Ok(zfs) => {
+                    // When VIP HA is configured, only the active VIP holder runs background scrub
+                    // so a standby master never races with or truncates blocks written by primary.
+                    if zfs.config().vip.is_some() && !HOLDING_VIP.load(Ordering::Relaxed) {
+                        false
+                    } else {
+                        zfs.has_repairable_under_replicated()
+                    }
+                }
                 Err(_) => false,
             };
             if needs_sync && let Ok(mut zfs) = ZilogFs::open(bg_cfg.as_path()) {
@@ -223,6 +232,7 @@ fn run_vip_ha_loop(vip: &str, iface: &str, priority: u32, peers: &[String]) {
             if status.is_ok_and(|s| s.success()) {
                 send_gratuitous_arp(iface, ip_only);
                 *holding_flag = true;
+                HOLDING_VIP.store(true, Ordering::Relaxed);
                 println!("VIP {vip} claimed on {iface} (priority={priority})");
             }
         } else if !enable && *holding_flag {
@@ -230,6 +240,7 @@ fn run_vip_ha_loop(vip: &str, iface: &str, priority: u32, peers: &[String]) {
                 .args(["addr", "del", vip, "dev", iface])
                 .status();
             *holding_flag = false;
+            HOLDING_VIP.store(false, Ordering::Relaxed);
             println!("VIP {vip} released from {iface}");
         }
     };
@@ -304,26 +315,57 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                                     )
                                     .with_status_code(StatusCode(401))
                                 } else {
-                                    if join.clean {
-                                        zfs.reset_disk_for_clean_rejoin(&join.id);
-                                    }
-                                    match zfs.recom(&join.id, Some(join.endpoint.clone().into())) {
-                                        Ok(rep) => {
-                                            if join.description.is_some() {
-                                                let _ = zfs.set_disk_description(
-                                                    &join.id,
-                                                    join.description.clone(),
-                                                );
-                                            }
-                                            println!(
-                                                "Worker '{}' joined ({}) -> synced {} replica(s)",
-                                                join.id, join.endpoint, rep.replicas_created
+                                    let is_decommissioned = !join.clean
+                                        && zfs.config().disk_by_id(&join.id).is_some_and(|d| {
+                                            d.state == crate::config::DiskState::Decommissioned
+                                        });
+                                    let already_active_same = !join.clean
+                                        && zfs.config().disk_by_id(&join.id).is_some_and(|d| {
+                                            d.state == crate::config::DiskState::Active
+                                                && d.path.to_string_lossy() == join.endpoint
+                                        });
+                                    if is_decommissioned {
+                                        println!(
+                                            "Worker '{}' is decommissioned; keeping decommissioned state (run `zilog-fs recom {}` to re-enable)",
+                                            join.id, join.id
+                                        );
+                                        Response::from_data(b"OK".to_vec())
+                                            .with_status_code(StatusCode(200))
+                                    } else if already_active_same {
+                                        if join.description.is_some() {
+                                            let _ = zfs.set_disk_description(
+                                                &join.id,
+                                                join.description.clone(),
                                             );
-                                            Response::from_data(b"OK".to_vec())
-                                                .with_status_code(StatusCode(200))
                                         }
-                                        Err(e) => Response::from_data(e.to_string().into_bytes())
-                                            .with_status_code(StatusCode(400)),
+                                        println!(
+                                            "Worker '{}' re-registered ({}) (already active)",
+                                            join.id, join.endpoint
+                                        );
+                                        Response::from_data(b"OK".to_vec())
+                                            .with_status_code(StatusCode(200))
+                                    } else {
+                                        if join.clean {
+                                            zfs.reset_disk_for_clean_rejoin(&join.id);
+                                        }
+                                        match zfs.recom(&join.id, Some(join.endpoint.clone().into())) {
+                                            Ok(rep) => {
+                                                if join.description.is_some() {
+                                                    let _ = zfs.set_disk_description(
+                                                        &join.id,
+                                                        join.description.clone(),
+                                                    );
+                                                }
+                                                println!(
+                                                    "Worker '{}' joined ({}) -> synced {} replica(s)",
+                                                    join.id, join.endpoint, rep.replicas_created
+                                                );
+                                                Response::from_data(b"OK".to_vec())
+                                                    .with_status_code(StatusCode(200))
+                                            }
+                                            Err(e) => Response::from_data(e.to_string().into_bytes())
+                                                .with_status_code(StatusCode(400)),
+                                        }
                                     }
                                 }
                             }
@@ -347,22 +389,24 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                     } else if query.is_empty() {
                         let st = zfs.status();
                         let msg = format!(
-                            "active_disks={} total_files={} under_replicated={}\n",
+                            "active_disks={} total_files={} under_replicated={} missing={}\n",
                             st.active_disks.len(),
                             st.total_files,
-                            st.under_replicated_files
+                            st.under_replicated_files,
+                            st.missing_files
                         );
                         Response::from_data(msg.into_bytes()).with_status_code(StatusCode(200))
                     } else {
                         let st = zfs.status();
                         let want_df = query_param(query, "df").as_deref() == Some("1");
                         let mut out = format!(
-                            "zilog-FS Status:\n  Replication: {} (min: {}, block_size: {}B)\n  Files: {} (under-replicated: {})\n  Active disks ({}):\n",
+                            "zilog-FS Status:\n  Replication: {} (min: {}, block_size: {}B)\n  Files: {} (under-replicated: {}, missing/0-replica: {})\n  Active disks ({}):\n",
                             st.replication_factor,
                             st.min_replication,
                             st.block_size,
                             st.total_files,
                             st.under_replicated_files,
+                            st.missing_files,
                             st.active_disks.len()
                         );
                         for d in &st.active_disks {

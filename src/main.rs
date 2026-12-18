@@ -194,6 +194,9 @@ enum Commands {
         /// Remove metadata entries for unrecoverable files with 0 surviving replicas
         #[arg(long = "prune-lost")]
         prune_lost: bool,
+        /// Fast sync: only check & repair files that are currently under-replicated
+        #[arg(long)]
+        fast: bool,
     },
 
     /// Show recent sync/rebalance log entries
@@ -605,7 +608,10 @@ fn run(cli: Cli) -> Result<()> {
                 "  Replication: {} (min: {}, block_size: {}B)",
                 st.replication_factor, st.min_replication, st.block_size
             );
-            println!("  Files: {} (under-replicated: {})", st.total_files, st.under_replicated_files);
+            println!(
+                "  Files: {} (under-replicated: {}, missing/0-replica: {})",
+                st.total_files, st.under_replicated_files, st.missing_files
+            );
             println!("  Active disks ({}):", st.active_disks.len());
             for d in &st.active_disks {
                 println!("    - {} ({})", d.id, d.path.display());
@@ -655,6 +661,7 @@ fn run(cli: Cli) -> Result<()> {
             status,
             lines,
             prune_lost,
+            fast,
         } => {
             if status {
                 print_sync_log(&cli.config, lines)?;
@@ -669,7 +676,11 @@ fn run(cli: Cli) -> Result<()> {
                 );
             } else {
                 let mut zfs = ZilogFs::open(&cli.config)?;
-                let report = zfs.sync()?;
+                let report = if fast {
+                    zfs.sync_under_replicated()?
+                } else {
+                    zfs.sync()?
+                };
                 println!(
                     "Sync complete (files_checked={}, replicas_created={}, bytes_synced={}, under_replicated_remaining={})",
                     report.files_checked,

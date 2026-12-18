@@ -321,13 +321,16 @@ fn handle_health(data_dir: &Path) -> Response<std::io::Cursor<Vec<u8>>> {
         .map(|m| m.len())
         .unwrap_or(0);
     let (fs_total, fs_avail) = crate::fs::stat_fs_bytes(data_dir);
+    let host = fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "worker".to_string());
     let stats = WorkerStats {
         ok: true,
         blk_bytes,
         meta_bytes,
         fs_total,
         fs_avail,
-        data_dir: data_dir.display().to_string(),
+        data_dir: format!("{host}:{}", data_dir.display()),
     };
     let json = serde_json::to_vec(&stats).unwrap_or_default();
     Response::from_data(json)
@@ -379,6 +382,7 @@ fn handle_write_blocks(
             .with_status_code(StatusCode(400));
     }
 
+    let _ = fs::create_dir_all(data_dir);
     let blk_path = data_dir.join(BLOCK_FILE);
     let mut file = match OpenOptions::new().create(true).read(true).write(true).open(&blk_path) {
         Ok(f) => f,
@@ -412,6 +416,7 @@ fn handle_read_blocks(data_dir: &Path, query: &str) -> Response<std::io::Cursor<
         Err(e) => return Response::from_data(e.into_bytes()).with_status_code(StatusCode(400)),
     };
 
+    let _ = fs::create_dir_all(data_dir);
     let blk_path = data_dir.join(BLOCK_FILE);
     let mut file = match OpenOptions::new().read(true).open(&blk_path) {
         Ok(f) => f,
@@ -438,6 +443,7 @@ fn handle_read_blocks(data_dir: &Path, query: &str) -> Response<std::io::Cursor<
 fn handle_truncate(data_dir: &Path, query: &str) -> Response<std::io::Cursor<Vec<u8>>> {
     let q = parse_query(query);
     let len: u64 = q.get("len").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let _ = fs::create_dir_all(data_dir);
     let blk_path = data_dir.join(BLOCK_FILE);
     if let Ok(f) = OpenOptions::new().write(true).open(&blk_path)
         && let Ok(meta) = f.metadata()
@@ -463,6 +469,7 @@ fn handle_relocate(data_dir: &Path, reader: &mut dyn Read) -> Response<std::io::
                 .with_status_code(StatusCode(400));
         }
     };
+    let _ = fs::create_dir_all(data_dir);
     let blk_path = data_dir.join(BLOCK_FILE);
     if !blk_path.exists() {
         return Response::from_data(b"OK".to_vec()).with_status_code(StatusCode(200));
@@ -508,7 +515,7 @@ fn handle_relocate(data_dir: &Path, reader: &mut dyn Read) -> Response<std::io::
 pub fn remote_health(endpoint: &str) -> std::result::Result<WorkerStats, String> {
     let url = format!("{endpoint}/health");
     let resp = ureq::get(&url)
-        .timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(2))
         .call()
         .map_err(|e| format!("{url}: {e}"))?;
     serde_json::from_reader(resp.into_reader()).map_err(|e| format!("{url} json: {e}"))

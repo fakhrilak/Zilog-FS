@@ -64,53 +64,65 @@ impl ZilogFs {
             .collect();
 
         let block_size = self.config.block_size as u64;
-        let disk_blk_lens: HashMap<&str, Option<u64>> = active_disks
-            .iter()
-            .map(|d| {
-                let len = if let Some(ep) = d.endpoint() {
-                    crate::worker::remote_health(ep)
-                        .ok()
-                        .map(|s| s.blk_bytes)
-                } else if d.path.join(BLOCK_FILE).exists() {
-                    fs::metadata(d.path.join(BLOCK_FILE))
-                        .ok()
-                        .map(|m| m.len())
-                } else {
-                    None
-                };
-                (d.id.as_str(), len)
-            })
-            .collect();
+        let disk_blk_lens: HashMap<&str, Option<u64>> = std::thread::scope(|s| {
+            let handles: Vec<_> = active_disks
+                .iter()
+                .map(|d| {
+                    s.spawn(move || {
+                        let len = if let Some(ep) = d.endpoint() {
+                            crate::worker::remote_health(ep)
+                                .ok()
+                                .map(|st| st.blk_bytes)
+                        } else if d.path.join(BLOCK_FILE).exists() {
+                            fs::metadata(d.path.join(BLOCK_FILE))
+                                .ok()
+                                .map(|m| m.len())
+                        } else {
+                            None
+                        };
+                        (d.id.as_str(), len)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
 
-        let under_replicated_files = self
-            .metadata
-            .files
-            .values()
-            .filter(|entry| {
-                if entry.size == 0 {
-                    return false;
-                }
-                let is_healthy_map = |rep_map: &BTreeMap<String, Vec<u64>>| {
-                    let healthy_count = rep_map
-                        .iter()
-                        .filter(|(id, blocks)| {
-                            let Some(Some(blk_len)) = disk_blk_lens.get(id.as_str()) else {
-                                return false;
-                            };
-                            blocks
-                                .iter()
-                                .all(|&b| (b + 1) * block_size <= *blk_len)
-                        })
-                        .count();
-                    healthy_count < self.config.replication_factor
-                };
-                if entry.chunks.is_empty() {
-                    is_healthy_map(&entry.replica_blocks)
-                } else {
-                    entry.chunks.iter().any(|c| is_healthy_map(&c.replica_blocks))
-                }
-            })
-            .count();
+        let mut under_replicated_files = 0usize;
+        let mut missing_files = 0usize;
+
+        for entry in self.metadata.files.values() {
+            if entry.size == 0 {
+                continue;
+            }
+            let healthy_count_for = |rep_map: &BTreeMap<String, Vec<u64>>| {
+                rep_map
+                    .iter()
+                    .filter(|(id, blocks)| {
+                        let Some(Some(blk_len)) = disk_blk_lens.get(id.as_str()) else {
+                            return false;
+                        };
+                        blocks
+                            .iter()
+                            .all(|&b| (b + 1) * block_size <= *blk_len)
+                    })
+                    .count()
+            };
+            let min_healthy = if entry.chunks.is_empty() {
+                healthy_count_for(&entry.replica_blocks)
+            } else {
+                entry
+                    .chunks
+                    .iter()
+                    .map(|c| healthy_count_for(&c.replica_blocks))
+                    .min()
+                    .unwrap_or(0)
+            };
+            if min_healthy == 0 {
+                missing_files += 1;
+            } else if min_healthy < self.config.replication_factor {
+                under_replicated_files += 1;
+            }
+        }
 
         ClusterStatus {
             replication_factor: self.config.replication_factor,
@@ -121,72 +133,79 @@ impl ZilogFs {
             decommissioned_disks,
             total_files: self.metadata.files.len(),
             under_replicated_files,
+            missing_files,
         }
     }
 
     /// Returns actual on-disk (`zilog.blk`, `zilog.meta`) and underlying filesystem sizes per disk.
     pub fn disk_usage(&self) -> Vec<DiskUsage> {
-        self.config
-            .disks
-            .iter()
-            .map(|d| {
-                if let Some(ep) = d.endpoint() {
-                    match crate::worker::remote_health(ep) {
-                        Ok(st) => {
-                            let desc = d.description.clone().or_else(|| {
-                                (!st.data_dir.is_empty()).then_some(st.data_dir.clone())
-                            });
+        std::thread::scope(|s| {
+            let handles: Vec<_> = self
+                .config
+                .disks
+                .iter()
+                .map(|d| {
+                    s.spawn(move || {
+                        if let Some(ep) = d.endpoint() {
+                            match crate::worker::remote_health(ep) {
+                                Ok(st) => {
+                                    let desc = d.description.clone().or_else(|| {
+                                        (!st.data_dir.is_empty()).then_some(st.data_dir.clone())
+                                    });
+                                    DiskUsage {
+                                        id: d.id.clone(),
+                                        state: d.state,
+                                        path: d.path.clone(),
+                                        description: desc,
+                                        exists: st.ok,
+                                        blk_bytes: st.blk_bytes,
+                                        meta_bytes: st.meta_bytes,
+                                        fs_total_bytes: st.fs_total,
+                                        fs_avail_bytes: st.fs_avail,
+                                    }
+                                }
+                                Err(_) => DiskUsage {
+                                    id: d.id.clone(),
+                                    state: d.state,
+                                    path: d.path.clone(),
+                                    description: d.description.clone(),
+                                    exists: false,
+                                    blk_bytes: 0,
+                                    meta_bytes: 0,
+                                    fs_total_bytes: None,
+                                    fs_avail_bytes: None,
+                                },
+                            }
+                        } else {
+                            let exists = d.path.exists();
+                            let blk_bytes = fs::metadata(d.path.join(BLOCK_FILE))
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            let meta_bytes = fs::metadata(d.path.join("zilog.meta"))
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            let (fs_total_bytes, fs_avail_bytes) = if exists {
+                                stat_fs_bytes(&d.path)
+                            } else {
+                                (None, None)
+                            };
                             DiskUsage {
                                 id: d.id.clone(),
                                 state: d.state,
                                 path: d.path.clone(),
-                                description: desc,
-                                exists: st.ok,
-                                blk_bytes: st.blk_bytes,
-                                meta_bytes: st.meta_bytes,
-                                fs_total_bytes: st.fs_total,
-                                fs_avail_bytes: st.fs_avail,
+                                description: d.description.clone(),
+                                exists,
+                                blk_bytes,
+                                meta_bytes,
+                                fs_total_bytes,
+                                fs_avail_bytes,
                             }
                         }
-                        Err(_) => DiskUsage {
-                            id: d.id.clone(),
-                            state: d.state,
-                            path: d.path.clone(),
-                            description: d.description.clone(),
-                            exists: false,
-                            blk_bytes: 0,
-                            meta_bytes: 0,
-                            fs_total_bytes: None,
-                            fs_avail_bytes: None,
-                        },
-                    }
-                } else {
-                    let exists = d.path.exists();
-                    let blk_bytes = fs::metadata(d.path.join(BLOCK_FILE))
-                        .map(|m| m.len())
-                        .unwrap_or(0);
-                    let meta_bytes = fs::metadata(d.path.join("zilog.meta"))
-                        .map(|m| m.len())
-                        .unwrap_or(0);
-                    let (fs_total_bytes, fs_avail_bytes) = if exists {
-                        stat_fs_bytes(&d.path)
-                    } else {
-                        (None, None)
-                    };
-                    DiskUsage {
-                        id: d.id.clone(),
-                        state: d.state,
-                        path: d.path.clone(),
-                        description: d.description.clone(),
-                        exists,
-                        blk_bytes,
-                        meta_bytes,
-                        fs_total_bytes,
-                        fs_avail_bytes,
-                    }
-                }
-            })
-            .collect()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
     }
 
     /// Safely decommissions any disk while enforcing `min_replication` (at least 1).
@@ -226,108 +245,361 @@ impl ZilogFs {
         let desired_replicas = self.config.replication_factor.min(active_after);
         let block_size = self.config.block_size;
 
-        let mut files_migrated = 0usize;
-        let vpaths: Vec<String> = self.metadata.files.keys().cloned().collect();
+        // Pre-check: estimate bytes that must be migrated off `target_disk_id` and verify
+        // remaining active disks (respecting cross-host anti-affinity) have enough free space
+        // BEFORE writing any blocks.
+        let target_host = self.config.disks[idx].host_key();
+        let remaining_hosts: HashSet<String> = remaining_active_ids
+            .iter()
+            .filter_map(|id| self.config.disk_by_id(id).map(|d| d.host_key()))
+            .collect();
+        let other_hosts_count = remaining_hosts.iter().filter(|h| *h != &target_host).count();
+        // Only force same-host placement when there is at most 1 other host in the cluster
+        // (e.g. a 2-node cluster where the other host already holds the surviving replica).
+        let must_stay_on_target_host = other_hosts_count == 1;
 
-        for vpath in vpaths {
-            let entry = self.metadata.files.get(&vpath).unwrap().clone();
+        let mut bytes_to_migrate = 0u64;
+        let mut bytes_same_host_needed = 0u64;
+        for entry in self.metadata.files.values() {
             if entry.chunks.is_empty() {
                 if !entry.replica_blocks.contains_key(&target_disk_id) {
                     continue;
                 }
-                let mut kept = entry
+                let kept_ids: Vec<&String> = entry
                     .replica_blocks
-                    .iter()
-                    .filter(|(id, _)| *id != &target_disk_id && remaining_set.contains(*id))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect::<BTreeMap<_, _>>();
-                if kept.len() < desired_replicas {
-                    let data = self.read_verified_from_map(
-                        &entry.virtual_path,
-                        &entry.replica_blocks,
-                        entry.size,
-                        &entry.sha256,
-                        None,
-                    )?;
-                    let needed = desired_replicas - kept.len();
-                    let already_on: Vec<String> = kept.keys().cloned().collect();
-                    let candidates =
-                        self.select_target_disks_from(&remaining_active_ids, &already_on, needed);
-                    for cand_id in candidates {
-                        let cand_disk = self.config.disk_by_id(&cand_id).unwrap().clone();
-                        let block_ids =
-                            self.allocate_and_write_blocks(&cand_id, &cand_disk, &data, block_size)?;
-                        kept.insert(cand_id, block_ids);
-                        files_migrated += 1;
+                    .keys()
+                    .filter(|id| *id != &target_disk_id && remaining_set.contains(*id))
+                    .collect();
+                if kept_ids.len() < desired_replicas {
+                    let needed = (desired_replicas - kept_ids.len()) as u64;
+                    let padded = entry.size.div_ceil(block_size as u64) * block_size as u64;
+                    bytes_to_migrate += padded * needed;
+                    let other_on_diff_host = kept_ids.iter().any(|id| {
+                        self.config
+                            .disk_by_id(id)
+                            .is_some_and(|d| d.host_key() != target_host)
+                    });
+                    if must_stay_on_target_host && other_on_diff_host {
+                        bytes_same_host_needed += padded;
                     }
                 }
-                if kept.len() < self.config.min_replication {
-                    return Err(ZilogError::CannotDecommissionBelowMin {
-                        disk_id: target_disk_id,
-                        active_after: kept.len(),
-                        min_replication: self.config.min_replication,
-                    });
-                }
-                if let Some(mut_entry) = self.metadata.files.get_mut(&vpath) {
-                    mut_entry.replica_blocks = kept;
-                }
             } else {
-                let mut updated_chunks = entry.chunks.clone();
-                let mut changed = false;
-                for chunk in &mut updated_chunks {
+                for chunk in &entry.chunks {
                     if !chunk.replica_blocks.contains_key(&target_disk_id) {
                         continue;
                     }
-                    changed = true;
-                    let mut kept: BTreeMap<String, Vec<u64>> = chunk
+                    let kept_ids: Vec<&String> = chunk
                         .replica_blocks
-                        .iter()
-                        .filter(|(id, _)| *id != &target_disk_id && remaining_set.contains(*id))
-                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .keys()
+                        .filter(|id| *id != &target_disk_id && remaining_set.contains(*id))
                         .collect();
-                    if kept.len() < desired_replicas {
-                        let data = self.read_verified_from_map(
-                            &entry.virtual_path,
-                            &chunk.replica_blocks,
-                            chunk.size,
-                            &chunk.sha256,
-                            None,
-                        )?;
-                        let needed = desired_replicas - kept.len();
-                        let already_on: Vec<String> = kept.keys().cloned().collect();
-                        let candidates = self.select_target_disks_from(
-                            &remaining_active_ids,
-                            &already_on,
-                            needed,
-                        );
-                        for cand_id in candidates {
-                            let cand_disk = self.config.disk_by_id(&cand_id).unwrap().clone();
-                            let block_ids = self.allocate_and_write_blocks(
-                                &cand_id, &cand_disk, &data, block_size,
-                            )?;
-                            kept.insert(cand_id, block_ids);
-                            files_migrated += 1;
+                    if kept_ids.len() < desired_replicas {
+                        let needed = (desired_replicas - kept_ids.len()) as u64;
+                        let padded = chunk.size.div_ceil(block_size as u64) * block_size as u64;
+                        bytes_to_migrate += padded * needed;
+                        let other_on_diff_host = kept_ids.iter().any(|id| {
+                            self.config
+                                .disk_by_id(id)
+                                .is_some_and(|d| d.host_key() != target_host)
+                        });
+                        if must_stay_on_target_host && other_on_diff_host {
+                            bytes_same_host_needed += padded;
                         }
                     }
-                    if kept.len() < self.config.min_replication {
-                        return Err(ZilogError::CannotDecommissionBelowMin {
-                            disk_id: target_disk_id,
-                            active_after: kept.len(),
-                            min_replication: self.config.min_replication,
-                        });
-                    }
-                    chunk.replica_blocks = kept;
-                }
-                if changed && let Some(mut_entry) = self.metadata.files.get_mut(&vpath) {
-                    mut_entry.chunks = updated_chunks;
                 }
             }
         }
 
+        if bytes_to_migrate > 0 {
+            let mut total_avail = 0u64;
+            let mut same_host_avail = 0u64;
+            let mut same_host_disk_count = 0usize;
+            for rid in &remaining_active_ids {
+                if let Some(d) = self.config.disk_by_id(rid) {
+                    let avail = if let Some(ep) = d.endpoint() {
+                        crate::worker::remote_health(ep)
+                            .ok()
+                            .and_then(|s| s.fs_avail)
+                            .unwrap_or(0)
+                    } else {
+                        stat_fs_bytes(&d.path).1.unwrap_or(0)
+                    };
+                    total_avail += avail;
+                    if d.host_key() == target_host {
+                        same_host_avail += avail;
+                        same_host_disk_count += 1;
+                    }
+                }
+            }
+            let headroom = (bytes_to_migrate / 20).min(64 * 1024 * 1024);
+            if must_stay_on_target_host && bytes_same_host_needed > 0 && same_host_disk_count > 0 {
+                let req_same = bytes_same_host_needed + headroom;
+                if same_host_avail < req_same {
+                    eprintln!(
+                        "WARNING: Cannot safely decommission '{}' on host '{}':",
+                        target_disk_id, target_host
+                    );
+                    eprintln!(
+                        "  - Data to migrate on same host (cross-host replication): {}",
+                        super::display::format_bytes(bytes_same_host_needed)
+                    );
+                    eprintln!(
+                        "  - Available space on {} remaining disk(s) on '{}': {}",
+                        same_host_disk_count,
+                        target_host,
+                        super::display::format_bytes(same_host_avail)
+                    );
+                    eprintln!(
+                        "  - Action required: add a new disk to host '{}' first (or free space) before running `zilog-fs decom {}`.",
+                        target_host, target_disk_id
+                    );
+                    return Err(ZilogError::InsufficientSpace(format!(
+                        "need {} free on remaining disk(s) of host '{}', only {} available; add a new disk before decommissioning '{}'",
+                        super::display::format_bytes(req_same),
+                        target_host,
+                        super::display::format_bytes(same_host_avail),
+                        target_disk_id
+                    )));
+                }
+            }
+            let req_total = bytes_to_migrate + headroom;
+            if total_avail < req_total {
+                eprintln!(
+                    "WARNING: Cannot safely decommission '{}': need {} free across remaining active disks, only {} available. Add a new disk first.",
+                    target_disk_id,
+                    super::display::format_bytes(req_total),
+                    super::display::format_bytes(total_avail)
+                );
+                return Err(ZilogError::InsufficientSpace(format!(
+                    "need {} free across remaining active disks, only {} available; add a new disk before decommissioning '{}'",
+                    super::display::format_bytes(req_total),
+                    super::display::format_bytes(total_avail),
+                    target_disk_id
+                )));
+            }
+        }
+
+        let mut files_migrated = 0usize;
+        let mut allocated_during_decom: Vec<(String, Vec<u64>)> = Vec::new();
+        let vpaths: Vec<String> = self.metadata.files.keys().cloned().collect();
+
+        let migrate_res: Result<()> = (|| {
+            for vpath in vpaths {
+                let entry = self.metadata.files.get(&vpath).unwrap().clone();
+                if entry.chunks.is_empty() {
+                    if !entry.replica_blocks.contains_key(&target_disk_id) {
+                        continue;
+                    }
+                    let mut kept = entry
+                        .replica_blocks
+                        .iter()
+                        .filter(|(id, _)| *id != &target_disk_id && remaining_set.contains(*id))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect::<BTreeMap<_, _>>();
+                    if kept.len() < desired_replicas {
+                        match self.read_verified_from_map(
+                            &entry.virtual_path,
+                            &entry.replica_blocks,
+                            entry.size,
+                            &entry.sha256,
+                            None,
+                        ) {
+                            Ok(data) => {
+                                let needed = desired_replicas - kept.len();
+                                let already_on: Vec<String> = kept.keys().cloned().collect();
+                                let already_hosts: HashSet<String> = already_on
+                                    .iter()
+                                    .filter_map(|id| self.config.disk_by_id(id).map(|d| d.host_key()))
+                                    .collect();
+                                // Prefer migrating to another host in the cluster that does not yet
+                                // hold a replica; only fall back to local disks on `target_host`
+                                // when no other eligible host exists.
+                                let remote_host_pool: Vec<String> = remaining_active_ids
+                                    .iter()
+                                    .filter(|id| {
+                                        self.config.disk_by_id(id).is_some_and(|d| {
+                                            let hk = d.host_key();
+                                            hk != target_host && !already_hosts.contains(&hk)
+                                        })
+                                    })
+                                    .cloned()
+                                    .collect();
+                                let mut candidates = if !remote_host_pool.is_empty() {
+                                    self.select_target_disks_from(&remote_host_pool, &already_on, needed)
+                                } else {
+                                    Vec::new()
+                                };
+                                if candidates.len() < needed {
+                                    let mut excl = already_on.clone();
+                                    excl.extend(candidates.iter().cloned());
+                                    let more = self.select_target_disks_from(
+                                        &remaining_active_ids,
+                                        &excl,
+                                        needed - candidates.len(),
+                                    );
+                                    candidates.extend(more);
+                                }
+                                for cand_id in candidates {
+                                    let cand_disk = self.config.disk_by_id(&cand_id).unwrap().clone();
+                                    let block_ids = self.allocate_and_write_blocks(
+                                        &cand_id, &cand_disk, &data, block_size,
+                                    )?;
+                                    allocated_during_decom.push((cand_id.clone(), block_ids.clone()));
+                                    kept.insert(cand_id, block_ids);
+                                    files_migrated += 1;
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "Warning: skipping unrecoverable file '{}' during decom of '{}': {}",
+                                    entry.virtual_path, target_disk_id, e
+                                );
+                            }
+                        }
+                    }
+                    if kept.len() < self.config.min_replication && !kept.is_empty() {
+                        return Err(ZilogError::CannotDecommissionBelowMin {
+                            disk_id: target_disk_id.clone(),
+                            active_after: kept.len(),
+                            min_replication: self.config.min_replication,
+                        });
+                    }
+                    if let Some(mut_entry) = self.metadata.files.get_mut(&vpath) {
+                        mut_entry.replica_blocks = kept;
+                    }
+                } else {
+                    let mut updated_chunks = entry.chunks.clone();
+                    let mut changed = false;
+                    for chunk in &mut updated_chunks {
+                        if !chunk.replica_blocks.contains_key(&target_disk_id) {
+                            continue;
+                        }
+                        changed = true;
+                        let mut kept: BTreeMap<String, Vec<u64>> = chunk
+                            .replica_blocks
+                            .iter()
+                            .filter(|(id, _)| *id != &target_disk_id && remaining_set.contains(*id))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        if kept.len() < desired_replicas {
+                            match self.read_verified_from_map(
+                                &entry.virtual_path,
+                                &chunk.replica_blocks,
+                                chunk.size,
+                                &chunk.sha256,
+                                None,
+                            ) {
+                                Ok(data) => {
+                                    let needed = desired_replicas - kept.len();
+                                    let already_on: Vec<String> = kept.keys().cloned().collect();
+                                    let already_hosts: HashSet<String> = already_on
+                                        .iter()
+                                        .filter_map(|id| {
+                                            self.config.disk_by_id(id).map(|d| d.host_key())
+                                        })
+                                        .collect();
+                                    let remote_host_pool: Vec<String> = remaining_active_ids
+                                        .iter()
+                                        .filter(|id| {
+                                            self.config.disk_by_id(id).is_some_and(|d| {
+                                                let hk = d.host_key();
+                                                hk != target_host && !already_hosts.contains(&hk)
+                                            })
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    let mut candidates = if !remote_host_pool.is_empty() {
+                                        self.select_target_disks_from(
+                                            &remote_host_pool,
+                                            &already_on,
+                                            needed,
+                                        )
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    if candidates.len() < needed {
+                                        let mut excl = already_on.clone();
+                                        excl.extend(candidates.iter().cloned());
+                                        let more = self.select_target_disks_from(
+                                            &remaining_active_ids,
+                                            &excl,
+                                            needed - candidates.len(),
+                                        );
+                                        candidates.extend(more);
+                                    }
+                                    for cand_id in candidates {
+                                        let cand_disk =
+                                            self.config.disk_by_id(&cand_id).unwrap().clone();
+                                        let block_ids = self.allocate_and_write_blocks(
+                                            &cand_id, &cand_disk, &data, block_size,
+                                        )?;
+                                        allocated_during_decom
+                                            .push((cand_id.clone(), block_ids.clone()));
+                                        kept.insert(cand_id, block_ids);
+                                        files_migrated += 1;
+                                    }
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "Warning: skipping unrecoverable chunk {} of '{}' during decom of '{}': {}",
+                                        chunk.index, entry.virtual_path, target_disk_id, e
+                                    );
+                                }
+                            }
+                        }
+                        if kept.len() < self.config.min_replication && !kept.is_empty() {
+                            return Err(ZilogError::CannotDecommissionBelowMin {
+                                disk_id: target_disk_id.clone(),
+                                active_after: kept.len(),
+                                min_replication: self.config.min_replication,
+                            });
+                        }
+                        chunk.replica_blocks = kept;
+                    }
+                    if changed && let Some(mut_entry) = self.metadata.files.get_mut(&vpath) {
+                        mut_entry.chunks = updated_chunks;
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = migrate_res {
+            // Roll back any partially allocated blocks and truncate zilog.blk back to pre-decom size.
+            if !allocated_during_decom.is_empty() {
+                eprintln!(
+                    "Decommission failed ({}); rolling back {} partially migrated block group(s)...",
+                    e,
+                    allocated_during_decom.len()
+                );
+                for (did, blks) in allocated_during_decom {
+                    self.metadata
+                        .allocators
+                        .entry(did)
+                        .or_default()
+                        .free(&blks);
+                }
+                self.compact_all_active_disks();
+            }
+            return Err(e);
+        }
+
+        self.metadata.allocators.remove(&target_disk_id);
         self.config.disks[idx].state = DiskState::Decommissioned;
         self.config.save(&self.config_path)?;
 
         self.save_and_sync_peers()?;
+
+        // Clean zilog.blk on the decommissioned disk now that all healthy replicas are safely migrated.
+        let target_disk = self.config.disks[idx].clone();
+        if let Some(ep) = target_disk.endpoint() {
+            let _ = crate::worker::remote_truncate(ep, 0);
+        } else {
+            let blk_path = target_disk.path.join(BLOCK_FILE);
+            if let Ok(f) = OpenOptions::new().write(true).open(&blk_path) {
+                let _ = f.set_len(0);
+            }
+        }
 
         Ok(DecomReport {
             disk_id: target_disk_id,
@@ -375,7 +647,7 @@ impl ZilogFs {
         }
 
         self.config.save(&self.config_path)?;
-        self.sync()
+        self.sync_under_replicated()
     }
 
     /// Updates the human-readable description for a configured disk.
@@ -414,6 +686,7 @@ impl ZilogFs {
 
     /// Removes metadata entries for unrecoverable files that have 0 surviving replicas on any disk.
     pub fn prune_lost_files(&mut self) -> Result<(usize, u64)> {
+        let _ = self.sync_under_replicated();
         let lost: Vec<String> = self
             .metadata
             .files
@@ -512,27 +785,71 @@ impl ZilogFs {
         let mut unrecoverable_files = Vec::new();
 
         let active_set: HashSet<String> = active_ids.iter().cloned().collect();
+        let block_size_u64 = self.config.block_size as u64;
+        let disk_blk_lens: HashMap<String, u64> = if only_under_replicated {
+            let active_cfgs: Vec<DiskConfig> = active_ids
+                .iter()
+                .filter_map(|id| self.config.disk_by_id(id).cloned())
+                .collect();
+            std::thread::scope(|s| {
+                let handles: Vec<_> = active_cfgs
+                    .into_iter()
+                    .map(|d| {
+                        s.spawn(move || {
+                            let len = if let Some(ep) = d.endpoint() {
+                                crate::worker::remote_health(ep)
+                                    .ok()
+                                    .map(|st| st.blk_bytes)
+                                    .unwrap_or(0)
+                            } else {
+                                fs::metadata(d.path.join(BLOCK_FILE))
+                                    .map(|m| m.len())
+                                    .unwrap_or(0)
+                            };
+                            (d.id, len)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            })
+        } else {
+            HashMap::new()
+        };
+
         let vpaths: Vec<String> = self.metadata.files.keys().cloned().collect();
-        for vpath in vpaths {
+        let total_files = vpaths.len();
+        let mut last_progress = std::time::Instant::now();
+        for (idx, vpath) in vpaths.into_iter().enumerate() {
+            if last_progress.elapsed() >= std::time::Duration::from_secs(2) {
+                let pct = if total_files > 0 {
+                    (idx as f64 * 100.0) / total_files as f64
+                } else {
+                    100.0
+                };
+                eprintln!(
+                    "Sync progress: {idx}/{total_files} ({pct:.1}%) | checked={files_checked} repaired={replicas_created} unrecoverable={} synced={}",
+                    unrecoverable_files.len(),
+                    super::display::format_bytes(bytes_synced)
+                );
+                last_progress = std::time::Instant::now();
+            }
             let mut entry = self.metadata.files.get(&vpath).unwrap().clone();
             if entry.size == 0 {
                 continue;
             }
             if only_under_replicated {
+                let rep_ok = |(id, blocks): (&String, &Vec<u64>)| {
+                    if !active_set.contains(id) {
+                        return false;
+                    }
+                    let blk_len = disk_blk_lens.get(id).copied().unwrap_or(0);
+                    blocks.iter().all(|&b| (b + 1) * block_size_u64 <= blk_len)
+                };
                 let is_ok = if entry.chunks.is_empty() {
-                    entry
-                        .replica_blocks
-                        .keys()
-                        .filter(|id| active_set.contains(*id))
-                        .count()
-                        >= target_count
+                    entry.replica_blocks.iter().filter(|kv| rep_ok(*kv)).count() >= target_count
                 } else {
                     entry.chunks.iter().all(|c| {
-                        c.replica_blocks
-                            .keys()
-                            .filter(|id| active_set.contains(*id))
-                            .count()
-                            >= target_count
+                        c.replica_blocks.iter().filter(|kv| rep_ok(*kv)).count() >= target_count
                     })
                 };
                 if is_ok {
@@ -594,7 +911,11 @@ impl ZilogFs {
             }
         }
 
-        if !only_under_replicated || replicas_created > 0 || bytes_synced > 0 {
+        if !only_under_replicated
+            || replicas_created > 0
+            || bytes_synced > 0
+            || !unrecoverable_files.is_empty()
+        {
             self.reclaim_orphan_blocks();
             self.compact_all_active_disks();
             self.save_and_sync_peers()?;
@@ -698,7 +1019,8 @@ impl ZilogFs {
 
     /// Rebalances file replicas evenly across all active disks and compacts `zilog.blk` holes.
     pub fn rebalance(&mut self) -> Result<RebalanceReport> {
-        self.sync()?;
+        self.sync_under_replicated()?;
+        self.reclaim_orphan_blocks();
 
         let active_ids: Vec<String> = self
             .config
@@ -706,6 +1028,11 @@ impl ZilogFs {
             .into_iter()
             .map(|d| d.id.clone())
             .collect();
+        eprintln!(
+            "Rebalancing across {} active disk(s) ({} files)...",
+            active_ids.len(),
+            self.metadata.files.len()
+        );
         if active_ids.len() < 2 {
             let compacted = self.compact_all_active_disk_holes()?;
             self.save_and_sync_peers()?;
@@ -747,6 +1074,8 @@ impl ZilogFs {
 
         let mut replicas_moved = 0usize;
         let mut bytes_moved = 0u64;
+        let mut blocks_compacted = self.compact_all_active_disk_holes()?;
+        let mut skipped: HashSet<(String, Option<usize>)> = HashSet::new();
 
         loop {
             let (max_id, max_load) = load
@@ -821,7 +1150,7 @@ impl ZilogFs {
                     let new_max = max_load - b;
                     let new_min = min_load + b;
                     let new_gap = new_max.abs_diff(new_min);
-                    if new_gap < cur_gap {
+                    if new_gap < cur_gap && !skipped.contains(&(vpath.clone(), chunk_idx)) {
                         Some((new_gap, vpath, chunk_idx, sz, sha, b))
                     } else {
                         None
@@ -838,7 +1167,14 @@ impl ZilogFs {
                 None => &entry.replica_blocks,
                 Some(idx) => &entry.chunks[idx].replica_blocks,
             };
-            let data = self.read_verified_from_map(&vpath, rep_map, sz, &sha, None)?;
+            let data = match self.read_verified_from_map(&vpath, rep_map, sz, &sha, None) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("Warning: skipping unrecoverable '{vpath}' during rebalance: {e}");
+                    skipped.insert((vpath, chunk_idx));
+                    continue;
+                }
+            };
             let min_disk = self.config.disk_by_id(&min_id).unwrap().clone();
             let new_blocks =
                 self.allocate_and_write_blocks(&min_id, &min_disk, &data, block_size)?;
@@ -864,7 +1200,7 @@ impl ZilogFs {
             bytes_moved += sz;
         }
 
-        let blocks_compacted = self.compact_all_active_disk_holes()?;
+        blocks_compacted += self.compact_all_active_disk_holes()?;
         self.save_and_sync_peers()?;
 
         let _ = append_sync_log(
@@ -978,12 +1314,16 @@ impl ZilogFs {
         let active: Vec<DiskConfig> = self.config.active_disks().into_iter().cloned().collect();
 
         for disk in active {
-            let new_blocks = self
-                .metadata
-                .allocators
-                .get_mut(&disk.id)
-                .map(|alloc| alloc.compact_tail())
-                .unwrap_or(0);
+            let Some(alloc) = self.metadata.allocators.get_mut(&disk.id) else {
+                continue;
+            };
+            let old_blocks = alloc.next_block;
+            let new_blocks = alloc.compact_tail();
+            // Only truncate when trailing blocks were actually freed; never blindly shrink a
+            // worker's zilog.blk using a potentially stale allocator snapshot.
+            if new_blocks >= old_blocks {
+                continue;
+            }
             let target_len = new_blocks * block_size;
             if let Some(ep) = disk.endpoint() {
                 let _ = crate::worker::remote_truncate(ep, target_len);
@@ -1060,16 +1400,35 @@ impl ZilogFs {
             }
 
             let mut moves: Vec<(u64, u64)> = Vec::new();
-            loop {
+            let (mut next_block, free_vec) = {
                 let alloc = self.metadata.allocators.get_mut(&disk_id).unwrap();
-                alloc.compact_tail();
-                if alloc.free_blocks.is_empty() || alloc.next_block == 0 {
+                alloc.free_blocks.sort_unstable();
+                alloc.free_blocks.dedup();
+                (alloc.next_block, std::mem::take(&mut alloc.free_blocks))
+            };
+            let mut free_set: HashSet<u64> = free_vec.iter().copied().collect();
+            let mut free_queue: std::collections::VecDeque<u64> = free_vec.into();
+
+            loop {
+                while next_block > 0 && free_set.remove(&(next_block - 1)) {
+                    next_block -= 1;
+                }
+                if next_block == 0 {
                     break;
                 }
-                alloc.free_blocks.sort_unstable();
-                let dst_blk = alloc.free_blocks[0];
-                let src_blk = alloc.next_block - 1;
+                let mut dst_opt = None;
+                while let Some(cand) = free_queue.pop_front() {
+                    if cand < next_block && free_set.remove(&cand) {
+                        dst_opt = Some(cand);
+                        break;
+                    }
+                }
+                let Some(dst_blk) = dst_opt else {
+                    break;
+                };
+                let src_blk = next_block - 1;
                 if dst_blk >= src_blk {
+                    free_set.insert(dst_blk);
                     break;
                 }
 
@@ -1088,13 +1447,18 @@ impl ZilogFs {
                     }
                 }
 
-                alloc.free_blocks.remove(0);
-                alloc.free_blocks.push(src_blk);
-                alloc.compact_tail();
+                next_block -= 1;
+            }
+            while next_block > 0 && free_set.remove(&(next_block - 1)) {
+                next_block -= 1;
+            }
+            {
+                let alloc = self.metadata.allocators.get_mut(&disk_id).unwrap();
+                alloc.next_block = next_block;
+                alloc.free_blocks = free_set.into_iter().filter(|&b| b < next_block).collect();
             }
 
-            let final_len =
-                self.metadata.allocators.get(&disk_id).unwrap().next_block * block_size as u64;
+            let final_len = next_block * block_size as u64;
 
             if let Some(ep) = disk.endpoint() {
                 crate::worker::remote_relocate_blocks(ep, block_size, &moves, final_len)?;

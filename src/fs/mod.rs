@@ -61,6 +61,7 @@ pub struct ClusterStatus {
     pub decommissioned_disks: Vec<DiskConfig>,
     pub total_files: usize,
     pub under_replicated_files: usize,
+    pub missing_files: usize,
 }
 
 /// Actual on-disk and underlying filesystem size metrics for a single backing disk.

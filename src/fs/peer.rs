@@ -212,8 +212,17 @@ pub(crate) fn acquire_cluster_lock(config_path: &Path, readonly: bool) -> Result
 }
 
 /// Returns the sync log file path associated with a cluster config.
+/// Production configs under `/etc/zilog-fs` log to `/var/zilog-fs/` instead of `/etc/zilog-fs/`.
 pub fn sync_log_path(config_path: &Path) -> PathBuf {
-    config_path.with_extension("sync.log")
+    if config_path.starts_with("/etc/zilog-fs") {
+        let stem = config_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("zilog-fs");
+        PathBuf::from(format!("/var/zilog-fs/{stem}.sync.log"))
+    } else {
+        config_path.with_extension("sync.log")
+    }
 }
 
 /// Reads the last `limit` lines from the cluster's sync log.
@@ -233,6 +242,11 @@ pub fn read_sync_log(config_path: &Path, limit: usize) -> Result<Vec<String>> {
 
 pub(crate) fn append_sync_log(config_path: &Path, op: &str, events: &[String]) -> Result<()> {
     let path = sync_log_path(config_path);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
     let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
     let ts = format_utc_now();
     for ev in events {
