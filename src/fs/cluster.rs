@@ -412,6 +412,40 @@ impl ZilogFs {
         self.sync_internal(true)
     }
 
+    /// Removes metadata entries for unrecoverable files that have 0 surviving replicas on any disk.
+    pub fn prune_lost_files(&mut self) -> Result<(usize, u64)> {
+        let lost: Vec<String> = self
+            .metadata
+            .files
+            .iter()
+            .filter(|(_, e)| {
+                if e.size == 0 {
+                    return false;
+                }
+                if !e.chunks.is_empty() {
+                    e.chunks.iter().any(|c| c.replica_blocks.is_empty())
+                } else {
+                    e.replica_blocks.is_empty()
+                }
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        let mut removed_bytes = 0u64;
+        for vpath in &lost {
+            if let Some(entry) = self.metadata.files.remove(vpath) {
+                removed_bytes += entry.size;
+                self.free_entry_blocks(&entry);
+            }
+        }
+        if !lost.is_empty() {
+            self.reclaim_orphan_blocks();
+            self.compact_all_active_disks();
+            self.save_and_sync_peers()?;
+        }
+        Ok((lost.len(), removed_bytes))
+    }
+
     fn sync_internal(&mut self, only_under_replicated: bool) -> Result<SyncReport> {
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)

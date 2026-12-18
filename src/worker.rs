@@ -264,13 +264,53 @@ fn parse_query(query: &str) -> HashMap<String, String> {
     map
 }
 
+fn encode_ids(ids: &[u64]) -> String {
+    if ids.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    let mut run_start = ids[0];
+    let mut run_end = ids[0];
+    for &id in &ids[1..] {
+        if id == run_end.saturating_add(1) {
+            run_end = id;
+        } else {
+            if run_start == run_end {
+                parts.push(run_start.to_string());
+            } else {
+                parts.push(format!("{run_start}-{run_end}"));
+            }
+            run_start = id;
+            run_end = id;
+        }
+    }
+    if run_start == run_end {
+        parts.push(run_start.to_string());
+    } else {
+        parts.push(format!("{run_start}-{run_end}"));
+    }
+    parts.join(",")
+}
+
 fn parse_ids(s: &str) -> std::result::Result<Vec<u64>, String> {
     if s.is_empty() {
         return Ok(Vec::new());
     }
-    s.split(',')
-        .map(|part| part.parse::<u64>().map_err(|e| format!("bad block id: {e}")))
-        .collect()
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        if let Some((a, b)) = part.split_once('-') {
+            let start = a.parse::<u64>().map_err(|e| format!("bad block id: {e}"))?;
+            let end = b.parse::<u64>().map_err(|e| format!("bad block id: {e}"))?;
+            if end < start {
+                return Err(format!("bad block id range: {part}"));
+            }
+            out.extend(start..=end);
+        } else {
+            let id = part.parse::<u64>().map_err(|e| format!("bad block id: {e}"))?;
+            out.push(id);
+        }
+    }
+    Ok(out)
 }
 
 fn handle_health(data_dir: &Path) -> Response<std::io::Cursor<Vec<u8>>> {
@@ -505,10 +545,9 @@ pub fn remote_write_blocks(
     data: &[u8],
     block_size: usize,
 ) -> Result<()> {
-    let ids_str: Vec<String> = block_ids.iter().map(u64::to_string).collect();
     let url = format!(
         "{endpoint}/blocks/write?ids={}&block_size={block_size}",
-        ids_str.join(",")
+        encode_ids(block_ids)
     );
     http_agent()
         .post(&url)
@@ -523,10 +562,9 @@ pub fn remote_read_blocks(
     total_size: u64,
     block_size: usize,
 ) -> Result<Vec<u8>> {
-    let ids_str: Vec<String> = block_ids.iter().map(u64::to_string).collect();
     let url = format!(
         "{endpoint}/blocks/read?ids={}&size={total_size}&block_size={block_size}",
-        ids_str.join(",")
+        encode_ids(block_ids)
     );
     let resp = ureq::get(&url)
         .timeout(std::time::Duration::from_secs(60))

@@ -191,6 +191,9 @@ enum Commands {
         /// Number of recent log lines to display with --status
         #[arg(short = 'n', long, default_value_t = 30)]
         lines: usize,
+        /// Remove metadata entries for unrecoverable files with 0 surviving replicas
+        #[arg(long = "prune-lost")]
+        prune_lost: bool,
     },
 
     /// Show recent sync/rebalance log entries
@@ -648,9 +651,22 @@ fn run(cli: Cli) -> Result<()> {
                 report.under_replicated_remaining
             );
         }
-        Commands::Sync { status, lines } => {
+        Commands::Sync {
+            status,
+            lines,
+            prune_lost,
+        } => {
             if status {
                 print_sync_log(&cli.config, lines)?;
+            } else if prune_lost {
+                let mut zfs = ZilogFs::open(&cli.config)?;
+                let (count, bytes) = zfs.prune_lost_files()?;
+                println!(
+                    "Pruned {} unrecoverable 0-replica file(s) ({} B / {})",
+                    count,
+                    bytes,
+                    zilog_fs::fs::format_bytes(bytes)
+                );
             } else {
                 let mut zfs = ZilogFs::open(&cli.config)?;
                 let report = zfs.sync()?;
@@ -757,6 +773,12 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let cfg = if let Some(cfg_path) = worker_config {
                 let mut loaded = zilog_fs::worker::WorkerConfig::load(&cfg_path)?;
+                if loaded.clean_on_join {
+                    // Auto-disable clean_on_join on disk so future service restarts never wipe zilog.blk.
+                    let mut persisted = loaded.clone();
+                    persisted.clean_on_join = false;
+                    let _ = persisted.save(&cfg_path);
+                }
                 if clean {
                     loaded.clean_on_join = true;
                 }
