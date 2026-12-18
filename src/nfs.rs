@@ -92,8 +92,12 @@ struct StagedFile {
     seq: u64,
 }
 
+type FileStamp = (Option<SystemTime>, u64);
+type ClusterStamp = (FileStamp, FileStamp, FileStamp);
+
 struct CachedReadState {
-    meta_stamp: ((Option<SystemTime>, u64), (Option<SystemTime>, u64)),
+    meta_stamp: ClusterStamp,
+    edits_offset: u64,
     zfs: ZilogFs,
 }
 
@@ -138,9 +142,13 @@ impl ZilogNfs {
         }
     }
 
-    fn meta_stamp(cfg: &Path) -> ((Option<SystemTime>, u64), (Option<SystemTime>, u64)) {
+    fn meta_stamp(cfg: &Path) -> ClusterStamp {
         let meta_path = ClusterMetadata::master_meta_path(cfg);
         let edits_path = ClusterMetadata::edits_path(cfg);
+        let m0 = match fs::metadata(cfg) {
+            Ok(m) => (m.modified().ok(), m.len()),
+            Err(_) => (None, 0),
+        };
         let m1 = match fs::metadata(&meta_path) {
             Ok(m) => (m.modified().ok(), m.len()),
             Err(_) => (None, 0),
@@ -149,7 +157,36 @@ impl ZilogNfs {
             Ok(m) => (m.modified().ok(), m.len()),
             Err(_) => (None, 0),
         };
-        (m1, m2)
+        (m0, m1, m2)
+    }
+
+    fn refresh_cached_state(
+        cfg: &Path,
+        guard: &mut Option<CachedReadState>,
+        cur_stamp: ClusterStamp,
+    ) -> std::result::Result<(), nfsstat3> {
+        if let Some(c) = guard.as_mut() {
+            if c.meta_stamp == cur_stamp {
+                return Ok(());
+            }
+            // Fast path (HDFS NameNode style): base SQLite snapshot unchanged and edits only grew.
+            if c.meta_stamp.1 == cur_stamp.1 && cur_stamp.2.1 >= c.edits_offset {
+                let reload_cfg = c.meta_stamp.0 != cur_stamp.0;
+                if let Ok(new_off) = c.zfs.catch_up_edits(c.edits_offset, reload_cfg) {
+                    c.edits_offset = new_off;
+                    c.meta_stamp = cur_stamp;
+                    return Ok(());
+                }
+            }
+        }
+        let zfs = ZilogFs::open_readonly(cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+        let new_stamp = Self::meta_stamp(cfg);
+        *guard = Some(CachedReadState {
+            edits_offset: new_stamp.2.1,
+            meta_stamp: new_stamp,
+            zfs,
+        });
+        Ok(())
     }
 
     async fn with_readonly<F, R>(&self, f: F) -> std::result::Result<R, nfsstat3>
@@ -171,19 +208,8 @@ impl ZilogNfs {
         tokio::task::spawn_blocking(move || {
             let mut guard = cache.blocking_write();
             let cur_stamp = Self::meta_stamp(&cfg);
-            if let Some(c) = guard.as_ref()
-                && c.meta_stamp == cur_stamp
-            {
-                return f(&c.zfs);
-            }
-            let zfs = ZilogFs::open_readonly(&cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
-            let res = f(&zfs);
-            let new_stamp = Self::meta_stamp(&cfg);
-            *guard = Some(CachedReadState {
-                meta_stamp: new_stamp,
-                zfs,
-            });
-            res
+            Self::refresh_cached_state(&cfg, &mut guard, cur_stamp)?;
+            f(&guard.as_ref().unwrap().zfs)
         })
         .await
         .map_err(|_| nfsstat3::NFS3ERR_IO)?
@@ -200,21 +226,13 @@ impl ZilogNfs {
         let _lock = ZilogFs::lock_cluster(cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
         let mut guard = cache.blocking_write();
         let stamp = Self::meta_stamp(cfg);
-        let need_reload = match guard.as_ref() {
-            Some(c) => c.meta_stamp != stamp,
-            None => true,
-        };
-        if need_reload {
-            let zfs = ZilogFs::open_readonly(cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
-            *guard = Some(CachedReadState {
-                meta_stamp: stamp,
-                zfs,
-            });
-        }
+        Self::refresh_cached_state(cfg, &mut guard, stamp)?;
         let c = guard.as_mut().unwrap();
         let res = f(&mut c.zfs);
         if res.is_ok() {
-            c.meta_stamp = Self::meta_stamp(cfg);
+            let new_stamp = Self::meta_stamp(cfg);
+            c.edits_offset = new_stamp.2.1;
+            c.meta_stamp = new_stamp;
         } else {
             // Invalidate on error so next op reloads clean state.
             *guard = None;

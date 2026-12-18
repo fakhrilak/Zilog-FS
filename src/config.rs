@@ -69,6 +69,8 @@ pub struct ZilogConfig {
     pub cluster_token: String,
     #[serde(default)]
     pub peers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_hosts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -131,6 +133,7 @@ impl ZilogConfig {
             offline_grace_secs: default_offline_grace_secs(),
             cluster_token: Self::generate_token(),
             peers: Vec::new(),
+            revoked_hosts: Vec::new(),
             vip: None,
             vip_interface: None,
             vip_priority: default_vip_priority(),
@@ -138,6 +141,12 @@ impl ZilogConfig {
         };
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Returns true if `host_or_ip` was evicted/revoked from the cluster.
+    pub fn is_host_revoked(&self, host_or_ip: &str) -> bool {
+        let h = host_or_ip.trim();
+        !h.is_empty() && self.revoked_hosts.iter().any(|r| r == h)
     }
 
     /// Loads configuration from a TOML file and validates it.

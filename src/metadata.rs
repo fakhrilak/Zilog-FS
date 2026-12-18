@@ -4,7 +4,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const META_FILE: &str = "zilog.meta";
@@ -214,14 +214,41 @@ impl ClusterMetadata {
     }
 
     fn replay_edits(&mut self, config_path: &Path) -> Result<()> {
+        let _ = self.replay_edits_from_offset(config_path, 0)?;
+        Ok(())
+    }
+
+    /// Incrementally replays append-only `<config>.edits` starting at `byte_offset`,
+    /// returning the new byte offset after the last complete newline-terminated record.
+    pub fn replay_edits_from_offset(
+        &mut self,
+        config_path: &Path,
+        byte_offset: u64,
+    ) -> Result<u64> {
         let edits_path = Self::edits_path(config_path);
         if !edits_path.exists() {
-            return Ok(());
+            return Ok(0);
         }
-        let file = fs::File::open(&edits_path)?;
-        let reader = BufReader::new(file);
-        for line in reader.lines() {
-            let line = line?;
+        let mut file = fs::File::open(&edits_path)?;
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if byte_offset >= len {
+            return Ok(byte_offset.min(len));
+        }
+        file.seek(SeekFrom::Start(byte_offset))?;
+        let mut reader = BufReader::new(file);
+        let mut pos = byte_offset;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                break;
+            }
+            if !line.ends_with('\n') {
+                // Writer may be mid-line; stop here and retry on next read.
+                break;
+            }
+            pos += n as u64;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -297,7 +324,7 @@ impl ClusterMetadata {
                 }
             }
         }
-        Ok(())
+        Ok(pos)
     }
 
     /// Appends a single edit record to `<config>.edits` in O(1) time (HDFS NameNode style),

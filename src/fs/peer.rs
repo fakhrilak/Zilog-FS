@@ -115,8 +115,27 @@ impl ZilogFs {
     /// Registers an active-active peer Master URL in `zilog-fs.toml`.
     pub fn add_peer(&mut self, peer_url: &str) -> Result<()> {
         let norm = peer_url.trim_end_matches('/').to_string();
+        let peer_host = norm
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .split('/')
+            .next()
+            .unwrap_or(&norm)
+            .split(':')
+            .next()
+            .unwrap_or(&norm)
+            .to_string();
+        let mut changed = false;
+        let prev_revoked = self.config.revoked_hosts.len();
+        self.config.revoked_hosts.retain(|h| h != &peer_host);
+        if self.config.revoked_hosts.len() != prev_revoked {
+            changed = true;
+        }
         if !self.config.peers.contains(&norm) {
             self.config.peers.push(norm);
+            changed = true;
+        }
+        if changed {
             self.config.save(&self.config_path)?;
         }
         Ok(())
@@ -145,9 +164,32 @@ impl ZilogFs {
         }
 
         if let Ok(incoming_cfg) = toml::from_str::<ZilogConfig>(peer_cfg_toml) {
-            // Preserve local peers and VIP settings while syncing disks/replication settings.
+            // Preserve local peers and VIP settings while syncing disks/replication settings,
+            // and drop any peer whose host was removed from the cluster disk list.
+            let incoming_peers = incoming_cfg.peers.clone();
             let mut merged = incoming_cfg;
-            merged.peers = self.config.peers.clone();
+            let active_disk_hosts: std::collections::HashSet<String> = merged
+                .disks
+                .iter()
+                .map(|d| d.host_key())
+                .collect();
+            let mut next_peers = self.config.peers.clone();
+            if !active_disk_hosts.is_empty() {
+                next_peers.retain(|p| {
+                    let p_host = p
+                        .trim_start_matches("http://")
+                        .trim_start_matches("https://")
+                        .split('/')
+                        .next()
+                        .unwrap_or(p)
+                        .split(':')
+                        .next()
+                        .unwrap_or(p);
+                    (active_disk_hosts.contains(p_host) || incoming_peers.contains(p))
+                        && !merged.is_host_revoked(p_host)
+                });
+            }
+            merged.peers = next_peers;
             merged.vip = self.config.vip.clone();
             merged.vip_interface = self.config.vip_interface.clone();
             merged.vip_priority = self.config.vip_priority;

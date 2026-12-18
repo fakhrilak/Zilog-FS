@@ -62,6 +62,10 @@ pub struct ClusterStatus {
     pub total_files: usize,
     pub under_replicated_files: usize,
     pub missing_files: usize,
+    pub total_fs_bytes: u64,
+    pub used_fs_bytes: u64,
+    pub avail_fs_bytes: u64,
+    pub logical_data_bytes: u64,
 }
 
 /// Actual on-disk and underlying filesystem size metrics for a single backing disk.
@@ -136,12 +140,12 @@ impl ZilogFs {
 
     fn open_internal(config_path: impl AsRef<Path>, readonly: bool) -> Result<Self> {
         let config_path = config_path.as_ref().to_path_buf();
-        let config = ZilogConfig::load(&config_path)?;
         let lock_file = if readonly {
             None
         } else {
             Some(acquire_cluster_lock(&config_path, false)?)
         };
+        let config = ZilogConfig::load(&config_path)?;
         let active = config.active_disks();
         if !readonly {
             for disk in &active {
@@ -168,6 +172,16 @@ impl ZilogFs {
 
     pub fn config(&self) -> &ZilogConfig {
         &self.config
+    }
+
+    /// Incrementally reloads `<config>.edits` from `edits_offset` (and reloads config if needed)
+    /// without re-reading the full SQLite snapshot, keeping NFS/S3 caches sub-millisecond.
+    pub fn catch_up_edits(&mut self, edits_offset: u64, reload_config: bool) -> Result<u64> {
+        if reload_config {
+            self.config = ZilogConfig::load(&self.config_path)?;
+        }
+        self.metadata
+            .replay_edits_from_offset(&self.config_path, edits_offset)
     }
 
     pub(crate) fn save_and_sync_peers(&mut self) -> Result<()> {

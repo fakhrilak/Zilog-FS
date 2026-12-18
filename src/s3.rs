@@ -59,9 +59,11 @@ pub fn serve_master(
                 }
                 Err(_) => false,
             };
-            if needs_sync && let Ok(mut zfs) = ZilogFs::open(bg_cfg.as_path()) {
-                let _ = zfs.pull_from_peers();
-                let _ = zfs.sync_under_replicated();
+            if needs_sync {
+                if let Ok(mut zfs) = ZilogFs::open(bg_cfg.as_path()) {
+                    let _ = zfs.pull_from_peers();
+                }
+                let _ = ZilogFs::sync_cooperative(bg_cfg.as_path(), true);
             }
         });
     }
@@ -252,6 +254,12 @@ fn run_vip_ha_loop(vip: &str, iface: &str, priority: u32, peers: &[String]) {
         }
     }
 
+    // Passive/standby master: clear any stale VIP address on startup to prevent split-brain.
+    let _ = std::process::Command::new("ip")
+        .args(["addr", "del", vip, "dev", iface])
+        .status();
+    HOLDING_VIP.store(false, Ordering::Relaxed);
+
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_millis(500))
         .timeout(Duration::from_millis(1000))
@@ -292,6 +300,10 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                 .iter()
                 .find(|h| h.field.equiv("X-Zilog-Token"))
                 .map(|h| h.value.as_str().to_string());
+            let remote_ip = req
+                .remote_addr()
+                .map(|a| a.ip().to_string())
+                .unwrap_or_default();
 
             let resp = match (method, path) {
             (Method::Get, "/cluster/ping") => {
@@ -307,7 +319,16 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                         Ok(join) => match ZilogFs::open(cfg_path.as_path()) {
                             Ok(mut zfs) => {
                                 let expected = &zfs.config().cluster_token;
-                                if !expected.is_empty()
+                                if !remote_ip.is_empty() && zfs.config().is_host_revoked(&remote_ip)
+                                {
+                                    Response::from_data(
+                                        format!(
+                                            "Forbidden: host '{remote_ip}' was removed from the cluster"
+                                        )
+                                        .into_bytes(),
+                                    )
+                                    .with_status_code(StatusCode(403))
+                                } else if !expected.is_empty()
                                     && join.token.as_deref() != Some(expected.as_str())
                                 {
                                     Response::from_data(
@@ -380,8 +401,14 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
             (Method::Get, "/cluster/status") => match ZilogFs::open_readonly(cfg_path.as_path()) {
                 Ok(zfs) => {
                     let expected = &zfs.config().cluster_token;
-                    if !expected.is_empty()
-                        && req_token.as_deref().is_some()
+                    if !remote_ip.is_empty() && zfs.config().is_host_revoked(&remote_ip) {
+                        Response::from_data(
+                            format!("Forbidden: host '{remote_ip}' was removed from the cluster")
+                                .into_bytes(),
+                        )
+                        .with_status_code(StatusCode(403))
+                    } else if !expected.is_empty()
+                        && (!query.is_empty() || req_token.is_some())
                         && req_token.as_deref() != Some(expected.as_str())
                     {
                         Response::from_data(b"Unauthorized".to_vec())
@@ -399,14 +426,25 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                     } else {
                         let st = zfs.status();
                         let want_df = query_param(query, "df").as_deref() == Some("1");
+                        let pct = if st.total_fs_bytes > 0 {
+                            ((st.used_fs_bytes as f64 / st.total_fs_bytes as f64) * 100.0).round()
+                                as u64
+                        } else {
+                            0
+                        };
                         let mut out = format!(
-                            "zilog-FS Status:\n  Replication: {} (min: {}, block_size: {}B)\n  Files: {} (under-replicated: {}, missing/0-replica: {})\n  Active disks ({}):\n",
+                            "zilog-FS Status:\n  Replication: {} (min: {}, block_size: {}B)\n  Files: {} (under-replicated: {}, missing/0-replica: {})\n  Capacity: {} / {} used ({}%, avail: {}) | Logical data: {}\n  Active disks ({}):\n",
                             st.replication_factor,
                             st.min_replication,
                             st.block_size,
                             st.total_files,
                             st.under_replicated_files,
                             st.missing_files,
+                            crate::fs::format_bytes(st.used_fs_bytes),
+                            crate::fs::format_bytes(st.total_fs_bytes),
+                            pct,
+                            crate::fs::format_bytes(st.avail_fs_bytes),
+                            crate::fs::format_bytes(st.logical_data_bytes),
                             st.active_disks.len()
                         );
                         for d in &st.active_disks {
@@ -431,21 +469,105 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                 Err(e) => Response::from_data(e.to_string().into_bytes())
                     .with_status_code(StatusCode(500)),
             },
+            (Method::Post, "/cluster/evict-self") => {
+                match ZilogFs::open_readonly(cfg_path.as_path()) {
+                    Ok(zfs) => {
+                        let expected = &zfs.config().cluster_token;
+                        if !expected.is_empty() && req_token.as_deref() != Some(expected.as_str()) {
+                            Response::from_data(b"Unauthorized".to_vec())
+                                .with_status_code(StatusCode(401))
+                        } else {
+                            if let Some(ref vip) = zfs.config().vip {
+                                let iface = zfs
+                                    .config()
+                                    .vip_interface
+                                    .as_deref()
+                                    .unwrap_or("eth0");
+                                let _ = std::process::Command::new("ip")
+                                    .args(["addr", "del", vip, "dev", iface])
+                                    .status();
+                                HOLDING_VIP.store(false, Ordering::Relaxed);
+                            }
+                            let _ = fs::remove_file(cfg_path.as_path());
+                            let _ = fs::remove_file(cfg_path.with_extension("toml.lock"));
+                            let _ = fs::remove_file(
+                                crate::metadata::ClusterMetadata::master_meta_path(cfg_path.as_path()),
+                            );
+                            let _ = fs::remove_file(
+                                crate::metadata::ClusterMetadata::edits_path(cfg_path.as_path()),
+                            );
+                            if cfg_path.starts_with("/etc/zilog-fs") {
+                                let wpath = std::path::Path::new("/etc/zilog-fs/worker.toml");
+                                if let Ok(wcfg) = crate::worker::WorkerConfig::load(wpath) {
+                                    let disk_paths: Vec<std::path::PathBuf> =
+                                        wcfg.disks.into_iter().map(|d| d.path).collect();
+                                    crate::worker::clean_worker_disk_dirs(&disk_paths);
+                                }
+                                let _ = fs::remove_file(wpath);
+                            }
+                            println!("Node evicted from cluster via /cluster/evict-self; local disks, cluster config & token removed, stopping services.");
+                            std::thread::spawn(|| {
+                                std::thread::sleep(std::time::Duration::from_millis(300));
+                                let _ = std::process::Command::new("systemctl")
+                                    .args([
+                                        "disable",
+                                        "--now",
+                                        "zilog-fs-worker.service",
+                                        "zilog-fs-master.service",
+                                    ])
+                                    .status();
+                                std::process::exit(0);
+                            });
+                            Response::from_data(b"EVICTED".to_vec())
+                                .with_status_code(StatusCode(200))
+                        }
+                    }
+                    Err(_) => Response::from_data(b"OK".to_vec()).with_status_code(StatusCode(200)),
+                }
+            }
             (Method::Get, "/cluster/df") => match ZilogFs::open_readonly(cfg_path.as_path()) {
                 Ok(zfs) => {
-                    let table = format_disk_usage_table(&zfs.disk_usage());
-                    Response::from_data(table.into_bytes()).with_status_code(StatusCode(200))
+                    let expected = &zfs.config().cluster_token;
+                    if !remote_ip.is_empty() && zfs.config().is_host_revoked(&remote_ip) {
+                        Response::from_data(
+                            format!("Forbidden: host '{remote_ip}' was removed from the cluster")
+                                .into_bytes(),
+                        )
+                        .with_status_code(StatusCode(403))
+                    } else if !expected.is_empty()
+                        && req_token.as_deref() != Some(expected.as_str())
+                    {
+                        Response::from_data(b"Unauthorized".to_vec())
+                            .with_status_code(StatusCode(401))
+                    } else {
+                        let table = format_disk_usage_table(&zfs.disk_usage());
+                        Response::from_data(table.into_bytes()).with_status_code(StatusCode(200))
+                    }
                 }
                 Err(e) => Response::from_data(e.to_string().into_bytes())
                     .with_status_code(StatusCode(500)),
             },
             (Method::Get, "/cluster/ls") => match ZilogFs::open_readonly(cfg_path.as_path()) {
                 Ok(zfs) => {
-                    let path = query_param(query, "path").unwrap_or_else(|| "/".to_string());
-                    let long = query_param(query, "long").as_deref() == Some("1");
-                    let desc = query_param(query, "desc").as_deref() == Some("1");
-                    let out = format_ls_output(&zfs, &path, long, desc);
-                    Response::from_data(out.into_bytes()).with_status_code(StatusCode(200))
+                    let expected = &zfs.config().cluster_token;
+                    if !remote_ip.is_empty() && zfs.config().is_host_revoked(&remote_ip) {
+                        Response::from_data(
+                            format!("Forbidden: host '{remote_ip}' was removed from the cluster")
+                                .into_bytes(),
+                        )
+                        .with_status_code(StatusCode(403))
+                    } else if !expected.is_empty()
+                        && req_token.as_deref() != Some(expected.as_str())
+                    {
+                        Response::from_data(b"Unauthorized".to_vec())
+                            .with_status_code(StatusCode(401))
+                    } else {
+                        let path = query_param(query, "path").unwrap_or_else(|| "/".to_string());
+                        let long = query_param(query, "long").as_deref() == Some("1");
+                        let desc = query_param(query, "desc").as_deref() == Some("1");
+                        let out = format_ls_output(&zfs, &path, long, desc);
+                        Response::from_data(out.into_bytes()).with_status_code(StatusCode(200))
+                    }
                 }
                 Err(e) => Response::from_data(e.to_string().into_bytes())
                     .with_status_code(StatusCode(500)),
@@ -453,7 +575,15 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
             (Method::Get, "/cluster/meta") => match ZilogFs::open_readonly(cfg_path.as_path()) {
                 Ok(zfs) => {
                     let expected = &zfs.config().cluster_token;
-                    if !expected.is_empty() && req_token.as_deref() != Some(expected.as_str()) {
+                    if !remote_ip.is_empty() && zfs.config().is_host_revoked(&remote_ip) {
+                        Response::from_data(
+                            format!("Forbidden: host '{remote_ip}' was removed from the cluster")
+                                .into_bytes(),
+                        )
+                        .with_status_code(StatusCode(403))
+                    } else if !expected.is_empty()
+                        && req_token.as_deref() != Some(expected.as_str())
+                    {
                         Response::from_data(b"Unauthorized".to_vec())
                             .with_status_code(StatusCode(401))
                     } else {
@@ -487,7 +617,15 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                     match ZilogFs::open(cfg_path.as_path()) {
                         Ok(mut zfs) => {
                             let expected = &zfs.config().cluster_token;
-                            if !expected.is_empty()
+                            if !remote_ip.is_empty() && zfs.config().is_host_revoked(&remote_ip) {
+                                Response::from_data(
+                                    format!(
+                                        "Forbidden: host '{remote_ip}' was removed from the cluster"
+                                    )
+                                    .into_bytes(),
+                                )
+                                .with_status_code(StatusCode(403))
+                            } else if !expected.is_empty()
                                 && req_token.as_deref() != Some(expected.as_str())
                             {
                                 Response::from_data(b"Unauthorized".to_vec())
@@ -515,7 +653,15 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
             (Method::Get, "/cluster/binary") => match ZilogFs::open_readonly(cfg_path.as_path()) {
                 Ok(zfs) => {
                     let expected = &zfs.config().cluster_token;
-                    if !expected.is_empty() && req_token.as_deref() != Some(expected.as_str()) {
+                    if !remote_ip.is_empty() && zfs.config().is_host_revoked(&remote_ip) {
+                        Response::from_data(
+                            format!("Forbidden: host '{remote_ip}' was removed from the cluster")
+                                .into_bytes(),
+                        )
+                        .with_status_code(StatusCode(403))
+                    } else if !expected.is_empty()
+                        && req_token.as_deref() != Some(expected.as_str())
+                    {
                         Response::from_data(b"Unauthorized".to_vec())
                             .with_status_code(StatusCode(401))
                     } else {

@@ -616,12 +616,19 @@ fn test_multi_disk_worker_auto_join_and_clean() {
         .unwrap();
     assert_eq!(body, "auto-joined-payload");
 
-    let st = ureq::get(&format!("http://127.0.0.1:{ctrl_port}/cluster/status"))
-        .call()
-        .unwrap()
-        .into_string()
-        .unwrap();
-    assert!(st.contains("active_disks=3"));
+    let mut st = String::new();
+    for _ in 0..30 {
+        st = ureq::get(&format!("http://127.0.0.1:{ctrl_port}/cluster/status"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap();
+        if st.contains("active_disks=3") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(st.contains("active_disks=3"), "unexpected status: {st}");
     assert!(st.contains("under_replicated=0"));
 
     let zfs_check = ZilogFs::open_readonly(&cfg_path).unwrap();

@@ -5,7 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 fn http_agent() -> &'static ureq::Agent {
@@ -89,11 +89,17 @@ pub struct JoinRequest {
 
 /// Runs a multi-disk zilog-FS storage worker HTTP server and optionally auto-joins a master.
 pub fn serve_worker_config(cfg: WorkerConfig) -> Result<()> {
+    serve_worker_config_with_path(cfg, None)
+}
+
+/// Runs a multi-disk zilog-FS storage worker HTTP server, tracking its config file path
+/// so `/evict-self` or a `403` revocation from master can cleanly remove its token & config.
+pub fn serve_worker_config_with_path(cfg: WorkerConfig, config_path: Option<PathBuf>) -> Result<()> {
     if cfg.disks.is_empty() {
         return Err(ZilogError::NoActiveDisks);
     }
 
-    let mut disk_map: HashMap<String, PathBuf> = HashMap::new();
+    let mut disk_map: HashMap<String, (PathBuf, Arc<Mutex<()>>)> = HashMap::new();
     for d in &cfg.disks {
         if cfg.clean_on_join && d.path.exists() {
             let _ = fs::remove_file(d.path.join(BLOCK_FILE));
@@ -105,10 +111,16 @@ pub fn serve_worker_config(cfg: WorkerConfig) -> Result<()> {
         if !blk_path.exists() {
             OpenOptions::new().create(true).write(true).open(&blk_path)?;
         }
-        disk_map.insert(d.id.clone(), d.path.clone());
+        disk_map.insert(d.id.clone(), (d.path.clone(), Arc::new(Mutex::new(()))));
     }
 
-    let default_disk = cfg.disks[0].path.clone();
+    let default_disk = disk_map
+        .get(&cfg.disks[0].id)
+        .cloned()
+        .unwrap_or_else(|| (cfg.disks[0].path.clone(), Arc::new(Mutex::new(()))));
+    let worker_disk_paths: Arc<Vec<PathBuf>> =
+        Arc::new(cfg.disks.iter().map(|d| d.path.clone()).collect());
+    let disk_map = Arc::new(disk_map);
     let server = Server::http(&cfg.listen).map_err(|e| {
         ZilogError::RemoteError(format!("Failed to bind worker on {}: {e}", cfg.listen))
     })?;
@@ -127,6 +139,8 @@ pub fn serve_worker_config(cfg: WorkerConfig) -> Result<()> {
         let disks = cfg.disks.clone();
         let token = cfg.token.clone();
         let clean_on_join = cfg.clean_on_join;
+        let evict_cfg_path = config_path.clone();
+        let evict_disk_paths = Arc::clone(&worker_disk_paths);
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(200));
             let master = master_url.trim_end_matches('/');
@@ -160,6 +174,16 @@ pub fn serve_worker_config(cfg: WorkerConfig) -> Result<()> {
                                 Err(ureq::Error::Status(401, _)) => {
                                     eprintln!("Join rejected by {master} for '{}': invalid token", d.id);
                                 }
+                                Err(ureq::Error::Status(403, _)) => {
+                                    eprintln!(
+                                        "Host revoked/evicted by {master}; removing local worker config/token and stopping worker."
+                                    );
+                                    evict_local_worker_files(
+                                        evict_cfg_path.as_deref(),
+                                        &evict_disk_paths,
+                                    );
+                                    stop_local_worker_service_and_exit();
+                                }
                                 Err(e) => {
                                     eprintln!(
                                         "Failed to join master {master} for '{}': {e} (retrying in 5s)",
@@ -180,40 +204,85 @@ pub fn serve_worker_config(cfg: WorkerConfig) -> Result<()> {
         });
     }
 
+    let worker_token = Arc::new(cfg.token.clone());
+    let worker_cfg_path = Arc::new(config_path);
     for mut req in server.incoming_requests() {
-        let url = req.url().to_string();
-        let (raw_path, query) = url.split_once('?').unwrap_or((&url, ""));
-        let method = req.method().clone();
+        let disk_map = Arc::clone(&disk_map);
+        let default_disk = default_disk.clone();
+        let worker_token = Arc::clone(&worker_token);
+        let worker_cfg_path = Arc::clone(&worker_cfg_path);
+        let worker_disk_paths = Arc::clone(&worker_disk_paths);
+        std::thread::spawn(move || {
+            let url = req.url().to_string();
+            let (raw_path, query) = url.split_once('?').unwrap_or((&url, ""));
+            let method = req.method().clone();
 
-        // Route either `/disks/<id>/<subpath>` or legacy `/<subpath>` (using first disk).
-        let (target_dir, subpath): (Option<&PathBuf>, &str) =
-            if let Some(rest) = raw_path.strip_prefix("/disks/") {
-                if let Some((disk_id, sub)) = rest.split_once('/') {
-                    (disk_map.get(disk_id), sub)
+            if method == Method::Post && raw_path == "/evict-self" {
+                let req_tok = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("X-Zilog-Token"))
+                    .map(|h| h.value.as_str().to_string());
+                let resp = if let Some(ref expected) = *worker_token
+                    && !expected.is_empty()
+                    && req_tok.as_deref() != Some(expected.as_str())
+                {
+                    Response::from_data(b"Unauthorized".to_vec())
+                        .with_status_code(StatusCode(401))
                 } else {
-                    (disk_map.get(rest), "health")
-                }
-            } else {
-                (Some(&default_disk), raw_path.trim_start_matches('/'))
-            };
+                    evict_local_worker_files(worker_cfg_path.as_deref(), &worker_disk_paths);
+                    println!("Worker evicted via /evict-self; local worker disks, config & token removed.");
+                    std::thread::spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        stop_local_worker_service_and_exit();
+                    });
+                    Response::from_data(b"EVICTED".to_vec()).with_status_code(StatusCode(200))
+                };
+                let _ = req.respond(resp);
+                return;
+            }
 
-        let resp = match target_dir {
-            None => Response::from_data(b"Unknown disk id".to_vec())
-                .with_status_code(StatusCode(404)),
-            Some(data_dir) => match (method, subpath) {
-                (Method::Get, "health") => handle_health(data_dir),
-                (Method::Get, "meta") => handle_get_meta(data_dir),
-                (Method::Put, "meta") => handle_put_meta(data_dir, req.as_reader()),
-                (Method::Post, "blocks/write") => {
-                    handle_write_blocks(data_dir, query, req.as_reader())
-                }
-                (Method::Get, "blocks/read") => handle_read_blocks(data_dir, query),
-                (Method::Post, "blocks/truncate") => handle_truncate(data_dir, query),
-                (Method::Post, "blocks/relocate") => handle_relocate(data_dir, req.as_reader()),
-                _ => Response::from_data(b"Not Found".to_vec()).with_status_code(StatusCode(404)),
-            },
-        };
-        let _ = req.respond(resp);
+            // Route either `/disks/<id>/<subpath>` or legacy `/<subpath>` (using first disk).
+            let (target, subpath): (Option<(PathBuf, Arc<Mutex<()>>)>, &str) =
+                if let Some(rest) = raw_path.strip_prefix("/disks/") {
+                    if let Some((disk_id, sub)) = rest.split_once('/') {
+                        (disk_map.get(disk_id).cloned(), sub)
+                    } else {
+                        (disk_map.get(rest).cloned(), "health")
+                    }
+                } else {
+                    (Some(default_disk), raw_path.trim_start_matches('/'))
+                };
+
+            let resp = match target {
+                None => Response::from_data(b"Unknown disk id".to_vec())
+                    .with_status_code(StatusCode(404)),
+                Some((data_dir, lock)) => match (method, subpath) {
+                    (Method::Get, "health") => handle_health(&data_dir),
+                    (Method::Get, "meta") => handle_get_meta(&data_dir),
+                    (Method::Put, "meta") => {
+                        let _g = lock.lock().unwrap();
+                        handle_put_meta(&data_dir, req.as_reader())
+                    }
+                    (Method::Post, "blocks/write") => {
+                        let _g = lock.lock().unwrap();
+                        handle_write_blocks(&data_dir, query, req.as_reader())
+                    }
+                    (Method::Get, "blocks/read") => handle_read_blocks(&data_dir, query),
+                    (Method::Post, "blocks/truncate") => {
+                        let _g = lock.lock().unwrap();
+                        handle_truncate(&data_dir, query)
+                    }
+                    (Method::Post, "blocks/relocate") => {
+                        let _g = lock.lock().unwrap();
+                        handle_relocate(&data_dir, req.as_reader())
+                    }
+                    _ => Response::from_data(b"Not Found".to_vec())
+                        .with_status_code(StatusCode(404)),
+                },
+            };
+            let _ = req.respond(resp);
+        });
     }
 
     Ok(())
@@ -232,6 +301,69 @@ pub fn serve_worker(listen: &str, data_dir: &Path) -> Result<()> {
             path: data_dir.to_path_buf(),
         }],
     })
+}
+
+/// Removes all zilog-FS data/metadata files (`zilog.*`) from each configured worker disk directory.
+pub(crate) fn clean_worker_disk_dirs(disk_paths: &[PathBuf]) {
+    for dir in disk_paths {
+        if !dir.exists() {
+            continue;
+        }
+        let _ = fs::remove_file(dir.join(BLOCK_FILE));
+        let _ = fs::remove_file(dir.join(META_FILE));
+        let _ = fs::remove_file(dir.join("zilog.meta.tmp"));
+        let _ = fs::remove_file(dir.join("zilog.blk.tmp"));
+        let _ = fs::remove_file(dir.join("zilog.edits"));
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && name.starts_with("zilog.")
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+}
+
+fn evict_local_worker_files(config_path: Option<&Path>, disk_paths: &[PathBuf]) {
+    let mut dirs_to_clean: Vec<PathBuf> = disk_paths.to_vec();
+    if dirs_to_clean.is_empty() {
+        let probe = config_path.unwrap_or_else(|| Path::new("/etc/zilog-fs/worker.toml"));
+        if let Ok(wcfg) = WorkerConfig::load(probe) {
+            dirs_to_clean.extend(wcfg.disks.into_iter().map(|d| d.path));
+        }
+    }
+    clean_worker_disk_dirs(&dirs_to_clean);
+
+    let is_etc = match config_path {
+        Some(p) => {
+            let _ = fs::remove_file(p);
+            p.starts_with("/etc/zilog-fs")
+        }
+        None => {
+            let _ = fs::remove_file("/etc/zilog-fs/worker.toml");
+            true
+        }
+    };
+    if is_etc {
+        let _ = fs::remove_file("/etc/zilog-fs/zilog-fs.toml");
+        let _ = fs::remove_file("/etc/zilog-fs/zilog-fs.meta");
+        let _ = fs::remove_file("/etc/zilog-fs/zilog-fs.edits");
+        let _ = fs::remove_file("/etc/zilog-fs/zilog-fs.toml.lock");
+    }
+}
+
+fn stop_local_worker_service_and_exit() -> ! {
+    let _ = std::process::Command::new("systemctl")
+        .args([
+            "disable",
+            "--now",
+            "zilog-fs-worker.service",
+            "zilog-fs-master.service",
+        ])
+        .status();
+    std::process::exit(0);
 }
 
 fn resolve_advertise_url(listen: &str, advertise: Option<&str>, master_url: &str) -> String {
@@ -384,6 +516,14 @@ fn handle_write_blocks(
 
     let _ = fs::create_dir_all(data_dir);
     let blk_path = data_dir.join(BLOCK_FILE);
+    let min_block_id = ids.iter().copied().min().unwrap_or(0);
+    let existing_len = fs::metadata(&blk_path).map(|m| m.len()).unwrap_or(0);
+    if existing_len == 0 && min_block_id > 0 {
+        return Response::from_data(
+            b"Wiped disk detected: zilog.blk is missing/empty for non-zero block offset".to_vec(),
+        )
+        .with_status_code(StatusCode(409));
+    }
     let mut file = match OpenOptions::new().create(true).read(true).write(true).open(&blk_path) {
         Ok(f) => f,
         Err(e) => {
@@ -597,17 +737,38 @@ pub fn remote_relocate_blocks(
     moves: &[(u64, u64)],
     final_len: u64,
 ) -> Result<()> {
+    const BATCH_MOVES: usize = 16_384;
     let url = format!("{endpoint}/blocks/relocate");
-    let body = serde_json::to_string(&RelocateRequest {
-        block_size,
-        moves: moves.to_vec(),
-        final_len,
-    })
-    .map_err(|e| ZilogError::RemoteError(format!("serialize relocate: {e}")))?;
-    http_agent()
-        .post(&url)
-        .timeout(std::time::Duration::from_secs(120))
-        .send_string(&body)
-        .map_err(|e| ZilogError::RemoteError(format!("{url}: {e}")))?;
+    if moves.is_empty() {
+        let body = serde_json::to_string(&RelocateRequest {
+            block_size,
+            moves: Vec::new(),
+            final_len,
+        })
+        .map_err(|e| ZilogError::RemoteError(format!("serialize relocate: {e}")))?;
+        http_agent()
+            .post(&url)
+            .timeout(std::time::Duration::from_secs(120))
+            .send_string(&body)
+            .map_err(|e| ZilogError::RemoteError(format!("{url}: {e}")))?;
+        return Ok(());
+    }
+
+    let chunks: Vec<&[(u64, u64)]> = moves.chunks(BATCH_MOVES).collect();
+    let last_idx = chunks.len() - 1;
+    for (i, chunk) in chunks.into_iter().enumerate() {
+        let len_for_batch = if i == last_idx { final_len } else { u64::MAX };
+        let body = serde_json::to_string(&RelocateRequest {
+            block_size,
+            moves: chunk.to_vec(),
+            final_len: len_for_batch,
+        })
+        .map_err(|e| ZilogError::RemoteError(format!("serialize relocate: {e}")))?;
+        http_agent()
+            .post(&url)
+            .timeout(std::time::Duration::from_secs(120))
+            .send_string(&body)
+            .map_err(|e| ZilogError::RemoteError(format!("{url}: {e}")))?;
+    }
     Ok(())
 }

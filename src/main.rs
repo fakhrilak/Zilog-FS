@@ -176,12 +176,27 @@ enum Commands {
     /// Decommission a disk safely (keeps cluster alive as long as active >= min_replication)
     Decom { disk: String },
 
+    /// Decommission all active disks on a host (by IP or hostname, e.g. '192.168.100.22' or 'dev-2')
+    DecomHost { host: String },
+
+    /// Permanently remove a decommissioned host's disks (and peer entry) from cluster config
+    #[command(visible_alias = "delete-host")]
+    RmHost {
+        host: String,
+        /// Force removal even if disks on the host are still active (keeps active >= min_replication)
+        #[arg(short = 'f', long)]
+        force: bool,
+    },
+
     /// Recommission an existing disk or add a new disk and auto-sync replicas
     Recom {
         disk_id: String,
         #[arg(short, long)]
         path: Option<PathBuf>,
     },
+
+    /// Recommission all decommissioned disks on a host (by IP or hostname) and auto-sync replicas
+    RecomHost { host: String },
 
     /// Manually trigger replica synchronization across all active disks (or show sync log with --status)
     Sync {
@@ -612,6 +627,19 @@ fn run(cli: Cli) -> Result<()> {
                 "  Files: {} (under-replicated: {}, missing/0-replica: {})",
                 st.total_files, st.under_replicated_files, st.missing_files
             );
+            let used_pct = if st.total_fs_bytes > 0 {
+                ((st.used_fs_bytes as f64 / st.total_fs_bytes as f64) * 100.0).round() as u64
+            } else {
+                0
+            };
+            println!(
+                "  Capacity: {} / {} used ({}%, avail: {}) | Logical data: {}",
+                zilog_fs::fs::format_bytes(st.used_fs_bytes),
+                zilog_fs::fs::format_bytes(st.total_fs_bytes),
+                used_pct,
+                zilog_fs::fs::format_bytes(st.avail_fs_bytes),
+                zilog_fs::fs::format_bytes(st.logical_data_bytes)
+            );
             println!("  Active disks ({}):", st.active_disks.len());
             for d in &st.active_disks {
                 println!("    - {} ({})", d.id, d.path.display());
@@ -638,6 +666,7 @@ fn run(cli: Cli) -> Result<()> {
             print!("{}", format_disk_usage_table(&zfs.disk_usage()));
         }
         Commands::Decom { disk } => {
+            require_active_master(&cli.config)?;
             let mut zfs = ZilogFs::open(&cli.config)?;
             let report = zfs.decom(&disk)?;
             println!(
@@ -645,12 +674,44 @@ fn run(cli: Cli) -> Result<()> {
                 report.disk_id, report.files_migrated, report.active_disks_remaining
             );
         }
+        Commands::DecomHost { host } => {
+            require_active_master(&cli.config)?;
+            let mut zfs = ZilogFs::open(&cli.config)?;
+            let report = zfs.decom_host(&host)?;
+            println!(
+                "Decommissioned host '{}' (migrated {} replica(s), active_disks_remaining={})",
+                report.disk_id, report.files_migrated, report.active_disks_remaining
+            );
+        }
+        Commands::RmHost { host, force } => {
+            require_active_master(&cli.config)?;
+            let mut zfs = ZilogFs::open(&cli.config)?;
+            let removed = zfs.remove_host(&host, force)?;
+            println!(
+                "Removed host '{}' ({} disk(s) removed from cluster config)",
+                host, removed
+            );
+        }
         Commands::Recom { disk_id, path } => {
+            require_active_master(&cli.config)?;
             let mut zfs = ZilogFs::open(&cli.config)?;
             let report = zfs.recom(&disk_id, path)?;
             println!(
                 "Recommissioned disk '{}' and auto-synced (files_checked={}, replicas_created={}, bytes_synced={}, under_replicated_remaining={})",
                 disk_id,
+                report.files_checked,
+                report.replicas_created,
+                report.bytes_synced,
+                report.under_replicated_remaining
+            );
+        }
+        Commands::RecomHost { host } => {
+            require_active_master(&cli.config)?;
+            let mut zfs = ZilogFs::open(&cli.config)?;
+            let report = zfs.recom_host(&host)?;
+            println!(
+                "Recommissioned host '{}' and auto-synced (files_checked={}, replicas_created={}, bytes_synced={}, under_replicated_remaining={})",
+                host,
                 report.files_checked,
                 report.replicas_created,
                 report.bytes_synced,
@@ -666,6 +727,7 @@ fn run(cli: Cli) -> Result<()> {
             if status {
                 print_sync_log(&cli.config, lines)?;
             } else if prune_lost {
+                require_active_master(&cli.config)?;
                 let mut zfs = ZilogFs::open(&cli.config)?;
                 let (count, bytes) = zfs.prune_lost_files()?;
                 println!(
@@ -675,12 +737,8 @@ fn run(cli: Cli) -> Result<()> {
                     zilog_fs::fs::format_bytes(bytes)
                 );
             } else {
-                let mut zfs = ZilogFs::open(&cli.config)?;
-                let report = if fast {
-                    zfs.sync_under_replicated()?
-                } else {
-                    zfs.sync()?
-                };
+                require_active_master(&cli.config)?;
+                let report = ZilogFs::sync_cooperative(&cli.config, fast)?;
                 println!(
                     "Sync complete (files_checked={}, replicas_created={}, bytes_synced={}, under_replicated_remaining={})",
                     report.files_checked,
@@ -702,8 +760,8 @@ fn run(cli: Cli) -> Result<()> {
             print_sync_log(&cli.config, lines)?;
         }
         Commands::Rebalance => {
-            let mut zfs = ZilogFs::open(&cli.config)?;
-            let report = zfs.rebalance()?;
+            require_active_master(&cli.config)?;
+            let report = ZilogFs::rebalance_cooperative(&cli.config)?;
             println!(
                 "Rebalance complete (replicas_moved={}, bytes_moved={}, blocks_compacted={})",
                 report.replicas_moved, report.bytes_moved, report.blocks_compacted
@@ -724,6 +782,10 @@ fn run(cli: Cli) -> Result<()> {
             if !cfg.peers.contains(&norm_peer) {
                 cfg.peers.push(norm_peer.clone());
             }
+            // Always join as passive/standby for VIP HA (priority < 100) to prevent split-brain VIP.
+            if cfg.vip.is_some() && cfg.vip_priority >= 100 {
+                cfg.vip_priority = cfg.vip_priority.saturating_sub(10).min(90).max(10);
+            }
             cfg.save(&cli.config)?;
             let meta_path = zilog_fs::ClusterMetadata::master_meta_path(&cli.config);
             if let Some(parent) = meta_path.parent()
@@ -733,10 +795,11 @@ fn run(cli: Cli) -> Result<()> {
             }
             fs::write(&meta_path, &db_bytes)?;
             println!(
-                "Joined as Active-Active Master from {} (saved {} and {})",
+                "Joined as Standby/Passive Master from {} (saved {} and {}, vip_priority={})",
                 norm_peer,
                 cli.config.display(),
-                meta_path.display()
+                meta_path.display(),
+                cfg.vip_priority
             );
             println!("On the existing master, run: zilog-fs peer add http://<THIS_MASTER_IP>:9001");
         }
@@ -782,6 +845,7 @@ fn run(cli: Cli) -> Result<()> {
             clean,
             disks,
         } => {
+            let worker_cfg_path = worker_config.clone();
             let cfg = if let Some(cfg_path) = worker_config {
                 let mut loaded = zilog_fs::worker::WorkerConfig::load(&cfg_path)?;
                 if loaded.clean_on_join {
@@ -816,7 +880,7 @@ fn run(cli: Cli) -> Result<()> {
                     disks: parsed_disks,
                 }
             };
-            zilog_fs::worker::serve_worker_config(cfg)?;
+            zilog_fs::worker::serve_worker_config_with_path(cfg, worker_cfg_path)?;
         }
         Commands::WorkerInit {
             worker_config,
@@ -1096,6 +1160,28 @@ fn parse_owner_spec(spec: &str) -> Result<(Option<u32>, Option<u32>)> {
         let uid = resolve_name_or_id(spec, "/etc/passwd", "user")?;
         Ok((Some(uid), None))
     }
+}
+
+fn require_active_master(config_path: &std::path::Path) -> Result<()> {
+    let Ok(cfg) = zilog_fs::ZilogConfig::load(config_path) else {
+        return Ok(());
+    };
+    let Some(ref vip) = cfg.vip else {
+        return Ok(());
+    };
+    let ip_only = vip.split('/').next().unwrap_or(vip);
+    let iface = cfg.vip_interface.as_deref().unwrap_or("eth0");
+    let has_vip = process::Command::new("ip")
+        .args(["-o", "addr", "show", "dev", iface])
+        .output()
+        .ok()
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains(ip_only));
+    if !has_vip {
+        return Err(zilog_fs::ZilogError::PermissionDenied(format!(
+            "Standby/passive master cannot run mutating cluster commands (VIP {vip} is not active on {iface}). Run this command on the active Primary Master holding {vip}."
+        )));
+    }
+    Ok(())
 }
 
 fn main() {
