@@ -1,17 +1,18 @@
 # zilog-FS
 
-**zilog-FS** adalah distributed block-storage virtual filesystem berbasis Rust dengan arsitektur **Master–Worker**, replikasi lintas node/disk yang dapat dikonfigurasi, **chunk striping** (default `128 MiB`), **Active-Active Master HA**, serta dukungan protokol **S3 / S3A** dan **NFSv3**.
+**zilog-FS** adalah distributed block-storage virtual filesystem berbasis Rust dengan arsitektur **Master–Worker**, replikasi lintas node/disk yang dapat dikonfigurasi, **chunk striping** (default `128 MiB`), **Active-Passive Master HA (VIP Failover)**, serta dukungan protokol **S3 / S3A** dan **NFSv3**.
 
 ---
 
 ## 1. Arsitektur & Port Default
 
 - **Master (`zilog-fs master`)**
-  - Menyimpan metadata cluster terpusat di SQLite (`/etc/zilog-fs/zilog-fs.meta`) dan konfigurasi di `/etc/zilog-fs/zilog-fs.toml`.
-  - Mengelola penempatan chunk, replikasi lintas host (jika multi-node, replika diletakkan di host berbeda; jika single-node, diletakkan di disk berbeda), auto-heal/scrub periodik, serta sinkronisasi Active-Active ke Master peer.
+  - Menyimpan metadata cluster terpusat di SQLite (`/etc/zilog-fs/zilog-fs.meta`) + append-only edit log (`/etc/zilog-fs/zilog-fs.edits`), konfigurasi di `/etc/zilog-fs/zilog-fs.toml`, dan log sync/rebalance di `/var/zilog-fs/zilog-fs.sync.log`.
+  - Mengelola penempatan chunk, replikasi lintas host (jika multi-node, replika diletakkan di host berbeda; jika single-node, diletakkan di disk berbeda), auto-heal/scrub periodik ala HDFS (setiap 60 detik, cooperative micro-batch lock agar tidak memblokir NFS/S3/CLI), serta replikasi metadata **Active-Passive** ke Standby Master peer.
+  - Pada mode HA (`vip` aktif), hanya **Active Master** (pemegang VIP) yang menerima operasi tulis & mutasi cluster; **Passive/Standby Master** menerima replikasi metadata secara otomatis dan akan langsung mengambil alih VIP jika Active Master mati.
   - Port default:
     - **`9000`**: S3 / S3A HTTP Gateway
-    - **`9001`**: Master Control API (`/cluster/join`, `/cluster/state`, `/cluster/sync-meta`, `/cluster/binary`)
+    - **`9001`**: Master Control API (`/cluster/join`, `/cluster/state`, `/cluster/sync-meta`, `/cluster/binary`, `/cluster/evict-self`)
     - **`2049`**: NFSv3 TCP Server
 - **Worker (`zilog-fs worker`)**
   - Menyimpan blok data mentah (`zilog.blk`) pada masing-masing direktori disk yang dikonfigurasi.
@@ -37,7 +38,7 @@ export ZILOG_FS_CONFIG=/etc/zilog-fs/zilog-fs.toml
 
 ---
 
-## 3. Setup Cluster (Master, Worker, & Active-Active HA)
+## 3. Setup Cluster (Master, Worker, & Active-Passive HA)
 
 ### A. Inisialisasi Master Pertama (contoh Node 1: `192.168.100.21`)
 
@@ -85,12 +86,13 @@ export ZILOG_FS_CONFIG=/etc/zilog-fs/zilog-fs.toml
    zilog-fs df
    ```
 
-### C. Menambahkan Active-Active Master Kedua (contoh Node 2: `192.168.100.22`)
+### C. Menambahkan Standby / Passive Master Kedua (contoh Node 2: `192.168.100.22`)
 
-1. Join sebagai Master baru dari Master existing:
+1. Join sebagai Standby/Passive Master baru dari Active Master existing:
    ```bash
    zilog-fs master-join --peer http://192.168.100.21:9001 --token <CLUSTER_TOKEN>
    ```
+   *(Master yang baru join otomatis diset sebagai **Passive/Standby** dengan `vip_priority` lebih rendah dari Active Master agar tidak langsung merebut VIP saat join.)*
 2. Install dan jalankan service Master di Node 2:
    ```bash
    zilog-fs install-service master --service-config /etc/zilog-fs/zilog-fs.toml
@@ -104,6 +106,10 @@ export ZILOG_FS_CONFIG=/etc/zilog-fs/zilog-fs.toml
    zilog-fs peer add http://192.168.100.22:9001
    zilog-fs peer rm http://192.168.100.22:9001
    ```
+4. **Perilaku Active-Passive Failover:**
+   - Semua perintah mutasi CLI (`put`, `rm`, `decom`, `rm-host`, `sync`, `rebalance`, dll.) hanya diizinkan di **Active Master** (pemegang VIP); jika dijalankan di Passive Master akan otomatis ditolak agar tidak terjadi split-brain.
+   - Jika Active Master mati, Passive Master otomatis mengambil alih VIP dan menjadi Active Master.
+   - Arahkan worker (`--master http://<VIP>:9001`), client NFS, dan client S3/S3A ke alamat **VIP** (`192.168.100.20`).
 
 ---
 
@@ -119,11 +125,10 @@ offline_grace_secs = 300    # Waktu tunggu (detik) sebelum blok disk mati dipind
 cluster_token = "..."
 peers = ["http://192.168.100.22:9001"]
 
-# Opsional: Built-in VIP HA (tanpa aplikasi pihak ke-3 seperti Keepalived/HAProxy)
-# Catatan: belum ada flag di `zilog-fs init`, atur manual di masing-masing Master.
+# Built-in Active-Passive VIP HA (tanpa aplikasi pihak ke-3 seperti Keepalived/HAProxy)
 vip = "192.168.100.20/24"   # IP virtual kosong di subnet yang sama
 vip_interface = "eth0"      # Interface jaringan Master
-vip_priority = 100          # >= 100 = Primary (pegang VIP), < 100 (mis. 50) = Backup
+vip_priority = 100          # Active/Primary = 100, Standby/Passive = 80 (otomatis saat master-join)
 ```
 
 *(Jika memakai `vip`, disarankan menambahkan `ExecStopPost=-/sbin/ip addr del 192.168.100.20/24 dev eth0` di `[Service]` pada `/etc/systemd/system/zilog-fs-master.service` agar VIP langsung dilepas saat service Master di-stop.)*
@@ -190,31 +195,41 @@ zilog-fs chmod 0755 /data1
 
 ---
 
-## 6. Monitoring, Decom/Recom, Sync, & Rebalance
+## 6. Monitoring, Decom/Recom, Host Management, Sync, & Rebalance
 
 ```bash
-# Status cluster & jumlah file under-replicated
+# Status cluster, kapasitas total/terpakai, jumlah file under-replicated & missing/0-replica
 zilog-fs status
 zilog-fs status -d      # Sekaligus menampilkan penggunaan disk
 
 # Pemakaian ruang aktual zilog.blk dan filesystem host
 zilog-fs df
 
-# Decommission disk secara aman (selama active >= min_replication)
+# Decommission 1 disk atau seluruh disk pada 1 host secara aman
 zilog-fs decom d-8fcafa45
+zilog-fs decom-host 192.168.100.22
 
-# Recommission disk lama atau tambah disk baru & auto-sync
+# Recommission disk lama / seluruh host (otomatis truncate 0 B jika disk decom sudah 0 referensi)
 zilog-fs recom d-8fcafa45 -p http://192.168.100.21:7001/disks/d-8fcafa45
+zilog-fs recom-host 192.168.100.22
 
-# Sinkronisasi manual replika yang under-replicated / rusak
-zilog-fs sync
+# Hapus host permanen dari cluster (evict config/token/data zilog.*, matikan service, & revoke IP)
+zilog-fs rm-host 192.168.100.22
+zilog-fs rm-host 192.168.100.22 --force
 
-# Lihat riwayat log sync & rebalance
+# Sinkronisasi manual (background scrub otomatis jalan tiap 60 detik di Active Master)
+zilog-fs sync --fast        # Hanya perbaiki file under-replicated / disk wiped
+zilog-fs sync               # Full deep checksum scrub (verifikasi SHA-256 semua replika)
+zilog-fs sync --prune-lost  # Bersihkan metadata file yang kehilangan semua replika (0-replica)
+
+# Lihat riwayat log sync & rebalance (/var/zilog-fs/zilog-fs.sync.log)
 zilog-fs sync-status -n 30
 
 # Ratakan distribusi chunk ke semua disk aktif & compact lubang (holes) pada zilog.blk
 zilog-fs rebalance
 ```
+
+> **Catatan Self-Healing Otomatis:** Active Master memantau seluruh disk setiap 60 detik secara non-blocking. Disk yang mati akan ditahan selama `offline_grace_secs` (default `300` detik / 5 menit) sebelum otomatis di-`decom` dan direplikasi ulang; disk yang ter-wipe (`zilog.blk` hilang/kosong) langsung terdeteksi dan otomatis di-rebuild di background tanpa mengganggu NFS/S3.
 
 ---
 
