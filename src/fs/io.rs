@@ -499,7 +499,8 @@ impl ZilogFs {
         Ok(entry.size)
     }
 
-    /// Reads a byte range `[offset, offset + len)` from a virtual file without loading unneeded chunks.
+    /// Reads a byte range `[offset, offset + len)` from a virtual file by fetching only the
+    /// overlapping blocks (instead of loading entire 128 MiB chunks).
     pub fn read_range(&self, virtual_path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
         let vpath = normalize_virtual_path(virtual_path)?;
         let entry = self
@@ -515,16 +516,13 @@ impl ZilogFs {
         let target_end = offset.saturating_add(len as u64).min(entry.size);
 
         if entry.chunks.is_empty() {
-            let data = self.read_verified_from_map(
+            return self.read_range_from_map(
                 &vpath,
                 &entry.replica_blocks,
                 entry.size,
-                &entry.sha256,
-                None,
-            )?;
-            let start = offset as usize;
-            let end = (target_end as usize).min(data.len());
-            return Ok(data[start..end].to_vec());
+                offset,
+                target_end,
+            );
         }
 
         let mut out = Vec::with_capacity((target_end - offset) as usize);
@@ -532,24 +530,110 @@ impl ZilogFs {
         for chunk in &entry.chunks {
             let chunk_end = cursor + chunk.size;
             if chunk_end > offset && cursor < target_end {
-                let data = self.read_verified_from_map(
+                let rel_start = offset.saturating_sub(cursor);
+                let rel_end = target_end.min(chunk_end) - cursor;
+                let part = self.read_range_from_map(
                     &vpath,
                     &chunk.replica_blocks,
                     chunk.size,
-                    &chunk.sha256,
-                    None,
+                    rel_start,
+                    rel_end,
                 )?;
-                let rel_start = offset.saturating_sub(cursor) as usize;
-                let rel_end = (target_end.min(chunk_end) - cursor) as usize;
-                if rel_start < data.len() {
-                    out.extend_from_slice(&data[rel_start..rel_end.min(data.len())]);
-                }
+                out.extend_from_slice(&part);
             }
             cursor = chunk_end;
             if cursor >= target_end {
                 break;
             }
         }
+        Ok(out)
+    }
+
+    fn read_range_from_map(
+        &self,
+        vpath: &str,
+        replica_blocks: &BTreeMap<String, Vec<u64>>,
+        object_size: u64,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>> {
+        const MAX_BLOCKS_PER_REQ: usize = 256; // 1 MiB at 4 KiB blocks (keeps HTTP query URL small)
+        let clamped_end = end.min(object_size);
+        if start >= clamped_end {
+            return Ok(Vec::new());
+        }
+
+        let block_size = self.config.block_size;
+        let block_size_u64 = block_size as u64;
+        let first_block = (start / block_size_u64) as usize;
+        let last_block_excl = (clamped_end.div_ceil(block_size_u64)) as usize;
+        let mut out = Vec::with_capacity((clamped_end - start) as usize);
+        let mut last_err = None;
+
+        let mut b_cur = first_block;
+        while b_cur < last_block_excl {
+            let b_end = (b_cur + MAX_BLOCKS_PER_REQ).min(last_block_excl);
+            let win_start_byte = b_cur as u64 * block_size_u64;
+            let win_end_byte = (b_end as u64 * block_size_u64).min(clamped_end);
+            let slice_read_len = win_end_byte - win_start_byte;
+            let trim_start = start.saturating_sub(win_start_byte) as usize;
+            let trim_end = slice_read_len as usize;
+
+            let mut fetched = false;
+            for (disk_id, block_ids) in replica_blocks {
+                let Some(disk) = self.config.disk_by_id(disk_id) else {
+                    continue;
+                };
+                if disk.state != DiskState::Active {
+                    continue;
+                }
+                if b_end > block_ids.len() {
+                    last_err = Some(ZilogError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "block map truncated for '{vpath}' on disk '{disk_id}' ({} < {b_end})",
+                            block_ids.len()
+                        ),
+                    )));
+                    continue;
+                }
+                let slice_ids = &block_ids[b_cur..b_end];
+                let read_res = if let Some(ep) = disk.endpoint() {
+                    crate::worker::remote_read_blocks(ep, slice_ids, slice_read_len, block_size)
+                } else {
+                    read_blocks_from_disk(&disk.path, slice_ids, slice_read_len, block_size)
+                        .map_err(ZilogError::Io)
+                };
+
+                match read_res {
+                    Ok(bytes) if bytes.len() >= trim_end => {
+                        out.extend_from_slice(&bytes[trim_start..trim_end]);
+                        fetched = true;
+                        break;
+                    }
+                    Ok(bytes) => {
+                        last_err = Some(ZilogError::Io(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "short range read for '{vpath}' on disk '{disk_id}' ({} < {trim_end})",
+                                bytes.len()
+                            ),
+                        )));
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
+                }
+            }
+
+            if !fetched {
+                return Err(
+                    last_err.unwrap_or_else(|| ZilogError::NoHealthyReplica(vpath.to_string()))
+                );
+            }
+            b_cur = b_end;
+        }
+
         Ok(out)
     }
 
