@@ -3,6 +3,7 @@ use super::peer::append_sync_log;
 use super::{BLOCK_FILE, ClusterStatus, DecomReport, DiskUsage, RebalanceReport, SyncReport, ZilogFs};
 use crate::config::{DiskConfig, DiskState};
 use crate::error::{Result, ZilogError};
+use crate::metadata::BlockExtents;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -73,8 +74,8 @@ impl ZilogFs {
             return false;
         }
         let block_size = self.config.block_size as u64;
-        let rep_ok = |(id, blocks): (&String, &Vec<u64>)| match disk_blk_lens.get(id) {
-            Some(Some(blk_len)) => blocks.iter().all(|&b| (b + 1) * block_size <= *blk_len),
+        let rep_ok = |(id, blocks): (&String, &BlockExtents)| match disk_blk_lens.get(id) {
+            Some(Some(blk_len)) => blocks.iter().all(|b| (b + 1) * block_size <= *blk_len),
             // Still inside offline_grace_secs: hold off re-replication in case node is rebooting.
             Some(None) if self.metadata.disk_offline_since.contains_key(id) => true,
             _ => false,
@@ -159,7 +160,7 @@ impl ZilogFs {
             if entry.size == 0 {
                 continue;
             }
-            let healthy_count_for = |rep_map: &BTreeMap<String, Vec<u64>>| {
+            let healthy_count_for = |rep_map: &BTreeMap<String, BlockExtents>| {
                 rep_map
                     .iter()
                     .filter(|(id, blocks)| {
@@ -168,7 +169,7 @@ impl ZilogFs {
                         };
                         blocks
                             .iter()
-                            .all(|&b| (b + 1) * block_size <= *blk_len)
+                            .all(|b| (b + 1) * block_size <= *blk_len)
                     })
                     .count()
             };
@@ -514,7 +515,7 @@ impl ZilogFs {
                                         &cand_id, &cand_disk, &data, block_size,
                                     )?;
                                     allocated_during_decom.push((cand_id.clone(), block_ids.clone()));
-                                    kept.insert(cand_id, block_ids);
+                                    kept.insert(cand_id, BlockExtents::from(block_ids));
                                     files_migrated += 1;
                                 }
                             }
@@ -544,7 +545,7 @@ impl ZilogFs {
                             continue;
                         }
                         changed = true;
-                        let mut kept: BTreeMap<String, Vec<u64>> = chunk
+                        let mut kept: BTreeMap<String, BlockExtents> = chunk
                             .replica_blocks
                             .iter()
                             .filter(|(id, _)| *id != &target_disk_id && remaining_set.contains(*id))
@@ -604,7 +605,7 @@ impl ZilogFs {
                                         )?;
                                         allocated_during_decom
                                             .push((cand_id.clone(), block_ids.clone()));
-                                        kept.insert(cand_id, block_ids);
+                                        kept.insert(cand_id, BlockExtents::from(block_ids));
                                         files_migrated += 1;
                                     }
                                 }
@@ -839,7 +840,7 @@ impl ZilogFs {
                     if !entry.replica_blocks.keys().any(|id| target_set.contains(id)) {
                         continue;
                     }
-                    let mut kept: BTreeMap<String, Vec<u64>> = entry
+                    let mut kept: BTreeMap<String, BlockExtents> = entry
                         .replica_blocks
                         .iter()
                         .filter(|(id, _)| remaining_set.contains(*id))
@@ -867,7 +868,7 @@ impl ZilogFs {
                                         &cand_id, &cand_disk, &data, block_size,
                                     )?;
                                     allocated_during_decom.push((cand_id.clone(), block_ids.clone()));
-                                    kept.insert(cand_id, block_ids);
+                                    kept.insert(cand_id, BlockExtents::from(block_ids));
                                     files_migrated += 1;
                                 }
                             }
@@ -890,7 +891,7 @@ impl ZilogFs {
                             continue;
                         }
                         changed = true;
-                        let mut kept: BTreeMap<String, Vec<u64>> = chunk
+                        let mut kept: BTreeMap<String, BlockExtents> = chunk
                             .replica_blocks
                             .iter()
                             .filter(|(id, _)| remaining_set.contains(*id))
@@ -920,7 +921,7 @@ impl ZilogFs {
                                         )?;
                                         allocated_during_decom
                                             .push((cand_id.clone(), block_ids.clone()));
-                                        kept.insert(cand_id, block_ids);
+                                        kept.insert(cand_id, BlockExtents::from(block_ids));
                                         files_migrated += 1;
                                     }
                                 }
@@ -1448,7 +1449,7 @@ impl ZilogFs {
                     continue;
                 }
                 if only_under_replicated {
-                    let rep_ok = |(id, blocks): (&String, &Vec<u64>)| {
+                    let rep_ok = |(id, blocks): (&String, &BlockExtents)| {
                         if !active_set.contains(id) {
                             // If disk is still active & within offline_grace_secs, hold off
                             // re-replication until grace period expires and Phase 0 evicts it.
@@ -1462,7 +1463,7 @@ impl ZilogFs {
                             .get(id)
                             .and_then(|v| *v)
                             .unwrap_or(0);
-                        blocks.iter().all(|&b| (b + 1) * block_size_u64 <= blk_len)
+                        blocks.iter().all(|b| (b + 1) * block_size_u64 <= blk_len)
                     };
                     let is_ok = if entry.chunks.is_empty() {
                         entry.replica_blocks.iter().filter(|kv| rep_ok(*kv)).count() >= target_count
@@ -1684,14 +1685,14 @@ impl ZilogFs {
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
 
-        let healthy_count_for = |rep_map: &BTreeMap<String, Vec<u64>>| {
+        let healthy_count_for = |rep_map: &BTreeMap<String, BlockExtents>| {
             rep_map
                 .iter()
                 .filter(|(id, blocks)| {
                     let Some(Some(blk_len)) = disk_blk_lens.get(id.as_str()) else {
                         return false;
                     };
-                    blocks.iter().all(|&b| (b + 1) * block_size <= *blk_len)
+                    blocks.iter().all(|b| (b + 1) * block_size <= *blk_len)
                 })
                 .count()
         };
@@ -1879,12 +1880,12 @@ impl ZilogFs {
                 continue;
             }
             if only_under_replicated {
-                let rep_ok = |(id, blocks): (&String, &Vec<u64>)| {
+                let rep_ok = |(id, blocks): (&String, &BlockExtents)| {
                     if !active_set.contains(id) {
                         return false;
                     }
                     let blk_len = disk_blk_lens.get(id).copied().unwrap_or(0);
-                    blocks.iter().all(|&b| (b + 1) * block_size_u64 <= blk_len)
+                    blocks.iter().all(|b| (b + 1) * block_size_u64 <= blk_len)
                 };
                 let is_ok = if entry.chunks.is_empty() {
                     entry.replica_blocks.iter().filter(|kv| rep_ok(*kv)).count() >= target_count
@@ -1983,7 +1984,7 @@ impl ZilogFs {
     fn sync_replica_map(
         &mut self,
         vpath: &str,
-        replica_map: &mut BTreeMap<String, Vec<u64>>,
+        replica_map: &mut BTreeMap<String, BlockExtents>,
         size: u64,
         sha256: &str,
         active_ids: &[String],
@@ -1991,20 +1992,21 @@ impl ZilogFs {
         log_events: &mut Vec<String>,
     ) -> Result<(usize, u64, bool, bool)> {
         let block_size = self.config.block_size;
-        let mut healthy_blocks: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        let mut healthy_blocks: BTreeMap<String, BlockExtents> = BTreeMap::new();
         let mut replicas_created = 0usize;
         let mut bytes_synced = 0u64;
 
         for (rep_id, block_ids) in replica_map.iter() {
+            let expanded = block_ids.to_ids();
             let is_healthy = if let Some(disk) = self.config.disk_by_id(rep_id)
                 && disk.state == DiskState::Active
             {
                 if let Some(ep) = disk.endpoint() {
-                    crate::worker::remote_read_blocks(ep, block_ids, size, block_size)
+                    crate::worker::remote_read_blocks(ep, &expanded, size, block_size)
                         .map(|b| compute_sha256(&b) == sha256)
                         .unwrap_or(false)
                 } else {
-                    verify_blocks_on_disk(&disk.path, block_ids, size, block_size, sha256)
+                    verify_blocks_on_disk(&disk.path, &expanded, size, block_size, sha256)
                 }
             } else {
                 false
@@ -2016,7 +2018,7 @@ impl ZilogFs {
                     .allocators
                     .entry(rep_id.clone())
                     .or_default()
-                    .free(block_ids);
+                    .free_extents(block_ids);
             }
         }
 
@@ -2040,7 +2042,7 @@ impl ZilogFs {
                         let block_ids = self.allocate_and_write_blocks(
                             &cand_id, &cand_disk, &data, block_size,
                         )?;
-                        healthy_blocks.insert(cand_id.clone(), block_ids);
+                        healthy_blocks.insert(cand_id.clone(), BlockExtents::from(block_ids));
                         replicas_created += 1;
                         bytes_synced += size;
                         log_events.push(format!("REPAIRED {vpath} -> {cand_id} ({size}B)"));
@@ -2055,7 +2057,7 @@ impl ZilogFs {
                             .allocators
                             .entry(bad_id)
                             .or_default()
-                            .free(&bad_blocks);
+                            .free_extents(&bad_blocks);
                     }
                     unrecoverable = true;
                     log_events.push(format!("UNRECOVERABLE {vpath} (read failed)"));
@@ -2285,9 +2287,9 @@ impl ZilogFs {
                         .allocators
                         .entry(max_id.clone())
                         .or_default()
-                        .free(&old_blocks);
+                        .free_extents(&old_blocks);
                 }
-                target_map.insert(min_id.clone(), new_blocks);
+                target_map.insert(min_id.clone(), BlockExtents::from(new_blocks));
             }
 
             *load.get_mut(&max_id).unwrap() -= b;
@@ -2571,9 +2573,9 @@ impl ZilogFs {
                                 .allocators
                                 .entry(max_id.clone())
                                 .or_default()
-                                .free(&old_blocks);
+                                .free_extents(&old_blocks);
                         }
-                        target_map.insert(min_id.clone(), new_blocks);
+                        target_map.insert(min_id.clone(), BlockExtents::from(new_blocks));
                     }
                     zfs.save_file_and_sync_peers(&vpath, true)?;
 
@@ -2787,13 +2789,13 @@ impl ZilogFs {
             let mut owner_map: HashMap<u64, (String, Option<usize>, usize)> = HashMap::new();
             for (vpath, entry) in &self.metadata.files {
                 if let Some(blocks) = entry.replica_blocks.get(&disk_id) {
-                    for (idx, &blk_id) in blocks.iter().enumerate() {
+                    for (idx, blk_id) in blocks.iter().enumerate() {
                         owner_map.insert(blk_id, (vpath.clone(), None, idx));
                     }
                 }
                 for (c_idx, chunk) in entry.chunks.iter().enumerate() {
                     if let Some(blocks) = chunk.replica_blocks.get(&disk_id) {
-                        for (idx, &blk_id) in blocks.iter().enumerate() {
+                        for (idx, blk_id) in blocks.iter().enumerate() {
                             owner_map.insert(blk_id, (vpath.clone(), Some(c_idx), idx));
                         }
                     }
@@ -2843,7 +2845,7 @@ impl ZilogFs {
                         Some(ci) => entry.chunks[ci].replica_blocks.get_mut(&disk_id),
                     };
                     if let Some(blocks) = target_blocks {
-                        blocks[idx] = dst_blk;
+                        blocks.set_at(idx, dst_blk);
                         owner_map.insert(dst_blk, (vpath, c_idx, idx));
                     }
                 }

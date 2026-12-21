@@ -253,25 +253,98 @@ pub(crate) fn acquire_cluster_lock(config_path: &Path, readonly: bool) -> Result
     Ok(lock_file)
 }
 
-/// Returns the sync log file path associated with a cluster config.
-/// Production configs under `/etc/zilog-fs` log to `/var/zilog-fs/` instead of `/etc/zilog-fs/`.
-pub fn sync_log_path(config_path: &Path) -> PathBuf {
+fn resolve_log_dir(config_path: &Path) -> PathBuf {
+    if let Ok(cfg) = crate::config::ZilogConfig::load(config_path)
+        && let Some(dir) = cfg
+            .log_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return PathBuf::from(dir);
+    }
     if config_path.starts_with("/etc/zilog-fs") {
-        let stem = config_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("zilog-fs");
-        PathBuf::from(format!("/var/zilog-fs/{stem}.sync.log"))
+        PathBuf::from("/var/log/zilog-fs")
     } else {
-        config_path.with_extension("sync.log")
+        config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
     }
 }
 
-/// Reads the last `limit` lines from the cluster's sync log.
+fn utc_date_today() -> String {
+    let ts = format_utc_now();
+    ts.split(' ').next().unwrap_or("unknown").to_string()
+}
+
+/// Returns a daily-rotated log file path `<log_dir>/<stem>.<kind>.YYYY-MM-DD.log`.
+pub fn log_file_path(config_path: &Path, kind: &str) -> PathBuf {
+    let stem = config_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("zilog-fs");
+    let kind = kind.trim_end_matches(".log");
+    let date = utc_date_today();
+    resolve_log_dir(config_path).join(format!("{stem}.{kind}.{date}.log"))
+}
+
+/// Removes daily rotated logs `<stem>.<kind>.YYYY-MM-DD.log` older than `log_retention_days` (default: 3).
+pub fn prune_old_logs(config_path: &Path, kind: &str) {
+    let retention_days = crate::config::ZilogConfig::load(config_path)
+        .map(|c| c.log_retention_days)
+        .unwrap_or(3)
+        .max(1);
+    let stem = config_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("zilog-fs");
+    let kind = kind.trim_end_matches(".log");
+    let prefix = format!("{stem}.{kind}.");
+    let dir = resolve_log_dir(config_path);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let mut dated: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(rest) = name.strip_prefix(&prefix)
+            && let Some(date) = rest.strip_suffix(".log")
+            && date.len() == 10
+            && date.as_bytes()[4] == b'-'
+            && date.as_bytes()[7] == b'-'
+        {
+            dated.push((date.to_string(), entry.path()));
+        }
+    }
+    dated.sort_by(|a, b| b.0.cmp(&a.0)); // newest date first
+    for (_, path) in dated.into_iter().skip(retention_days as usize) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Returns today's sync log file path associated with a cluster config.
+pub fn sync_log_path(config_path: &Path) -> PathBuf {
+    log_file_path(config_path, "sync")
+}
+
+/// Reads the last `limit` lines from the cluster's sync log (today's rotated file or legacy file).
 pub fn read_sync_log(config_path: &Path, limit: usize) -> Result<Vec<String>> {
-    let path = sync_log_path(config_path);
+    let mut path = sync_log_path(config_path);
     if !path.exists() {
-        return Ok(Vec::new());
+        let legacy = resolve_log_dir(config_path).join(format!(
+            "{}.sync.log",
+            config_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("zilog-fs")
+        ));
+        if legacy.exists() {
+            path = legacy;
+        } else {
+            return Ok(Vec::new());
+        }
     }
     let file = File::open(&path)?;
     let reader = BufReader::new(file);
@@ -294,6 +367,7 @@ pub(crate) fn append_sync_log(config_path: &Path, op: &str, events: &[String]) -
     for ev in events {
         writeln!(f, "[{ts}] {op} {ev}")?;
     }
+    prune_old_logs(config_path, "sync");
     Ok(())
 }
 

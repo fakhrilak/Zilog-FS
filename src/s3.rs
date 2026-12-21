@@ -14,6 +14,10 @@ use tiny_http::{Header, Method, Response, Server, StatusCode};
 static MPU_COUNTER: AtomicU64 = AtomicU64::new(1);
 static HOLDING_VIP: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn is_holding_vip() -> bool {
+    HOLDING_VIP.load(Ordering::Relaxed)
+}
+
 struct MultipartState {
     uploads: Mutex<BTreeMap<String, PathBuf>>,
 }
@@ -39,7 +43,7 @@ pub fn serve_master(
     config_path: &Path,
     scrub_interval_secs: u64,
 ) -> Result<()> {
-    let _ = ZilogFs::open_readonly(config_path)?;
+    let _ = ZilogFs::with_cached_readonly(config_path, |_| Ok(()))?;
     let cfg_path = Arc::new(config_path.to_path_buf());
     let mpu = Arc::new(MultipartState::new());
 
@@ -47,16 +51,16 @@ pub fn serve_master(
         let bg_cfg = Arc::clone(&cfg_path);
         thread::spawn(move || loop {
             thread::sleep(Duration::from_secs(scrub_interval_secs));
-            let needs_sync = match ZilogFs::open_readonly(bg_cfg.as_path()) {
-                Ok(zfs) => {
-                    // When VIP HA is configured, only the active VIP holder runs background scrub
-                    // so a standby master never races with or truncates blocks written by primary.
-                    if zfs.config().vip.is_some() && !HOLDING_VIP.load(Ordering::Relaxed) {
-                        false
-                    } else {
-                        zfs.has_repairable_under_replicated()
-                    }
-                }
+            let needs_sync = match ZilogFs::with_cached_readonly(bg_cfg.as_path(), |zfs| {
+                // When VIP HA is configured, only the active VIP holder runs background scrub
+                // so a standby master never races with or truncates blocks written by primary.
+                Ok(if zfs.config().vip.is_some() && !HOLDING_VIP.load(Ordering::Relaxed) {
+                    false
+                } else {
+                    zfs.has_repairable_under_replicated()
+                })
+            }) {
+                Ok(v) => v,
                 Err(_) => false,
             };
             if needs_sync {
@@ -77,6 +81,8 @@ pub fn serve_master(
             }
         });
     }
+
+    crate::link::spawn_link_thread(Arc::clone(&cfg_path));
 
     if let Ok(zfs) = ZilogFs::open_readonly(config_path)
         && let (Some(vip), Some(iface)) = (
@@ -102,7 +108,8 @@ pub fn serve_master(
     for mut req in server.incoming_requests() {
         let url = req.url().to_string();
         let (raw_path, query) = url.split_once('?').unwrap_or((&url, ""));
-        let path = raw_path.trim_start_matches('/');
+        let decoded_path = percent_decode(raw_path);
+        let path = decoded_path.trim_start_matches('/');
         let method = req.method().clone();
         let range_hdr = req
             .headers()
@@ -113,7 +120,7 @@ pub fn serve_master(
             .headers()
             .iter()
             .find(|h| h.field.equiv("x-amz-copy-source"))
-            .map(|h| h.value.as_str().to_string());
+            .map(|h| percent_decode(h.value.as_str()));
 
         let resp = if path.is_empty() {
             match method {
@@ -448,7 +455,8 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                             st.active_disks.len()
                         );
                         for d in &st.active_disks {
-                            out.push_str(&format!("    - {} ({})\n", d.id, d.path.display()));
+                            let label = d.description.clone().unwrap_or_else(|| d.host_key());
+                            out.push_str(&format!("    - {} ({})\n", d.id, label));
                         }
                         if !st.decommissioned_disks.is_empty() {
                             out.push_str(&format!(
@@ -456,7 +464,8 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                                 st.decommissioned_disks.len()
                             ));
                             for d in &st.decommissioned_disks {
-                                out.push_str(&format!("    - {} ({})\n", d.id, d.path.display()));
+                                let label = d.description.clone().unwrap_or_else(|| d.host_key());
+                                out.push_str(&format!("    - {} ({})\n", d.id, label));
                             }
                         }
                         if want_df {
@@ -640,6 +649,75 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                                         b"IGNORED_OLDER".to_vec()
                                     })
                                     .with_status_code(StatusCode(200)),
+                                    Err(e) => Response::from_data(e.to_string().into_bytes())
+                                        .with_status_code(StatusCode(400)),
+                                }
+                            }
+                        }
+                        Err(e) => Response::from_data(e.to_string().into_bytes())
+                            .with_status_code(StatusCode(500)),
+                    }
+                }
+            }
+            (Method::Get, "/cluster/link/manifest") => {
+                let prefix = query_param(query, "prefix").unwrap_or_default();
+                match ZilogFs::with_cached_readonly(cfg_path.as_path(), |zfs| {
+                    let expected = &zfs.config().cluster_token;
+                    if !remote_ip.is_empty() && zfs.config().is_host_revoked(&remote_ip) {
+                        Ok(Response::from_data(
+                            format!("Forbidden: host '{remote_ip}' was removed from the cluster")
+                                .into_bytes(),
+                        )
+                        .with_status_code(StatusCode(403)))
+                    } else if !expected.is_empty()
+                        && req_token.as_deref() != Some(expected.as_str())
+                    {
+                        Ok(Response::from_data(b"Unauthorized".to_vec())
+                            .with_status_code(StatusCode(401)))
+                    } else {
+                        let manifest = crate::link::build_manifest(zfs, &prefix);
+                        let json = serde_json::to_vec(&manifest).unwrap_or_default();
+                        Ok(Response::from_data(json)
+                            .with_status_code(StatusCode(200))
+                            .with_header(
+                                Header::from_bytes("Content-Type", "application/json").unwrap(),
+                            ))
+                    }
+                }) {
+                    Ok(resp) => resp,
+                    Err(e) => Response::from_data(e.to_string().into_bytes())
+                        .with_status_code(StatusCode(500)),
+                }
+            }
+            (Method::Post, "/cluster/link/apply") => {
+                let mut body = String::new();
+                if let Err(e) = req.as_reader().read_to_string(&mut body) {
+                    Response::from_data(format!("Read error: {e}").into_bytes())
+                        .with_status_code(StatusCode(400))
+                } else {
+                    match ZilogFs::open(cfg_path.as_path()) {
+                        Ok(mut zfs) => {
+                            let expected = &zfs.config().cluster_token;
+                            if !remote_ip.is_empty() && zfs.config().is_host_revoked(&remote_ip) {
+                                Response::from_data(
+                                    format!(
+                                        "Forbidden: host '{remote_ip}' was removed from the cluster"
+                                    )
+                                    .into_bytes(),
+                                )
+                                .with_status_code(StatusCode(403))
+                            } else if !expected.is_empty()
+                                && req_token.as_deref() != Some(expected.as_str())
+                            {
+                                Response::from_data(b"Unauthorized".to_vec())
+                                    .with_status_code(StatusCode(401))
+                            } else {
+                                match serde_json::from_str::<crate::link::LinkApplyOp>(&body)
+                                    .map_err(|e| crate::error::ZilogError::RemoteError(e.to_string()))
+                                    .and_then(|op| crate::link::apply_remote_op(&mut zfs, op))
+                                {
+                                    Ok(()) => Response::from_data(b"OK".to_vec())
+                                        .with_status_code(StatusCode(200)),
                                     Err(e) => Response::from_data(e.to_string().into_bytes())
                                         .with_status_code(StatusCode(400)),
                                 }
@@ -1237,13 +1315,56 @@ fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
             && k == key
         {
-            return Some(v.to_string());
+            return Some(percent_decode(v));
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_percent_decode() {
+        assert_eq!(
+            percent_decode("hdd-immich/%5BICLOUD%5D%20MY-DOCUMENTS/a%20b.pdf"),
+            "hdd-immich/[ICLOUD] MY-DOCUMENTS/a b.pdf"
+        );
+        assert_eq!(percent_decode("plain/path.txt"), "plain/path.txt");
+        assert_eq!(percent_decode("bad%ZZpct"), "bad%ZZpct");
+    }
 }

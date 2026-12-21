@@ -9,11 +9,360 @@ use std::path::{Path, PathBuf};
 
 const META_FILE: &str = "zilog.meta";
 
+/// Compact in-memory run-length encoded list of block IDs (`[(start, len), ...]`).
+/// Reduces 41.6 GiB of 4 KiB block maps from ~22 million `u64`s (~1.3 GiB RAM) to a tiny list of extents.
+/// Deserializes BOTH legacy flat `[u64, ...]` arrays and compact `[[start, len], ...]` pairs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockExtents {
+    pub runs: Vec<(u64, u64)>,
+}
+
+impl BlockExtents {
+    pub fn from_ids(blocks: &[u64]) -> Self {
+        Self {
+            runs: extent_serde::encode_runs(blocks),
+        }
+    }
+
+    pub fn to_ids(&self) -> Vec<u64> {
+        let total = self.len();
+        let mut out = Vec::with_capacity(total);
+        for &(start, len) in &self.runs {
+            for off in 0..len {
+                out.push(start + off);
+            }
+        }
+        out
+    }
+
+    /// Expands ONLY the logical index range `[start_idx, end_idx)` without allocating the whole list.
+    pub fn slice_ids(&self, start_idx: usize, end_idx: usize) -> Vec<u64> {
+        if start_idx >= end_idx {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(end_idx - start_idx);
+        let mut cur = 0usize;
+        for &(run_start, run_len) in &self.runs {
+            let rlen = run_len as usize;
+            let run_end = cur + rlen;
+            if run_end > start_idx && cur < end_idx {
+                let lo = start_idx.saturating_sub(cur);
+                let hi = end_idx.min(run_end) - cur;
+                for off in lo..hi {
+                    out.push(run_start + off as u64);
+                }
+            }
+            cur = run_end;
+            if cur >= end_idx {
+                break;
+            }
+        }
+        out
+    }
+
+    pub fn len(&self) -> usize {
+        self.runs.iter().map(|&(_, l)| l as usize).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.runs.iter().all(|&(_, l)| l == 0)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        self.runs
+            .iter()
+            .flat_map(|&(start, len)| (0..len).map(move |off| start + off))
+    }
+
+    pub fn first(&self) -> Option<u64> {
+        self.runs.iter().find(|&&(_, l)| l > 0).map(|&(s, _)| s)
+    }
+
+    pub fn push(&mut self, id: u64) {
+        if let Some((start, len)) = self.runs.last_mut()
+            && id == start.saturating_add(*len)
+        {
+            *len += 1;
+            return;
+        }
+        self.runs.push((id, 1));
+    }
+
+    pub fn map_ids(&mut self, mut f: impl FnMut(u64) -> u64) {
+        let mut next = BlockExtents::default();
+        for id in self.iter() {
+            next.push(f(id));
+        }
+        *self = next;
+    }
+
+    pub fn set_at(&mut self, idx: usize, new_id: u64) {
+        let mut ids = self.to_ids();
+        if idx < ids.len() {
+            ids[idx] = new_id;
+            *self = Self::from_ids(&ids);
+        }
+    }
+}
+
+impl From<Vec<u64>> for BlockExtents {
+    fn from(v: Vec<u64>) -> Self {
+        Self::from_ids(&v)
+    }
+}
+
+impl From<&[u64]> for BlockExtents {
+    fn from(v: &[u64]) -> Self {
+        Self::from_ids(v)
+    }
+}
+
+impl Serialize for BlockExtents {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        self.runs.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for BlockExtents {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{self, SeqAccess, Visitor};
+        use std::fmt;
+
+        enum BlockItem {
+            Single(u64),
+            Run([u64; 2]),
+        }
+
+        impl<'de> Deserialize<'de> for BlockItem {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+                struct ItemVisitor;
+                impl<'de> Visitor<'de> for ItemVisitor {
+                    type Value = BlockItem;
+                    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                        f.write_str("a block ID integer or [start, len] extent pair")
+                    }
+                    fn visit_u64<E>(self, v: u64) -> std::result::Result<BlockItem, E> {
+                        Ok(BlockItem::Single(v))
+                    }
+                    fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<BlockItem, E> {
+                        if v < 0 {
+                            return Err(E::custom("negative block ID"));
+                        }
+                        Ok(BlockItem::Single(v as u64))
+                    }
+                    fn visit_seq<A: SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> std::result::Result<BlockItem, A::Error> {
+                        let start: u64 = seq
+                            .next_element()?
+                            .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                        let len: u64 = seq
+                            .next_element()?
+                            .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                        Ok(BlockItem::Run([start, len]))
+                    }
+                }
+                d.deserialize_any(ItemVisitor)
+            }
+        }
+
+        let items = Vec::<BlockItem>::deserialize(d)?;
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for item in items {
+            match item {
+                BlockItem::Single(id) => {
+                    if let Some((start, len)) = runs.last_mut()
+                        && id == start.saturating_add(*len)
+                    {
+                        *len += 1;
+                    } else {
+                        runs.push((id, 1));
+                    }
+                }
+                BlockItem::Run([start, len]) => {
+                    if len == 0 {
+                        continue;
+                    }
+                    if let Some((ps, pl)) = runs.last_mut()
+                        && start == ps.saturating_add(*pl)
+                    {
+                        *pl += len;
+                    } else {
+                        runs.push((start, len));
+                    }
+                }
+            }
+        }
+        Ok(BlockExtents { runs })
+    }
+}
+
+/// Backward-compatible run-length (extent) JSON codec for block ID lists.
+/// Encodes sequential runs `[100, 101, 102, 500, 501]` as `[[100, 3], [500, 2]]`
+/// while transparently decoding BOTH legacy flat arrays (`[u64, ...]`) and extents (`[[start, len], ...]`).
+pub mod extent_serde {
+    use serde::de::{self, SeqAccess, Visitor};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+    use std::fmt;
+
+    pub fn encode_runs(blocks: &[u64]) -> Vec<(u64, u64)> {
+        if blocks.is_empty() {
+            return Vec::new();
+        }
+        let mut runs = Vec::new();
+        let mut start = blocks[0];
+        let mut len = 1u64;
+        for &b in &blocks[1..] {
+            if b == start.saturating_add(len) {
+                len += 1;
+            } else {
+                runs.push((start, len));
+                start = b;
+                len = 1;
+            }
+        }
+        runs.push((start, len));
+        runs
+    }
+
+    pub fn deserialize_vec<'de, D>(de: D) -> std::result::Result<Vec<u64>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        enum BlockItem {
+            Single(u64),
+            Run([u64; 2]),
+        }
+
+        impl<'de> Deserialize<'de> for BlockItem {
+            fn deserialize<D>(d: D) -> std::result::Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                struct ItemVisitor;
+                impl<'de> Visitor<'de> for ItemVisitor {
+                    type Value = BlockItem;
+                    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                        f.write_str("a block ID integer or [start, len] extent pair")
+                    }
+                    fn visit_u64<E>(self, v: u64) -> std::result::Result<BlockItem, E> {
+                        Ok(BlockItem::Single(v))
+                    }
+                    fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<BlockItem, E> {
+                        if v < 0 {
+                            return Err(E::custom("negative block ID"));
+                        }
+                        Ok(BlockItem::Single(v as u64))
+                    }
+                    fn visit_seq<A: SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> std::result::Result<BlockItem, A::Error> {
+                        let start: u64 = seq
+                            .next_element()?
+                            .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                        let len: u64 = seq
+                            .next_element()?
+                            .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                        Ok(BlockItem::Run([start, len]))
+                    }
+                }
+                d.deserialize_any(ItemVisitor)
+            }
+        }
+
+        let items = Vec::<BlockItem>::deserialize(de)?;
+        let mut out = Vec::new();
+        for item in items {
+            match item {
+                BlockItem::Single(id) => out.push(id),
+                BlockItem::Run([start, len]) => {
+                    out.reserve(len as usize);
+                    for off in 0..len {
+                        out.push(start + off);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn serialize_vec<S>(blocks: &[u64], ser: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let runs = encode_runs(blocks);
+        runs.serialize(ser)
+    }
+
+    pub mod vec {
+        use super::*;
+        pub fn serialize<S: Serializer>(v: &Vec<u64>, s: S) -> std::result::Result<S::Ok, S::Error> {
+            serialize_vec(v, s)
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<u64>, D::Error> {
+            deserialize_vec(d)
+        }
+    }
+
+    pub mod map {
+        use super::*;
+        pub fn serialize<S: Serializer>(
+            m: &BTreeMap<String, Vec<u64>>,
+            s: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut sm = s.serialize_map(Some(m.len()))?;
+            for (k, v) in m {
+                sm.serialize_entry(k, &encode_runs(v))?;
+            }
+            sm.end()
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> std::result::Result<BTreeMap<String, Vec<u64>>, D::Error> {
+            struct Wrapper(Vec<u64>);
+            impl<'de> Deserialize<'de> for Wrapper {
+                fn deserialize<D: Deserializer<'de>>(
+                    de: D,
+                ) -> std::result::Result<Self, D::Error> {
+                    deserialize_vec(de).map(Wrapper)
+                }
+            }
+            let raw = BTreeMap::<String, Wrapper>::deserialize(d)?;
+            Ok(raw.into_iter().map(|(k, w)| (k, w.0)).collect())
+        }
+    }
+
+    pub fn serialize_vec_json(v: &[u64]) -> serde_json::Result<String> {
+        serde_json::to_string(&encode_runs(v))
+    }
+
+    pub fn deserialize_vec_json(s: &str) -> serde_json::Result<Vec<u64>> {
+        let mut de = serde_json::Deserializer::from_str(s);
+        deserialize_vec(&mut de)
+    }
+
+    pub fn serialize_map_json(m: &BTreeMap<String, Vec<u64>>) -> serde_json::Result<String> {
+        #[derive(Serialize)]
+        struct Ref<'a>(#[serde(with = "map")] &'a BTreeMap<String, Vec<u64>>);
+        serde_json::to_string(&Ref(m))
+    }
+
+    pub fn deserialize_map_json(s: &str) -> serde_json::Result<BTreeMap<String, Vec<u64>>> {
+        #[derive(Deserialize)]
+        struct Own(#[serde(with = "map")] BTreeMap<String, Vec<u64>>);
+        serde_json::from_str::<Own>(s).map(|o| o.0)
+    }
+}
+
 /// Per-disk block allocator state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DiskAllocator {
     pub next_block: u64,
-    #[serde(default)]
+    #[serde(default, with = "extent_serde::vec")]
     pub free_blocks: Vec<u64>,
 }
 
@@ -35,6 +384,10 @@ impl DiskAllocator {
     /// Returns freed block IDs back to the allocator pool.
     pub fn free(&mut self, blocks: &[u64]) {
         self.free_blocks.extend_from_slice(blocks);
+    }
+
+    pub fn free_extents(&mut self, blocks: &BlockExtents) {
+        self.free_blocks.extend(blocks.iter());
     }
 
     /// Reclaims trailing free blocks at the end of `zilog.blk` and returns the new `next_block`.
@@ -89,7 +442,8 @@ pub struct FileChunk {
     pub index: usize,
     pub size: u64,
     pub sha256: String,
-    pub replica_blocks: BTreeMap<String, Vec<u64>>,
+    #[serde(default)]
+    pub replica_blocks: BTreeMap<String, BlockExtents>,
 }
 
 /// Metadata record for a single file stored as blocks in zilog-FS.
@@ -107,7 +461,7 @@ pub struct FileEntry {
     pub mode: u32,
     /// Legacy single-chunk replica map (empty when `chunks` is populated).
     #[serde(default)]
-    pub replica_blocks: BTreeMap<String, Vec<u64>>,
+    pub replica_blocks: BTreeMap<String, BlockExtents>,
     /// Striped chunks of this file across disks.
     #[serde(default)]
     pub chunks: Vec<FileChunk>,
@@ -507,7 +861,7 @@ impl ClusterMetadata {
             })?;
             for row in rows {
                 let (vpath, size, sha256, ver, uid, gid, mode, rep_json, chunks_json) = row?;
-                let replica_blocks: BTreeMap<String, Vec<u64>> = serde_json::from_str(&rep_json)?;
+                let replica_blocks: BTreeMap<String, BlockExtents> = serde_json::from_str(&rep_json)?;
                 let chunks: Vec<FileChunk> = serde_json::from_str(&chunks_json)?;
                 files.insert(
                     vpath.clone(),
@@ -555,7 +909,7 @@ impl ClusterMetadata {
             })?;
             for row in rows {
                 let (disk_id, next_block, free_json) = row?;
-                let free_blocks: Vec<u64> = serde_json::from_str(&free_json)?;
+                let free_blocks = extent_serde::deserialize_vec_json(&free_json)?;
                 allocators.insert(
                     disk_id,
                     DiskAllocator {
@@ -669,7 +1023,7 @@ impl ClusterMetadata {
                     "INSERT INTO allocators (disk_id, next_block, free_blocks_json) VALUES (?1, ?2, ?3)",
                 )?;
                 for (disk_id, alloc) in &self.allocators {
-                    let free_json = serde_json::to_string(&alloc.free_blocks)?;
+                    let free_json = extent_serde::serialize_vec_json(&alloc.free_blocks)?;
                     stmt.execute(params![disk_id, alloc.next_block as i64, free_json])?;
                 }
             }
@@ -687,5 +1041,43 @@ impl ClusterMetadata {
         let bytes = fs::read(&tmp)?;
         let _ = fs::remove_file(&tmp);
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extent_serde_backward_compat() {
+        // Legacy flat JSON array decodes identically.
+        let legacy = r#"[100,101,102,500,501,9]"#;
+        assert_eq!(
+            extent_serde::deserialize_vec_json(legacy).unwrap(),
+            vec![100, 101, 102, 500, 501, 9]
+        );
+
+        // Encoding compacts sequential runs.
+        let encoded = extent_serde::serialize_vec_json(&[100, 101, 102, 500, 501, 9]).unwrap();
+        assert_eq!(encoded, "[[100,3],[500,2],[9,1]]");
+
+        // Decoding the compacted form returns exact original IDs.
+        assert_eq!(
+            extent_serde::deserialize_vec_json(&encoded).unwrap(),
+            vec![100, 101, 102, 500, 501, 9]
+        );
+
+        // Empty list roundtrip.
+        assert_eq!(extent_serde::serialize_vec_json(&[]).unwrap(), "[]");
+        assert!(extent_serde::deserialize_vec_json("[]").unwrap().is_empty());
+
+        // Map backward-compat decode & compact encode.
+        let legacy_map = r#"{"d1":[10,11,12,13]}"#;
+        let decoded = extent_serde::deserialize_map_json(legacy_map).unwrap();
+        assert_eq!(decoded["d1"], vec![10, 11, 12, 13]);
+        assert_eq!(
+            extent_serde::serialize_map_json(&decoded).unwrap(),
+            r#"{"d1":[[10,4]]}"#
+        );
     }
 }

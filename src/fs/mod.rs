@@ -6,12 +6,13 @@ pub mod peer;
 
 pub(crate) use cluster::stat_fs_bytes;
 pub use display::{
-    count_under, find_entries, format_bytes, format_count_output, format_disk_usage_table,
-    format_du_output, format_ls_output, format_ls_output_opts, format_stat_output,
+    count_under, find_entries, format_bytes, format_count_output, format_disk_list_table,
+    format_disk_usage_table, format_du_output, format_ls_output, format_ls_output_opts,
+    format_node_list_table, format_stat_output,
 };
 pub use peer::{
-    decode_snapshot_frame, encode_snapshot_frame, pull_snapshot_from_peer, push_snapshot_to_peer,
-    read_sync_log, sync_log_path,
+    decode_snapshot_frame, encode_snapshot_frame, log_file_path, prune_old_logs,
+    pull_snapshot_from_peer, push_snapshot_to_peer, read_sync_log, sync_log_path,
 };
 
 use crate::config::{DiskConfig, DiskState, ZilogConfig};
@@ -174,6 +175,67 @@ impl ZilogFs {
         &self.config
     }
 
+    pub fn metadata(&self) -> &ClusterMetadata {
+        &self.metadata
+    }
+
+    /// Runs `f` against a single process-wide cached readonly `ZilogFs` instance for `config_path`.
+    /// Uses incremental `catch_up_edits()` when only `<config>.edits` grew, avoiding repeated
+    /// full SQLite reloads and duplicate metadata copies across S3, NFS, Control API, scrub, and link.
+    pub fn with_cached_readonly<T>(
+        config_path: impl AsRef<Path>,
+        f: impl FnOnce(&ZilogFs) -> Result<T>,
+    ) -> Result<T> {
+        let cache = shared_state_cache();
+        let cfg = config_path.as_ref();
+        let cur_stamp = shared_cluster_stamp(cfg);
+
+        // Fast path: already loaded and completely unchanged -> shared read lock, zero allocation.
+        {
+            let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = guard.get(cfg)
+                && state.stamp == cur_stamp
+            {
+                return f(&state.zfs);
+            }
+        }
+
+        // Slow path: catch up edits incrementally or reload base SQLite once into the shared slot.
+        {
+            let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+            ensure_shared_state(&mut guard, cfg, cur_stamp)?;
+        }
+
+        let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+        let state = guard.get(cfg).expect("cached readonly state initialized");
+        f(&state.zfs)
+    }
+
+    /// Runs a mutating closure against the same single process-wide cached `ZilogFs` instance
+    /// (caller MUST hold the cluster lock). Eliminates duplicate metadata copies in NFS write paths.
+    pub fn with_cached_mut<T>(
+        config_path: impl AsRef<Path>,
+        f: impl FnOnce(&mut ZilogFs) -> Result<T>,
+    ) -> Result<T> {
+        let cache = shared_state_cache();
+        let cfg = config_path.as_ref();
+        let cur_stamp = shared_cluster_stamp(cfg);
+
+        let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+        ensure_shared_state(&mut guard, cfg, cur_stamp)?;
+        let state = guard.get_mut(cfg).expect("cached state initialized");
+        let res = f(&mut state.zfs);
+        if res.is_ok() {
+            let new_stamp = shared_cluster_stamp(cfg);
+            state.edits_offset = new_stamp.2.1;
+            state.stamp = new_stamp;
+        } else {
+            // Invalidate on error so next op reloads clean state.
+            guard.remove(cfg);
+        }
+        res
+    }
+
     /// Incrementally reloads `<config>.edits` from `edits_offset` (and reloads config if needed)
     /// without re-reading the full SQLite snapshot, keeping NFS/S3 caches sub-millisecond.
     pub fn catch_up_edits(&mut self, edits_offset: u64, reload_config: bool) -> Result<u64> {
@@ -287,4 +349,71 @@ impl ZilogFs {
         }
     }
 
+}
+
+type SharedFileStamp = (Option<std::time::SystemTime>, u64);
+type SharedClusterStamp = (SharedFileStamp, SharedFileStamp, SharedFileStamp);
+
+struct SharedCachedState {
+    stamp: SharedClusterStamp,
+    edits_offset: u64,
+    zfs: ZilogFs,
+}
+
+fn shared_stamp_of(p: &Path) -> SharedFileStamp {
+    match fs::metadata(p) {
+        Ok(m) => (m.modified().ok(), m.len()),
+        Err(_) => (None, 0),
+    }
+}
+
+fn shared_cluster_stamp(cfg: &Path) -> SharedClusterStamp {
+    (
+        shared_stamp_of(cfg),
+        shared_stamp_of(&ClusterMetadata::master_meta_path(cfg)),
+        shared_stamp_of(&ClusterMetadata::edits_path(cfg)),
+    )
+}
+
+fn shared_state_cache(
+) -> &'static std::sync::RwLock<std::collections::HashMap<PathBuf, SharedCachedState>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::HashMap<PathBuf, SharedCachedState>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+fn ensure_shared_state(
+    guard: &mut std::collections::HashMap<PathBuf, SharedCachedState>,
+    cfg: &Path,
+    cur_stamp: SharedClusterStamp,
+) -> Result<()> {
+    let need_reload = match guard.get_mut(cfg) {
+        Some(state) if state.stamp == cur_stamp => false,
+        Some(state) if state.stamp.1 == cur_stamp.1 && cur_stamp.2.1 >= state.edits_offset => {
+            let reload_cfg = state.stamp.0 != cur_stamp.0;
+            match state.zfs.catch_up_edits(state.edits_offset, reload_cfg) {
+                Ok(new_off) => {
+                    state.edits_offset = new_off;
+                    state.stamp = cur_stamp;
+                    false
+                }
+                Err(_) => true,
+            }
+        }
+        _ => true,
+    };
+    if need_reload {
+        let zfs = ZilogFs::open_readonly(cfg)?;
+        let edits_offset = cur_stamp.2.1;
+        guard.insert(
+            cfg.to_path_buf(),
+            SharedCachedState {
+                stamp: cur_stamp,
+                edits_offset,
+                zfs,
+            },
+        );
+    }
+    Ok(())
 }

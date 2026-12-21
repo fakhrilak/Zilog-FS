@@ -77,6 +77,16 @@ pub struct ZilogConfig {
     pub vip_interface: Option<String>,
     #[serde(default = "default_vip_priority")]
     pub vip_priority: u32,
+    /// Optional staging/temp directory for NFSv3 uploads (defaults to system `TMPDIR`/`/tmp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmp_dir: Option<String>,
+    /// Optional directory for execution logs (`zilog-fs.sync.YYYY-MM-DD.log`, `zilog-fs.link.YYYY-MM-DD.log`).
+    /// Defaults to `/var/log/zilog-fs` for configs under `/etc/zilog-fs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_dir: Option<String>,
+    /// Number of days to retain daily rotated log files (default: 3).
+    #[serde(default = "default_log_retention_days")]
+    pub log_retention_days: u64,
     #[serde(default)]
     pub disks: Vec<DiskConfig>,
 }
@@ -95,6 +105,10 @@ fn default_batch_size_mb() -> usize {
 
 fn default_offline_grace_secs() -> u64 {
     300
+}
+
+fn default_log_retention_days() -> u64 {
+    3
 }
 
 impl ZilogConfig {
@@ -137,6 +151,9 @@ impl ZilogConfig {
             vip: None,
             vip_interface: None,
             vip_priority: default_vip_priority(),
+            tmp_dir: None,
+            log_dir: None,
+            log_retention_days: default_log_retention_days(),
             disks,
         };
         cfg.validate()?;

@@ -18,6 +18,24 @@ use tokio::sync::RwLock as AsyncRwLock;
 use std::time::{Duration, SystemTime};
 
 static STAGE_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+static FS_CHANGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn bump_fs_change_seq() {
+    FS_CHANGE_SEQ.fetch_add(1, Ordering::Relaxed);
+}
+
+fn current_nfstime() -> nfstime3 {
+    let base = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_797_465_600)
+        .max(1_797_465_600);
+    let seq = FS_CHANGE_SEQ.load(Ordering::Relaxed);
+    nfstime3 {
+        seconds: base as u32,
+        nseconds: (seq % 1_000_000_000) as u32,
+    }
+}
 
 fn path_to_fileid(vpath: &str) -> fileid3 {
     if vpath.is_empty() {
@@ -128,8 +146,14 @@ pub struct ZilogNfs {
 impl ZilogNfs {
     pub fn new(config_path: impl AsRef<Path>) -> Self {
         let inst = STAGE_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stage_dir =
-            std::env::temp_dir().join(format!("zilog-nfs-stage-{}-{inst}", std::process::id()));
+        let base_tmp = crate::config::ZilogConfig::load(config_path.as_ref())
+            .ok()
+            .and_then(|c| c.tmp_dir)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let stage_dir = base_tmp.join(format!("zilog-nfs-stage-{}-{inst}", std::process::id()));
         let _ = fs::create_dir_all(&stage_dir);
         Self {
             config_path: config_path.as_ref().to_path_buf(),
@@ -195,21 +219,15 @@ impl ZilogNfs {
         R: Send + 'static,
     {
         let cfg = self.config_path.clone();
-        let cache = self.read_cache.clone();
-        let stamp = Self::meta_stamp(&cfg);
-        {
-            let guard = cache.read().await;
-            if let Some(c) = guard.as_ref()
-                && c.meta_stamp == stamp
-            {
-                return f(&c.zfs);
-            }
-        }
         tokio::task::spawn_blocking(move || {
-            let mut guard = cache.blocking_write();
-            let cur_stamp = Self::meta_stamp(&cfg);
-            Self::refresh_cached_state(&cfg, &mut guard, cur_stamp)?;
-            f(&guard.as_ref().unwrap().zfs)
+            let mut inner: Option<std::result::Result<R, nfsstat3>> = None;
+            match ZilogFs::with_cached_readonly(&cfg, |zfs| {
+                inner = Some(f(zfs));
+                Ok(())
+            }) {
+                Ok(()) => inner.unwrap_or(Err(nfsstat3::NFS3ERR_IO)),
+                Err(_) => Err(nfsstat3::NFS3ERR_IO),
+            }
         })
         .await
         .map_err(|_| nfsstat3::NFS3ERR_IO)?
@@ -217,27 +235,21 @@ impl ZilogNfs {
 
     fn run_locked_write<F, R>(
         cfg: &Path,
-        cache: &Arc<AsyncRwLock<Option<CachedReadState>>>,
+        _cache: &Arc<AsyncRwLock<Option<CachedReadState>>>,
         f: F,
     ) -> std::result::Result<R, nfsstat3>
     where
         F: FnOnce(&mut ZilogFs) -> std::result::Result<R, nfsstat3>,
     {
         let _lock = ZilogFs::lock_cluster(cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
-        let mut guard = cache.blocking_write();
-        let stamp = Self::meta_stamp(cfg);
-        Self::refresh_cached_state(cfg, &mut guard, stamp)?;
-        let c = guard.as_mut().unwrap();
-        let res = f(&mut c.zfs);
-        if res.is_ok() {
-            let new_stamp = Self::meta_stamp(cfg);
-            c.edits_offset = new_stamp.2.1;
-            c.meta_stamp = new_stamp;
-        } else {
-            // Invalidate on error so next op reloads clean state.
-            *guard = None;
+        let mut inner: Option<std::result::Result<R, nfsstat3>> = None;
+        match ZilogFs::with_cached_mut(cfg, |zfs| {
+            inner = Some(f(zfs));
+            Ok(())
+        }) {
+            Ok(()) => inner.unwrap_or(Err(nfsstat3::NFS3ERR_IO)),
+            Err(_) => Err(nfsstat3::NFS3ERR_IO),
         }
-        res
     }
 
     async fn resolve_id(&self, id: fileid3) -> std::result::Result<(String, bool), nfsstat3> {
@@ -278,10 +290,7 @@ impl ZilogNfs {
     }
 
     fn make_attr(id: fileid3, is_dir: bool, size: u64, uid: u32, gid: u32, mode: u32) -> fattr3 {
-        let now = nfstime3 {
-            seconds: 1_797_465_600,
-            nseconds: 0,
-        };
+        let now = current_nfstime();
         fattr3 {
             ftype: if is_dir { ftype3::NF3DIR } else { ftype3::NF3REG },
             mode,
@@ -333,12 +342,17 @@ impl ZilogNfs {
     }
 
     fn schedule_flush(&self, vpath: String, seq: u64) {
-        // `rsync` and atomic writers stage into hidden `.name.XXXXXX` temp files and commit via
-        // `RENAME` (or clean up via `REMOVE`). Never prematurely flush hidden temp files mid-transfer.
+        // `rsync`, `git`, and atomic writers stage into temp files and commit via `RENAME`
+        // (or clean up via `REMOVE`). Never prematurely flush them mid-transfer.
         let is_hidden_tmp = Path::new(&vpath)
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with('.'));
+            .is_some_and(|n| {
+                n.starts_with('.')
+                    || n.starts_with("tmp_pack_")
+                    || n.starts_with("tmp_idx_")
+                    || n.ends_with(".lock")
+            });
         if is_hidden_tmp {
             return;
         }
@@ -679,6 +693,7 @@ impl NFSFileSystem for ZilogNfs {
                 Self::make_attr(id, false, s.size, s.uid, s.gid, s.mode),
             )
         };
+        bump_fs_change_seq();
         self.schedule_flush(vpath, seq);
         Ok(attr)
     }
@@ -739,6 +754,7 @@ impl NFSFileSystem for ZilogNfs {
             let mut guard = self.inodes.lock().unwrap();
             guard.get_or_alloc(&child, false)
         };
+        bump_fs_change_seq();
         self.schedule_flush(child, seq);
         Ok((fid, Self::make_attr(fid, false, 0, uid, gid, mode)))
     }
@@ -779,6 +795,7 @@ impl NFSFileSystem for ZilogNfs {
         .await
         .map_err(|_| nfsstat3::NFS3ERR_IO)??;
 
+        bump_fs_change_seq();
         let fid = {
             let mut guard = self.inodes.lock().unwrap();
             guard.get_or_alloc(&child, true)
@@ -836,6 +853,7 @@ impl NFSFileSystem for ZilogNfs {
         .await
         .map_err(|_| nfsstat3::NFS3ERR_IO)??;
 
+        bump_fs_change_seq();
         let mut guard = self.inodes.lock().unwrap();
         guard.remove_path(&child);
         Ok(())
@@ -866,7 +884,13 @@ impl NFSFileSystem for ZilogNfs {
             format!("{to_dir}/{to_name}")
         };
 
-        let staged_src = self.staged.lock().unwrap().remove(&src);
+        let (staged_src, staged_dst) = {
+            let mut guard = self.staged.lock().unwrap();
+            (guard.remove(&src), guard.remove(&dst))
+        };
+        if let Some(old_dst) = staged_dst {
+            let _ = fs::remove_file(&old_dst.temp_path);
+        }
         let cfg = self.config_path.clone();
         let write_cache = self.read_cache.clone();
         let src_cl = src.clone();
@@ -875,16 +899,25 @@ impl NFSFileSystem for ZilogNfs {
             Self::run_locked_write(&cfg, &write_cache, |zfs| {
                 if let Some(s) = staged_src {
                     zfs.put_file_with_attrs(&dst_cl, &s.temp_path, s.uid, s.gid, s.mode)
-                        .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                        .map_err(|e| {
+                            eprintln!(
+                                "NFS rename staged put({src_cl} -> {dst_cl}, tmp={}) failed: {e}",
+                                s.temp_path.display()
+                            );
+                            nfsstat3::NFS3ERR_IO
+                        })?;
                     let _ = fs::remove_file(&s.temp_path);
                     if zfs.get_entry(&src_cl).is_ok() {
                         let _ = zfs.delete_permanent(&src_cl);
                     }
                 } else {
-                    zfs.rename(&src_cl, &dst_cl).map_err(|e| match e {
-                        ZilogError::FileNotFound(_) => nfsstat3::NFS3ERR_NOENT,
-                        ZilogError::PermissionDenied(_) => nfsstat3::NFS3ERR_ACCES,
-                        _ => nfsstat3::NFS3ERR_IO,
+                    zfs.rename(&src_cl, &dst_cl).map_err(|e| {
+                        eprintln!("NFS rename({src_cl} -> {dst_cl}) failed: {e}");
+                        match e {
+                            ZilogError::FileNotFound(_) => nfsstat3::NFS3ERR_NOENT,
+                            ZilogError::PermissionDenied(_) => nfsstat3::NFS3ERR_ACCES,
+                            _ => nfsstat3::NFS3ERR_IO,
+                        }
                     })?;
                 }
                 Ok(())
@@ -893,6 +926,7 @@ impl NFSFileSystem for ZilogNfs {
         .await
         .map_err(|_| nfsstat3::NFS3ERR_IO)??;
 
+        bump_fs_change_seq();
         let mut guard = self.inodes.lock().unwrap();
         guard.rename_path(&src, &dst);
         Ok(())

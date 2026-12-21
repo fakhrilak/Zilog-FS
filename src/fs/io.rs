@@ -3,7 +3,7 @@ use super::namespace::{check_posix_perm, normalize_virtual_path};
 use super::{BLOCK_FILE, ZilogFs};
 use crate::config::{DiskConfig, DiskState};
 use crate::error::{Result, ZilogError};
-use crate::metadata::{FileChunk, FileEntry};
+use crate::metadata::{BlockExtents, FileChunk, FileEntry};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -80,7 +80,7 @@ impl ZilogFs {
                 .clone();
 
             let block_ids = self.allocate_and_write_blocks(disk_id, &disk, data, block_size)?;
-            replica_blocks.insert(disk_id.clone(), block_ids);
+            replica_blocks.insert(disk_id.clone(), BlockExtents::from(block_ids));
         }
 
         let next_version = self
@@ -387,7 +387,7 @@ impl ZilogFs {
                             .allocators
                             .entry(did.clone())
                             .or_default()
-                            .free(blks);
+                            .free_extents(blks);
                     }
                 }
                 for (did, blks) in &chunk_reps {
@@ -407,7 +407,10 @@ impl ZilogFs {
                 index: chunk_idx,
                 size: filled as u64,
                 sha256: chunk_sha,
-                replica_blocks: chunk_reps,
+                replica_blocks: chunk_reps
+                    .into_iter()
+                    .map(|(k, v)| (k, BlockExtents::from(v)))
+                    .collect(),
             });
             chunk_idx += 1;
             blocks_written += actual_blocks;
@@ -552,7 +555,7 @@ impl ZilogFs {
     fn read_range_from_map(
         &self,
         vpath: &str,
-        replica_blocks: &BTreeMap<String, Vec<u64>>,
+        replica_blocks: &BTreeMap<String, BlockExtents>,
         object_size: u64,
         start: u64,
         end: u64,
@@ -597,11 +600,11 @@ impl ZilogFs {
                     )));
                     continue;
                 }
-                let slice_ids = &block_ids[b_cur..b_end];
+                let slice_ids = block_ids.slice_ids(b_cur, b_end);
                 let read_res = if let Some(ep) = disk.endpoint() {
-                    crate::worker::remote_read_blocks(ep, slice_ids, slice_read_len, block_size)
+                    crate::worker::remote_read_blocks(ep, &slice_ids, slice_read_len, block_size)
                 } else {
-                    read_blocks_from_disk(&disk.path, slice_ids, slice_read_len, block_size)
+                    read_blocks_from_disk(&disk.path, &slice_ids, slice_read_len, block_size)
                         .map_err(ZilogError::Io)
                 };
 
@@ -640,7 +643,7 @@ impl ZilogFs {
     fn stream_replica_map_to_writer(
         &self,
         vpath: &str,
-        replica_blocks: &BTreeMap<String, Vec<u64>>,
+        replica_blocks: &BTreeMap<String, BlockExtents>,
         expected_size: u64,
         expected_sha256: &str,
         writer: &mut dyn Write,
@@ -655,8 +658,9 @@ impl ZilogFs {
             if disk.state != DiskState::Active {
                 continue;
             }
+            let expanded = block_ids.to_ids();
             if let Some(ep) = disk.endpoint() {
-                match crate::worker::remote_read_blocks(ep, block_ids, expected_size, block_size) {
+                match crate::worker::remote_read_blocks(ep, &expanded, expected_size, block_size) {
                     Ok(bytes) if compute_sha256(&bytes) == expected_sha256 => {
                         writer.write_all(&bytes)?;
                         writer.flush()?;
@@ -678,13 +682,16 @@ impl ZilogFs {
             }
             match verify_blocks_streaming(
                 &disk.path,
-                block_ids,
+                &expanded,
                 expected_size,
                 block_size,
                 expected_sha256,
             ) {
                 Ok(true) => {
-                    stream_blocks_to_writer(&disk.path, block_ids, expected_size, block_size, writer)?;
+                    let mut bytes = Vec::with_capacity(expected_size as usize);
+                    stream_blocks_to_writer(&disk.path, &expanded, expected_size, block_size, &mut bytes)?;
+                    writer.write_all(&bytes)?;
+                    writer.flush()?;
                     return Ok(expected_size);
                 }
                 Ok(false) => {
@@ -738,7 +745,7 @@ impl ZilogFs {
                 .allocators
                 .entry(disk_id.clone())
                 .or_default()
-                .free(blocks);
+                .free_extents(blocks);
         }
         for chunk in &entry.chunks {
             for (disk_id, blocks) in &chunk.replica_blocks {
@@ -746,7 +753,7 @@ impl ZilogFs {
                     .allocators
                     .entry(disk_id.clone())
                     .or_default()
-                    .free(blocks);
+                    .free_extents(blocks);
             }
         }
     }
@@ -782,7 +789,7 @@ impl ZilogFs {
     pub(super) fn read_verified_from_map(
         &self,
         vpath: &str,
-        replica_blocks: &BTreeMap<String, Vec<u64>>,
+        replica_blocks: &BTreeMap<String, BlockExtents>,
         expected_size: u64,
         expected_sha256: &str,
         skip_disk_id: Option<&str>,
@@ -801,10 +808,11 @@ impl ZilogFs {
                 continue;
             }
 
+            let expanded = block_ids.to_ids();
             let read_res = if let Some(ep) = disk.endpoint() {
-                crate::worker::remote_read_blocks(ep, block_ids, expected_size, block_size)
+                crate::worker::remote_read_blocks(ep, &expanded, expected_size, block_size)
             } else {
-                read_blocks_from_disk(&disk.path, block_ids, expected_size, block_size)
+                read_blocks_from_disk(&disk.path, &expanded, expected_size, block_size)
                     .map_err(ZilogError::Io)
             };
 
@@ -839,14 +847,14 @@ impl ZilogFs {
                 used_per_disk
                     .entry(disk_id.clone())
                     .or_default()
-                    .extend(blocks.iter().copied());
+                    .extend(blocks.iter());
             }
             for chunk in &entry.chunks {
                 for (disk_id, blocks) in &chunk.replica_blocks {
                     used_per_disk
                         .entry(disk_id.clone())
                         .or_default()
-                        .extend(blocks.iter().copied());
+                        .extend(blocks.iter());
                 }
             }
         }

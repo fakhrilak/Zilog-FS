@@ -27,6 +27,49 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum LinkCommands {
+    /// Add a one-way async replication link to another zilog-FS cluster
+    Add {
+        /// Unique link name (e.g. backup-179)
+        name: String,
+        /// Target Master Control API URL (e.g. http://192.168.100.179:9001)
+        #[arg(long)]
+        peer: String,
+        /// Target cluster token (`zilog-fs token` on the destination cluster)
+        #[arg(long)]
+        token: String,
+        /// Optional target S3 gateway URL (defaults to http://<peer-host>:9000)
+        #[arg(long)]
+        s3_peer: Option<String>,
+        /// Optional virtual path prefix filter (e.g. /hdd-immich; default = all)
+        #[arg(long, default_value = "")]
+        prefix: String,
+    },
+    /// Show status, checkpoint offset, and sync stats for all links
+    Status,
+    /// Reconcile & close any data gap for a link (supports --dry-run, --delete, --fast)
+    Sync {
+        /// Link name (e.g. backup-dev)
+        name: String,
+        /// Exact mirror mode: delete files/dirs on target that no longer exist locally (within prefix)
+        #[arg(long)]
+        delete: bool,
+        /// Preview missing/changed/extra gap without changing target
+        #[arg(long)]
+        dry_run: bool,
+        /// Fast mode: compare file size only instead of size + sha256
+        #[arg(long)]
+        fast: bool,
+    },
+    /// Pause a cluster link without losing its checkpoint
+    Pause { name: String },
+    /// Resume a paused cluster link from its last checkpoint
+    Resume { name: String },
+    /// Remove a cluster link permanently
+    Rm { name: String },
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Initialize a new zilog-FS cluster on specified disks
     Init {
@@ -243,6 +286,26 @@ enum Commands {
         action: String,
         /// Peer Master control URL (e.g. http://192.168.100.23:9001)
         url: Option<String>,
+    },
+
+    /// Manage one-way async cluster linking / realtime replication (add, status, sync, pause, resume, rm)
+    Link {
+        #[command(subcommand)]
+        action: LinkCommands,
+    },
+
+    /// List worker nodes with full endpoint URLs (`zilog-fs node list`)
+    Node {
+        /// Action: 'list' (default)
+        #[arg(default_value = "list")]
+        action: String,
+    },
+
+    /// List cluster disks with full endpoint URLs (`zilog-fs disk list`)
+    Disk {
+        /// Action: 'list' (default)
+        #[arg(default_value = "list")]
+        action: String,
     },
 
     /// Run a zilog-FS storage worker HTTP node (supports worker.toml or multiple --disk flags)
@@ -642,12 +705,20 @@ fn run(cli: Cli) -> Result<()> {
             );
             println!("  Active disks ({}):", st.active_disks.len());
             for d in &st.active_disks {
-                println!("    - {} ({})", d.id, d.path.display());
+                let label = d
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| d.host_key());
+                println!("    - {} ({})", d.id, label);
             }
             if !st.decommissioned_disks.is_empty() {
                 println!("  Decommissioned disks ({}):", st.decommissioned_disks.len());
                 for d in &st.decommissioned_disks {
-                    println!("    - {} ({})", d.id, d.path.display());
+                    let label = d
+                        .description
+                        .clone()
+                        .unwrap_or_else(|| d.host_key());
+                    println!("    - {} ({})", d.id, label);
                 }
             }
             if disk_usage {
@@ -655,6 +726,31 @@ fn run(cli: Cli) -> Result<()> {
                 print!("{}", format_disk_usage_table(&zfs.disk_usage()));
             }
         }
+        Commands::Node { action } => match action.as_str() {
+            "list" | "ls" => {
+                let zfs = ZilogFs::open_readonly(&cli.config)?;
+                print!(
+                    "{}",
+                    zilog_fs::format_node_list_table(&zfs, &zfs.disk_usage())
+                );
+            }
+            other => {
+                return Err(zilog_fs::ZilogError::InvalidPath(format!(
+                    "Unknown node action '{other}' (expected list)"
+                )));
+            }
+        },
+        Commands::Disk { action } => match action.as_str() {
+            "list" | "ls" => {
+                let zfs = ZilogFs::open_readonly(&cli.config)?;
+                print!("{}", zilog_fs::format_disk_list_table(&zfs.disk_usage()));
+            }
+            other => {
+                return Err(zilog_fs::ZilogError::InvalidPath(format!(
+                    "Unknown disk action '{other}' (expected list)"
+                )));
+            }
+        },
         Commands::Df => {
             if !cli.config.exists()
                 && let Some(text) = try_remote_master_get("/cluster/df")?
@@ -834,6 +930,67 @@ fn run(cli: Cli) -> Result<()> {
                 return Err(zilog_fs::ZilogError::InvalidPath(format!(
                     "Unknown peer action '{other}' (expected add, rm, or ls)"
                 )));
+            }
+        },
+        Commands::Link { action } => match action {
+            LinkCommands::Add {
+                name,
+                peer,
+                s3_peer,
+                token,
+                prefix,
+            } => {
+                let link = zilog_fs::link::add_link(
+                    &cli.config,
+                    &name,
+                    &peer,
+                    s3_peer.as_deref(),
+                    &token,
+                    &prefix,
+                )?;
+                println!(
+                    "Added cluster link '{}' -> {} (s3={}, prefix=/{})",
+                    link.name, link.peer, link.s3_peer, link.prefix
+                );
+                println!("Active Master will start initial snapshot & realtime edit-log sync automatically.");
+            }
+            LinkCommands::Status => {
+                let links = zilog_fs::link::load_links(&cli.config)?;
+                println!("{}", zilog_fs::link::format_links_status(&links));
+            }
+            LinkCommands::Sync {
+                name,
+                delete,
+                dry_run,
+                fast,
+            } => {
+                let report =
+                    zilog_fs::link::sync_link_now(&cli.config, &name, delete, dry_run, fast)?;
+                println!(
+                    "{}",
+                    zilog_fs::link::format_sync_report(&name, dry_run, delete, &report)
+                );
+            }
+            LinkCommands::Pause { name } => {
+                if zilog_fs::link::set_link_enabled(&cli.config, &name, false)? {
+                    println!("Paused cluster link '{name}'");
+                } else {
+                    println!("Cluster link '{name}' not found");
+                }
+            }
+            LinkCommands::Resume { name } => {
+                if zilog_fs::link::set_link_enabled(&cli.config, &name, true)? {
+                    println!("Resumed cluster link '{name}'");
+                } else {
+                    println!("Cluster link '{name}' not found");
+                }
+            }
+            LinkCommands::Rm { name } => {
+                if zilog_fs::link::remove_link(&cli.config, &name)? {
+                    println!("Removed cluster link '{name}'");
+                } else {
+                    println!("Cluster link '{name}' not found");
+                }
             }
         },
         Commands::Worker {

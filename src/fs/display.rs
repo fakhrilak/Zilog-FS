@@ -509,12 +509,10 @@ pub fn format_disk_usage_table(usages: &[DiskUsage]) -> String {
         id: String,
         state: String,
         blk: String,
-        meta: String,
         fs_total: String,
         fs_avail: String,
         use_pct: String,
         desc: String,
-        path: String,
     }
 
     let mut rows = Vec::with_capacity(usages.len() + 1);
@@ -522,12 +520,10 @@ pub fn format_disk_usage_table(usages: &[DiskUsage]) -> String {
         id: "Disk".into(),
         state: "State".into(),
         blk: "zilog.blk".into(),
-        meta: "zilog.meta".into(),
         fs_total: "FS Total".into(),
         fs_avail: "FS Avail".into(),
         use_pct: "FS Use%".into(),
-        desc: "Desc".into(),
-        path: "Path".into(),
+        desc: "Host / Path".into(),
     });
 
     for u in usages {
@@ -548,31 +544,202 @@ pub fn format_disk_usage_table(usages: &[DiskUsage]) -> String {
             id: u.id.clone(),
             state: state.into(),
             blk: format_bytes(u.blk_bytes),
-            meta: format_bytes(u.meta_bytes),
             fs_total,
             fs_avail,
             use_pct,
             desc: u.description.clone().unwrap_or_else(|| "-".into()),
-            path: u.path.display().to_string(),
         });
     }
 
     let w_id = rows.iter().map(|r| r.id.len()).max().unwrap_or(4);
     let w_st = rows.iter().map(|r| r.state.len()).max().unwrap_or(5);
     let w_blk = rows.iter().map(|r| r.blk.len()).max().unwrap_or(9);
-    let w_meta = rows.iter().map(|r| r.meta.len()).max().unwrap_or(10);
     let w_tot = rows.iter().map(|r| r.fs_total.len()).max().unwrap_or(8);
     let w_avl = rows.iter().map(|r| r.fs_avail.len()).max().unwrap_or(8);
     let w_pct = rows.iter().map(|r| r.use_pct.len()).max().unwrap_or(7);
-    let w_desc = rows.iter().map(|r| r.desc.len()).max().unwrap_or(4);
 
     let mut out = String::new();
     for r in rows {
         use std::fmt::Write as _;
         let _ = writeln!(
             &mut out,
-            "{:<w_id$}  {:<w_st$}  {:>w_blk$}  {:>w_meta$}  {:>w_tot$}  {:>w_avl$}  {:>w_pct$}  {:<w_desc$}  {}",
-            r.id, r.state, r.blk, r.meta, r.fs_total, r.fs_avail, r.use_pct, r.desc, r.path
+            "{:<w_id$}  {:<w_st$}  {:>w_blk$}  {:>w_tot$}  {:>w_avl$}  {:>w_pct$}  {}",
+            r.id, r.state, r.blk, r.fs_total, r.fs_avail, r.use_pct, r.desc
+        );
+    }
+    out
+}
+
+/// Formats full disk list including HTTP endpoint URLs (for `zilog-fs disk list`).
+pub fn format_disk_list_table(usages: &[DiskUsage]) -> String {
+    struct Row {
+        id: String,
+        state: String,
+        blk: String,
+        fs_total: String,
+        fs_avail: String,
+        desc: String,
+        endpoint: String,
+    }
+
+    let mut rows = Vec::with_capacity(usages.len() + 1);
+    rows.push(Row {
+        id: "Disk".into(),
+        state: "State".into(),
+        blk: "zilog.blk".into(),
+        fs_total: "FS Total".into(),
+        fs_avail: "FS Avail".into(),
+        desc: "Host / Path".into(),
+        endpoint: "Endpoint".into(),
+    });
+
+    for u in usages {
+        let state = match (u.state, u.exists) {
+            (DiskState::Active, true) => "active",
+            (DiskState::Active, false) => "missing",
+            (DiskState::Decommissioned, _) => "decom",
+        };
+        let (fs_total, fs_avail) = match (u.fs_total_bytes, u.fs_avail_bytes) {
+            (Some(t), Some(a)) => (format_bytes(t), format_bytes(a)),
+            _ => ("-".into(), "-".into()),
+        };
+        rows.push(Row {
+            id: u.id.clone(),
+            state: state.into(),
+            blk: format_bytes(u.blk_bytes),
+            fs_total,
+            fs_avail,
+            desc: u.description.clone().unwrap_or_else(|| "-".into()),
+            endpoint: u.path.display().to_string(),
+        });
+    }
+
+    let w_id = rows.iter().map(|r| r.id.len()).max().unwrap_or(4);
+    let w_st = rows.iter().map(|r| r.state.len()).max().unwrap_or(5);
+    let w_blk = rows.iter().map(|r| r.blk.len()).max().unwrap_or(9);
+    let w_tot = rows.iter().map(|r| r.fs_total.len()).max().unwrap_or(8);
+    let w_avl = rows.iter().map(|r| r.fs_avail.len()).max().unwrap_or(8);
+    let w_desc = rows.iter().map(|r| r.desc.len()).max().unwrap_or(11);
+
+    let mut out = String::new();
+    for r in rows {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            &mut out,
+            "{:<w_id$}  {:<w_st$}  {:>w_blk$}  {:>w_tot$}  {:>w_avl$}  {:<w_desc$}  {}",
+            r.id, r.state, r.blk, r.fs_total, r.fs_avail, r.desc, r.endpoint
+        );
+    }
+    out
+}
+
+/// Formats worker node summary grouped by host (for `zilog-fs node list`).
+pub fn format_node_list_table(zfs: &ZilogFs, usages: &[DiskUsage]) -> String {
+    use std::collections::BTreeMap;
+    #[derive(Default)]
+    struct NodeAgg {
+        hostname: String,
+        endpoint: String,
+        active: usize,
+        decom: usize,
+        missing: usize,
+        total_bytes: u64,
+        avail_bytes: u64,
+        blk_bytes: u64,
+    }
+
+    let mut nodes: BTreeMap<String, NodeAgg> = BTreeMap::new();
+    for (d, u) in zfs.config().disks.iter().zip(usages.iter()) {
+        let host = d.host_key();
+        let agg = nodes.entry(host.clone()).or_default();
+        if agg.hostname.is_empty() {
+            agg.hostname = u
+                .description
+                .as_deref()
+                .and_then(|s| s.split(':').next())
+                .unwrap_or(&host)
+                .to_string();
+        }
+        if agg.endpoint.is_empty() {
+            let p = d.path.display().to_string();
+            agg.endpoint = p
+                .split("/disks/")
+                .next()
+                .unwrap_or(&p)
+                .to_string();
+        }
+        match (u.state, u.exists) {
+            (DiskState::Active, true) => agg.active += 1,
+            (DiskState::Active, false) => agg.missing += 1,
+            (DiskState::Decommissioned, _) => agg.decom += 1,
+        }
+        agg.blk_bytes += u.blk_bytes;
+        if let (Some(t), Some(a)) = (u.fs_total_bytes, u.fs_avail_bytes) {
+            agg.total_bytes += t;
+            agg.avail_bytes += a;
+        }
+    }
+
+    struct Row {
+        host: String,
+        name: String,
+        disks: String,
+        blk: String,
+        total: String,
+        avail: String,
+        use_pct: String,
+        endpoint: String,
+    }
+
+    let mut rows = Vec::with_capacity(nodes.len() + 1);
+    rows.push(Row {
+        host: "Host".into(),
+        name: "Hostname".into(),
+        disks: "Disks (act/mis/dec)".into(),
+        blk: "zilog.blk".into(),
+        total: "FS Total".into(),
+        avail: "FS Avail".into(),
+        use_pct: "Use%".into(),
+        endpoint: "Worker Endpoint".into(),
+    });
+
+    for (host, agg) in nodes {
+        let pct = if agg.total_bytes > 0 {
+            let used = agg.total_bytes.saturating_sub(agg.avail_bytes);
+            format!(
+                "{}%",
+                ((used as f64 / agg.total_bytes as f64) * 100.0).round() as u64
+            )
+        } else {
+            "-".into()
+        };
+        rows.push(Row {
+            host,
+            name: agg.hostname,
+            disks: format!("{}/{}/{}", agg.active, agg.missing, agg.decom),
+            blk: format_bytes(agg.blk_bytes),
+            total: format_bytes(agg.total_bytes),
+            avail: format_bytes(agg.avail_bytes),
+            use_pct: pct,
+            endpoint: agg.endpoint,
+        });
+    }
+
+    let w_host = rows.iter().map(|r| r.host.len()).max().unwrap_or(4);
+    let w_name = rows.iter().map(|r| r.name.len()).max().unwrap_or(8);
+    let w_disks = rows.iter().map(|r| r.disks.len()).max().unwrap_or(5);
+    let w_blk = rows.iter().map(|r| r.blk.len()).max().unwrap_or(9);
+    let w_tot = rows.iter().map(|r| r.total.len()).max().unwrap_or(8);
+    let w_avl = rows.iter().map(|r| r.avail.len()).max().unwrap_or(8);
+    let w_pct = rows.iter().map(|r| r.use_pct.len()).max().unwrap_or(4);
+
+    let mut out = String::new();
+    for r in rows {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            &mut out,
+            "{:<w_host$}  {:<w_name$}  {:<w_disks$}  {:>w_blk$}  {:>w_tot$}  {:>w_avl$}  {:>w_pct$}  {}",
+            r.host, r.name, r.disks, r.blk, r.total, r.avail, r.use_pct, r.endpoint
         );
     }
     out
