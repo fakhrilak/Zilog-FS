@@ -713,7 +713,8 @@ pub fn remote_read_blocks(
         "{endpoint}/blocks/read?ids={}&size={total_size}&block_size={block_size}",
         encode_ids(block_ids)
     );
-    let resp = ureq::get(&url)
+    let resp = http_agent()
+        .get(&url)
         .timeout(std::time::Duration::from_secs(60))
         .call()
         .map_err(|e| ZilogError::RemoteError(format!("{url}: {e}")))?;

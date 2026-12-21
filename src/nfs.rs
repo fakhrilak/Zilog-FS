@@ -25,14 +25,11 @@ fn bump_fs_change_seq() {
 }
 
 fn current_nfstime() -> nfstime3 {
-    let base = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(1_797_465_600)
-        .max(1_797_465_600);
+    // Only advance mtime when a real mutation bumps FS_CHANGE_SEQ (never on wall-clock ticks),
+    // otherwise nfsserve's READDIRPLUS cookieverf changes every second and loops large dirs forever.
     let seq = FS_CHANGE_SEQ.load(Ordering::Relaxed);
     nfstime3 {
-        seconds: base as u32,
+        seconds: 1_797_465_600 + (seq / 1_000_000_000) as u32,
         nseconds: (seq % 1_000_000_000) as u32,
     }
 }
@@ -213,6 +210,21 @@ impl ZilogNfs {
         Ok(())
     }
 
+    /// Fast path for pure in-memory metadata queries (no `spawn_blocking` overhead).
+    fn with_meta_readonly<F, R>(&self, f: F) -> std::result::Result<R, nfsstat3>
+    where
+        F: FnOnce(&ZilogFs) -> std::result::Result<R, nfsstat3>,
+    {
+        let mut inner: Option<std::result::Result<R, nfsstat3>> = None;
+        match ZilogFs::with_cached_readonly(&self.config_path, |zfs| {
+            inner = Some(f(zfs));
+            Ok(())
+        }) {
+            Ok(()) => inner.unwrap_or(Err(nfsstat3::NFS3ERR_IO)),
+            Err(_) => Err(nfsstat3::NFS3ERR_IO),
+        }
+    }
+
     async fn with_readonly<F, R>(&self, f: F) -> std::result::Result<R, nfsstat3>
     where
         F: FnOnce(&ZilogFs) -> std::result::Result<R, nfsstat3> + Send + 'static,
@@ -313,8 +325,7 @@ impl ZilogNfs {
             return Ok(Self::make_attr(id, false, s.size, s.uid, s.gid, s.mode));
         }
         let vp = vpath.to_string();
-        self.with_readonly(move |zfs| Self::attr_for_path_with_zfs(zfs, &vp, id))
-            .await
+        self.with_meta_readonly(move |zfs| Self::attr_for_path_with_zfs(zfs, &vp, id))
     }
 
     fn attr_for_path_with_zfs(
@@ -334,6 +345,15 @@ impl ZilogNfs {
             return Ok(Self::make_attr(id, true, 4096, d.uid, d.gid, d.mode));
         }
         Err(nfsstat3::NFS3ERR_NOENT)
+    }
+
+    fn invalidate_parent_dir_cache(&self, vpath: &str) {
+        let parent = Path::new(vpath)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let mut guard = self.dir_cache.lock().unwrap();
+        guard.1.remove(&parent);
     }
 
     fn alloc_stage_path(&self) -> PathBuf {
@@ -467,19 +487,16 @@ impl NFSFileSystem for ZilogNfs {
             return Ok(guard.get_or_alloc(&child, false));
         }
 
-        let child_cl = child.clone();
-        let found_is_dir = self
-            .with_readonly(move |zfs| {
-                if zfs.get_entry(&child_cl).is_ok() {
-                    return Ok(Some(false));
-                }
-                if zfs.has_dir(&child_cl) {
-                    Ok(Some(true))
-                } else {
-                    Ok(None)
-                }
-            })
-            .await?;
+        let found_is_dir = self.with_meta_readonly(|zfs| {
+            if zfs.get_entry(&child).is_ok() {
+                return Ok(Some(false));
+            }
+            if zfs.has_dir(&child) {
+                Ok(Some(true))
+            } else {
+                Ok(None)
+            }
+        })?;
 
         match found_is_dir {
             Some(is_d) => {
@@ -755,6 +772,7 @@ impl NFSFileSystem for ZilogNfs {
             guard.get_or_alloc(&child, false)
         };
         bump_fs_change_seq();
+        self.invalidate_parent_dir_cache(&child);
         self.schedule_flush(child, seq);
         Ok((fid, Self::make_attr(fid, false, 0, uid, gid, mode)))
     }
@@ -796,6 +814,7 @@ impl NFSFileSystem for ZilogNfs {
         .map_err(|_| nfsstat3::NFS3ERR_IO)??;
 
         bump_fs_change_seq();
+        self.invalidate_parent_dir_cache(&child);
         let fid = {
             let mut guard = self.inodes.lock().unwrap();
             guard.get_or_alloc(&child, true)
@@ -854,6 +873,7 @@ impl NFSFileSystem for ZilogNfs {
         .map_err(|_| nfsstat3::NFS3ERR_IO)??;
 
         bump_fs_change_seq();
+        self.invalidate_parent_dir_cache(&child);
         let mut guard = self.inodes.lock().unwrap();
         guard.remove_path(&child);
         Ok(())
@@ -927,6 +947,8 @@ impl NFSFileSystem for ZilogNfs {
         .map_err(|_| nfsstat3::NFS3ERR_IO)??;
 
         bump_fs_change_seq();
+        self.invalidate_parent_dir_cache(&src);
+        self.invalidate_parent_dir_cache(&dst);
         let mut guard = self.inodes.lock().unwrap();
         guard.rename_path(&src, &dst);
         Ok(())
@@ -961,152 +983,138 @@ impl NFSFileSystem for ZilogNfs {
             !rel.contains('/') && !rel.is_empty()
         });
 
-        let cur_ver = self
-            .with_readonly(|zfs| Ok(zfs.metadata_version()))
-            .await?;
+        let prefix_cl = prefix.clone();
+        let dir_path_cl = dir_path.clone();
+        let dir_cache = self.dir_cache.clone();
+        let inodes = self.inodes.clone();
 
-        let cached_entries = if !has_staged_here {
-            let guard = self.dir_cache.lock().unwrap();
-            if guard.0 == cur_ver {
-                guard.1.get(&dir_path).cloned()
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let all_entries: Arc<Vec<CachedDirEntry>> = if let Some(entries) = cached_entries {
-            entries
-        } else {
-            let prefix_cl = prefix.clone();
-            let (child_dirs, mut child_files_map) = self
-                .with_readonly(move |zfs| {
-                    let mut child_dirs = BTreeSet::new();
-                    let mut seen_sub = std::collections::HashSet::new();
-                    let mut child_files = HashMap::new();
-
-                    for d in zfs.list_dirs_with_prefix(&prefix_cl) {
-                        if d.virtual_path.is_empty() {
-                            continue;
-                        }
-                        let rel = if prefix_cl.is_empty() {
-                            d.virtual_path.as_str()
-                        } else if let Some(rest) = d.virtual_path.strip_prefix(&prefix_cl) {
-                            rest
-                        } else {
-                            continue;
-                        };
-                        let first = rel.split('/').next().unwrap_or("");
-                        if !first.is_empty() && seen_sub.insert(first.to_string()) {
-                            let full_dir = if prefix_cl.is_empty() {
-                                first.to_string()
-                            } else {
-                                format!("{prefix_cl}{first}")
-                            };
-                            let dm = zfs.get_dir_entry(&full_dir);
-                            child_dirs.insert((first.to_string(), dm.uid, dm.gid, dm.mode));
-                        }
+        // Single spawn_blocking hop: check version, serve from dir_cache if fresh, or build listing.
+        let all_entries: Arc<Vec<CachedDirEntry>> = self
+            .with_readonly(move |zfs| {
+                let cur_ver = zfs.metadata_version();
+                if !has_staged_here {
+                    let guard = dir_cache.lock().unwrap();
+                    if guard.0 == cur_ver
+                        && let Some(hit) = guard.1.get(&dir_path_cl)
+                    {
+                        return Ok(Arc::clone(hit));
                     }
-
-                    for f in zfs.list_files_with_prefix(&prefix_cl) {
-                        let rel = if prefix_cl.is_empty() {
-                            f.virtual_path.as_str()
-                        } else if let Some(rest) = f.virtual_path.strip_prefix(&prefix_cl) {
-                            rest
-                        } else {
-                            continue;
-                        };
-                        if let Some((sub, _)) = rel.split_once('/') {
-                            if seen_sub.insert(sub.to_string()) {
-                                let full_dir = if prefix_cl.is_empty() {
-                                    sub.to_string()
-                                } else {
-                                    format!("{prefix_cl}{sub}")
-                                };
-                                let dm = zfs.get_dir_entry(&full_dir);
-                                child_dirs.insert((sub.to_string(), dm.uid, dm.gid, dm.mode));
-                            }
-                        } else {
-                            child_files.insert(rel.to_string(), (f.size, f.uid, f.gid, f.mode));
-                        }
-                    }
-
-                    Ok((child_dirs, child_files))
-                })
-                .await?;
-
-            for (vpath, s) in staged_snapshot {
-                let rel = if prefix.is_empty() {
-                    vpath.as_str()
-                } else if let Some(rest) = vpath.strip_prefix(&prefix) {
-                    rest
-                } else {
-                    continue;
-                };
-                if !rel.contains('/') && !rel.is_empty() {
-                    child_files_map.insert(rel.to_string(), (s.size, s.uid, s.gid, s.mode));
                 }
-            }
 
-            let mut entries = Vec::with_capacity(child_dirs.len() + child_files_map.len());
-            {
-                let mut guard = self.inodes.lock().unwrap();
-                let mut seen_dirs = BTreeSet::new();
-                for (dname, uid, gid, mode) in child_dirs {
-                    if !seen_dirs.insert(dname.clone()) {
+                let mut child_dirs = BTreeSet::new();
+                let mut seen_sub = std::collections::HashSet::new();
+                let mut child_files = HashMap::new();
+
+                for d in zfs.list_dirs_with_prefix(&prefix_cl) {
+                    if d.virtual_path.is_empty() {
                         continue;
                     }
-                    let full = if prefix.is_empty() {
-                        dname.clone()
+                    let rel = if prefix_cl.is_empty() {
+                        d.virtual_path.as_str()
+                    } else if let Some(rest) = d.virtual_path.strip_prefix(&prefix_cl) {
+                        rest
                     } else {
-                        format!("{prefix}{dname}")
+                        continue;
                     };
-                    let fid = guard.get_or_alloc(&full, true);
-                    entries.push(CachedDirEntry {
-                        fileid: fid,
-                        name: dname.into_bytes(),
-                        attr: Self::make_attr(fid, true, 4096, uid, gid, mode),
-                    });
+                    let first = rel.split('/').next().unwrap_or("");
+                    if !first.is_empty() && seen_sub.insert(first.to_string()) {
+                        let full_dir = if prefix_cl.is_empty() {
+                            first.to_string()
+                        } else {
+                            format!("{prefix_cl}{first}")
+                        };
+                        let dm = zfs.get_dir_entry(&full_dir);
+                        child_dirs.insert((first.to_string(), dm.uid, dm.gid, dm.mode));
+                    }
                 }
-                let mut sorted_files: Vec<_> = child_files_map.into_iter().collect();
-                sorted_files.sort_by(|a, b| a.0.cmp(&b.0));
-                for (fname, (sz, uid, gid, mode)) in sorted_files {
-                    let full = if prefix.is_empty() {
-                        fname.clone()
+
+                for f in zfs.list_files_with_prefix(&prefix_cl) {
+                    let rel = if prefix_cl.is_empty() {
+                        f.virtual_path.as_str()
+                    } else if let Some(rest) = f.virtual_path.strip_prefix(&prefix_cl) {
+                        rest
                     } else {
-                        format!("{prefix}{fname}")
+                        continue;
                     };
-                    let fid = guard.get_or_alloc(&full, false);
-                    entries.push(CachedDirEntry {
-                        fileid: fid,
-                        name: fname.into_bytes(),
-                        attr: Self::make_attr(fid, false, sz, uid, gid, mode),
-                    });
+                    if let Some((sub, _)) = rel.split_once('/') {
+                        if seen_sub.insert(sub.to_string()) {
+                            let full_dir = if prefix_cl.is_empty() {
+                                sub.to_string()
+                            } else {
+                                format!("{prefix_cl}{sub}")
+                            };
+                            let dm = zfs.get_dir_entry(&full_dir);
+                            child_dirs.insert((sub.to_string(), dm.uid, dm.gid, dm.mode));
+                        }
+                    } else {
+                        child_files.insert(rel.to_string(), (f.size, f.uid, f.gid, f.mode));
+                    }
                 }
-            }
 
-            let arc_entries = Arc::new(entries);
-            if !has_staged_here {
-                let mut guard = self.dir_cache.lock().unwrap();
-                if guard.0 != cur_ver {
-                    guard.0 = cur_ver;
-                    guard.1.clear();
+                for (vpath, s) in staged_snapshot {
+                    let rel = if prefix_cl.is_empty() {
+                        vpath.as_str()
+                    } else if let Some(rest) = vpath.strip_prefix(&prefix_cl) {
+                        rest
+                    } else {
+                        continue;
+                    };
+                    if !rel.contains('/') && !rel.is_empty() {
+                        child_files.insert(rel.to_string(), (s.size, s.uid, s.gid, s.mode));
+                    }
                 }
-                guard.1.insert(dir_path.clone(), Arc::clone(&arc_entries));
-            }
-            arc_entries
-        };
 
-        let start_idx = if start_after == 0 {
-            0
-        } else {
-            all_entries
-                .iter()
-                .position(|e| e.fileid == start_after)
-                .map(|i| i + 1)
-                .unwrap_or(all_entries.len())
-        };
+                let mut entries = Vec::with_capacity(child_dirs.len() + child_files.len());
+                {
+                    let mut guard = inodes.lock().unwrap();
+                    let mut seen_dirs = BTreeSet::new();
+                    for (dname, uid, gid, mode) in child_dirs {
+                        if !seen_dirs.insert(dname.clone()) {
+                            continue;
+                        }
+                        let full = if prefix_cl.is_empty() {
+                            dname.clone()
+                        } else {
+                            format!("{prefix_cl}{dname}")
+                        };
+                        let fid = guard.get_or_alloc(&full, true);
+                        entries.push(CachedDirEntry {
+                            fileid: fid,
+                            name: dname.into_bytes(),
+                            attr: Self::make_attr(fid, true, 4096, uid, gid, mode),
+                        });
+                    }
+                    let mut sorted_files: Vec<_> = child_files.into_iter().collect();
+                    sorted_files.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (fname, (sz, uid, gid, mode)) in sorted_files {
+                        let full = if prefix_cl.is_empty() {
+                            fname.clone()
+                        } else {
+                            format!("{prefix_cl}{fname}")
+                        };
+                        let fid = guard.get_or_alloc(&full, false);
+                        entries.push(CachedDirEntry {
+                            fileid: fid,
+                            name: fname.into_bytes(),
+                            attr: Self::make_attr(fid, false, sz, uid, gid, mode),
+                        });
+                    }
+                }
+
+                let arc_entries = Arc::new(entries);
+                if !has_staged_here {
+                    let mut guard = dir_cache.lock().unwrap();
+                    if guard.0 != cur_ver {
+                        guard.0 = cur_ver;
+                        guard.1.clear();
+                    }
+                    guard.1.insert(dir_path_cl, Arc::clone(&arc_entries));
+                }
+                Ok(arc_entries)
+            })
+            .await?;
+
+        let start_idx = (start_after as usize).min(all_entries.len());
 
         let end = start_idx + max_entries >= all_entries.len();
         let slice: Vec<NfsDirEntry> = all_entries

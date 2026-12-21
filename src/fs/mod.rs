@@ -188,9 +188,21 @@ impl ZilogFs {
     ) -> Result<T> {
         let cache = shared_state_cache();
         let cfg = config_path.as_ref();
+
+        // Ultra-fast path: skip 3x stat() syscalls if checked within the last 250ms.
+        // Local in-process mutations via `with_cached_mut` update state synchronously.
+        {
+            let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = guard.get(cfg)
+                && state.last_stat_check.elapsed() < std::time::Duration::from_millis(250)
+            {
+                return f(&state.zfs);
+            }
+        }
+
         let cur_stamp = shared_cluster_stamp(cfg);
 
-        // Fast path: already loaded and completely unchanged -> shared read lock, zero allocation.
+        // Fast path: stamps unchanged -> refresh last_stat_check and run under read lock.
         {
             let guard = cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(state) = guard.get(cfg)
@@ -229,6 +241,7 @@ impl ZilogFs {
             let new_stamp = shared_cluster_stamp(cfg);
             state.edits_offset = new_stamp.2.1;
             state.stamp = new_stamp;
+            state.last_stat_check = std::time::Instant::now();
         } else {
             // Invalidate on error so next op reloads clean state.
             guard.remove(cfg);
@@ -357,6 +370,7 @@ type SharedClusterStamp = (SharedFileStamp, SharedFileStamp, SharedFileStamp);
 struct SharedCachedState {
     stamp: SharedClusterStamp,
     edits_offset: u64,
+    last_stat_check: std::time::Instant,
     zfs: ZilogFs,
 }
 
@@ -389,13 +403,17 @@ fn ensure_shared_state(
     cur_stamp: SharedClusterStamp,
 ) -> Result<()> {
     let need_reload = match guard.get_mut(cfg) {
-        Some(state) if state.stamp == cur_stamp => false,
+        Some(state) if state.stamp == cur_stamp => {
+            state.last_stat_check = std::time::Instant::now();
+            false
+        }
         Some(state) if state.stamp.1 == cur_stamp.1 && cur_stamp.2.1 >= state.edits_offset => {
             let reload_cfg = state.stamp.0 != cur_stamp.0;
             match state.zfs.catch_up_edits(state.edits_offset, reload_cfg) {
                 Ok(new_off) => {
                     state.edits_offset = new_off;
                     state.stamp = cur_stamp;
+                    state.last_stat_check = std::time::Instant::now();
                     false
                 }
                 Err(_) => true,
@@ -411,6 +429,7 @@ fn ensure_shared_state(
             SharedCachedState {
                 stamp: cur_stamp,
                 edits_offset,
+                last_stat_check: std::time::Instant::now(),
                 zfs,
             },
         );
