@@ -292,7 +292,7 @@ impl ZilogFs {
         let edit = MetadataEdit::DeleteFile {
             version: self.metadata.version,
             virtual_path: vpath.to_string(),
-            allocators: self.metadata.allocators.clone(),
+            allocators: None,
         };
         self.metadata.append_edit_for_master(&self.config_path, &edit)?;
         enqueue_peer_sync(
@@ -355,7 +355,7 @@ impl ZilogFs {
             src: src.to_string(),
             dst: dst.to_string(),
             touched_dirs,
-            allocators: self.metadata.allocators.clone(),
+            allocators: None,
         };
         self.metadata.append_edit_for_master(&self.config_path, &edit)?;
         enqueue_peer_sync(

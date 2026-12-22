@@ -506,12 +506,14 @@ pub enum MetadataEdit {
         version: u64,
         entry: FileEntry,
         touched_dirs: Vec<DirEntry>,
-        allocators: BTreeMap<String, DiskAllocator>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allocators: Option<BTreeMap<String, DiskAllocator>>,
     },
     DeleteFile {
         version: u64,
         virtual_path: String,
-        allocators: BTreeMap<String, DiskAllocator>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allocators: Option<BTreeMap<String, DiskAllocator>>,
     },
     UpsertDir {
         version: u64,
@@ -526,7 +528,8 @@ pub enum MetadataEdit {
         src: String,
         dst: String,
         touched_dirs: Vec<DirEntry>,
-        allocators: BTreeMap<String, DiskAllocator>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allocators: Option<BTreeMap<String, DiskAllocator>>,
     },
 }
 
@@ -624,8 +627,18 @@ impl ClusterMetadata {
                     for d in touched_dirs {
                         self.dirs.entry(d.virtual_path.clone()).or_insert(d);
                     }
-                    self.files.insert(entry.virtual_path.clone(), entry);
-                    self.allocators = allocators;
+                    let old_entry = self.files.insert(entry.virtual_path.clone(), entry.clone());
+                    if let Some(a) = allocators {
+                        self.allocators = a;
+                    } else {
+                        if let Some(old) = old_entry {
+                            Self::apply_free_entry_to_allocators(&mut self.allocators, &old);
+                        }
+                        Self::apply_alloc_entry_to_allocators(&mut self.allocators, &entry);
+                        for alloc in self.allocators.values_mut() {
+                            alloc.compact_tail();
+                        }
+                    }
                 }
                 MetadataEdit::DeleteFile {
                     version,
@@ -636,8 +649,15 @@ impl ClusterMetadata {
                         continue;
                     }
                     self.version = version;
-                    self.files.remove(&virtual_path);
-                    self.allocators = allocators;
+                    let old_entry = self.files.remove(&virtual_path);
+                    if let Some(a) = allocators {
+                        self.allocators = a;
+                    } else if let Some(old) = old_entry {
+                        Self::apply_free_entry_to_allocators(&mut self.allocators, &old);
+                        for alloc in self.allocators.values_mut() {
+                            alloc.compact_tail();
+                        }
+                    }
                 }
                 MetadataEdit::UpsertDir { version, dir } => {
                     if version <= self.version {
@@ -670,11 +690,17 @@ impl ClusterMetadata {
                     for d in touched_dirs {
                         self.dirs.entry(d.virtual_path.clone()).or_insert(d);
                     }
-                    if let Some(mut entry) = self.files.remove(&src) {
+                    let old_dst = if let Some(mut entry) = self.files.remove(&src) {
                         entry.virtual_path = dst.clone();
-                        self.files.insert(dst, entry);
+                        self.files.insert(dst, entry)
+                    } else {
+                        None
+                    };
+                    if let Some(a) = allocators {
+                        self.allocators = a;
+                    } else if let Some(old) = old_dst {
+                        Self::apply_free_entry_to_allocators(&mut self.allocators, &old);
                     }
-                    self.allocators = allocators;
                 }
             }
         }
@@ -711,6 +737,66 @@ impl ClusterMetadata {
         Ok(())
     }
 
+    fn apply_free_entry_to_allocators(
+        allocators: &mut BTreeMap<String, DiskAllocator>,
+        entry: &FileEntry,
+    ) {
+        for (disk_id, blocks) in &entry.replica_blocks {
+            allocators
+                .entry(disk_id.clone())
+                .or_default()
+                .free_extents(blocks);
+        }
+        for chunk in &entry.chunks {
+            for (disk_id, blocks) in &chunk.replica_blocks {
+                allocators
+                    .entry(disk_id.clone())
+                    .or_default()
+                    .free_extents(blocks);
+            }
+        }
+    }
+
+    fn apply_alloc_entry_to_allocators(
+        allocators: &mut BTreeMap<String, DiskAllocator>,
+        entry: &FileEntry,
+    ) {
+        let mut by_disk: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+        for (disk_id, blocks) in &entry.replica_blocks {
+            by_disk
+                .entry(disk_id.as_str())
+                .or_default()
+                .extend(blocks.iter());
+        }
+        for chunk in &entry.chunks {
+            for (disk_id, blocks) in &chunk.replica_blocks {
+                by_disk
+                    .entry(disk_id.as_str())
+                    .or_default()
+                    .extend(blocks.iter());
+            }
+        }
+        for (disk_id, blks) in by_disk {
+            if blks.is_empty() {
+                continue;
+            }
+            let alloc = allocators.entry(disk_id.to_string()).or_default();
+            let mut max_blk = 0u64;
+            for &b in &blks {
+                if b >= max_blk {
+                    max_blk = b + 1;
+                }
+            }
+            if max_blk > alloc.next_block {
+                alloc.next_block = max_blk;
+            }
+            if !alloc.free_blocks.is_empty() {
+                let used: std::collections::HashSet<u64> = blks.into_iter().collect();
+                alloc.free_blocks.retain(|b| !used.contains(b));
+            }
+        }
+    }
+
     /// Incrementally records a single file upsert via the append-only `<config>.edits` log.
     pub fn save_file_upsert_for_master(
         &mut self,
@@ -723,7 +809,7 @@ impl ClusterMetadata {
             version: self.version,
             entry: entry.clone(),
             touched_dirs: touched_dirs.to_vec(),
-            allocators: self.allocators.clone(),
+            allocators: None,
         };
         self.append_edit_for_master(config_path, &edit)
     }

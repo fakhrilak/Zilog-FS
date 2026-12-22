@@ -389,7 +389,6 @@ impl ZilogNfs {
             let tp = s.temp_path.clone();
             let res = tokio::task::spawn_blocking(move || {
                 let _ = &write_cache;
-                let _lock = ZilogFs::lock_cluster(&cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
                 ZilogFs::put_file_shared(&cfg, &vp, &tp, s.uid, s.gid, s.mode)
                     .map(|_| ())
                     .map_err(|_| nfsstat3::NFS3ERR_IO)
@@ -934,7 +933,6 @@ impl NFSFileSystem for ZilogNfs {
         let dst_cl = dst.clone();
         tokio::task::spawn_blocking(move || {
             let staged_put = if let Some(s) = &staged_src {
-                let _lock = ZilogFs::lock_cluster(&cfg).map_err(|_| nfsstat3::NFS3ERR_IO)?;
                 ZilogFs::put_file_shared(&cfg, &dst_cl, &s.temp_path, s.uid, s.gid, s.mode)
                     .map_err(|e| {
                         eprintln!(

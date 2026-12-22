@@ -12,6 +12,9 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+static IN_FLIGHT_UPLOADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 const WORKER_HEALTH_TTL: Duration = Duration::from_secs(5);
 static WORKER_HEALTH_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Option<u64>)>>> =
     OnceLock::new();
@@ -451,13 +454,12 @@ impl ZilogFs {
         Ok(entry)
     }
 
-    /// Lock-friendly variant of [`put_file_with_attrs`] for the shared cached state.
+    /// Lock-friendly, parallelizable variant of [`put_file_with_attrs`] for the shared cached state.
     ///
-    /// The caller MUST hold the cluster lock (`lock_cluster`) so no other writer interleaves.
-    /// The shared metadata write lock is only taken for short metadata steps (block allocation,
-    /// result bookkeeping, final commit). Source-file reads, hashing, disk health probing and the
-    /// block writes to disks/workers run WITHOUT it, so NFS/S3 readers (`ls`, `stat`, `read`)
-    /// are never stalled behind a slow upload.
+    /// Acquires `lock_cluster` + the shared metadata write lock ONLY for short metadata steps
+    /// (block allocation, failure rollback, final commit). Source-file reads, hashing, disk
+    /// health probing, and block writes to disks/workers run WITHOUT holding either lock, so
+    /// multiple uploads run in parallel and NFS/S3 readers (`ls`, `stat`, `read`) are never stalled.
     pub fn put_file_shared(
         cfg: &Path,
         virtual_path: &str,
@@ -466,6 +468,15 @@ impl ZilogFs {
         gid: u32,
         mode: u32,
     ) -> Result<FileEntry> {
+        struct InFlightGuard;
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                IN_FLIGHT_UPLOADS.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            }
+        }
+        IN_FLIGHT_UPLOADS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let _in_flight = InFlightGuard;
+
         let vpath = normalize_virtual_path(virtual_path)?;
 
         // Step 0 (shared read lock only): validate and snapshot settings.
@@ -540,6 +551,9 @@ impl ZilogFs {
         };
 
         let abort = |chunks: &[FileChunk], extra: &[(String, Vec<u64>)]| {
+            let Ok(_lock) = Self::lock_cluster(cfg) else {
+                return;
+            };
             let _ = Self::with_cached_mut(cfg, |zfs| {
                 for c in chunks {
                     for (did, blks) in &c.replica_blocks {
@@ -608,8 +622,9 @@ impl ZilogFs {
                 eligible = disk_avail.keys().cloned().collect();
             }
 
-            // Short write-lock: pick disks + allocate block ids.
-            let planned: Vec<(String, DiskConfig, Vec<u64>)> =
+            // Short cluster + write-lock: pick disks + allocate block ids.
+            let planned: Vec<(String, DiskConfig, Vec<u64>)> = {
+                let _lock = Self::lock_cluster(cfg)?;
                 Self::with_cached_mut(cfg, |zfs| {
                     let chosen = zfs.select_target_disks_with_load(
                         &eligible,
@@ -629,7 +644,8 @@ impl ZilogFs {
                         planned.push((disk_id, disk, ids));
                     }
                     Ok(planned)
-                })?;
+                })?
+            };
 
             // Block I/O with NO metadata lock held.
             let payload = &batch_buf[..filled];
@@ -672,6 +688,7 @@ impl ZilogFs {
                 }
             }
             if !failed.is_empty() {
+                let _lock = Self::lock_cluster(cfg)?;
                 Self::with_cached_mut(cfg, |zfs| {
                     for (did, ids) in &failed {
                         zfs.metadata.allocators.entry(did.clone()).or_default().free(ids);
@@ -694,7 +711,8 @@ impl ZilogFs {
                 if pool.is_empty() {
                     break;
                 }
-                let picked: Option<(String, DiskConfig, Vec<u64>)> =
+                let picked: Option<(String, DiskConfig, Vec<u64>)> = {
+                    let _lock = Self::lock_cluster(cfg)?;
                     Self::with_cached_mut(cfg, |zfs| {
                         let Some(rep) = zfs
                             .select_target_disks_with_load(&pool, &already, 1, &extra_load)
@@ -711,7 +729,8 @@ impl ZilogFs {
                             .or_default()
                             .allocate(actual_blocks);
                         Ok(Some((rep, disk, ids)))
-                    })?;
+                    })?
+                };
                 let Some((rep_id, disk, ids)) = picked else {
                     break;
                 };
@@ -723,6 +742,7 @@ impl ZilogFs {
                     chunk_reps.insert(rep_id, ids);
                 } else {
                     disk_avail.remove(&rep_id);
+                    let _lock = Self::lock_cluster(cfg)?;
                     Self::with_cached_mut(cfg, |zfs| {
                         zfs.metadata.allocators.entry(rep_id.clone()).or_default().free(&ids);
                         Ok(())
@@ -759,7 +779,8 @@ impl ZilogFs {
             let _ = write!(&mut sha256, "{:02x}", byte);
         }
 
-        // Final short write-lock: swap in the new entry and persist.
+        // Final short cluster + write-lock: swap in the new entry and persist.
+        let _lock = Self::lock_cluster(cfg)?;
         Self::with_cached_mut(cfg, |zfs| {
             let old = zfs.metadata.files.get(&vpath).cloned();
             if let Some(o) = &old {
@@ -1176,6 +1197,9 @@ impl ZilogFs {
 
     /// Reclaims any orphaned block IDs (e.g. from a crash mid-write) not referenced by any file.
     pub(super) fn reclaim_orphan_blocks(&mut self) {
+        if IN_FLIGHT_UPLOADS.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            return;
+        }
         let mut used_per_disk: HashMap<String, HashSet<u64>> = HashMap::new();
         for entry in self.metadata.files.values() {
             for (disk_id, blocks) in &entry.replica_blocks {
