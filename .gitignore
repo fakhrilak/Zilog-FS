@@ -1,1 +1,3 @@
 /target
+*.lock.tmp
+zilog-fs.sync.log

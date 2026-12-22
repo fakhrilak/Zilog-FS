@@ -2,6 +2,7 @@
 # Stress test: write many small files on the NFS mount (cargo-target-like workload)
 # while measuring `ls` latency concurrently, then verify content.
 # Usage: tests/small_files_stress.sh [MOUNT_DIR] [N_FILES] [PARALLEL]
+# bash tests/small_files_stress.sh /mnt/zilog-fs/immich-rs/ftp/admin/stress-small 500 8
 set -u
 MNT="${1:-/mnt/zilog-fs/immich-rs/ftp/admin/stress-small}"
 N="${2:-5000}"
