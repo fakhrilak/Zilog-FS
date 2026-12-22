@@ -21,18 +21,22 @@ impl ZilogFs {
 
         let trash_path = format!(".Trash/{vpath}");
         // If an older trashed copy exists at the same path, free its blocks first.
-        if let Some(old_trash) = self.metadata.files.remove(&trash_path) {
+        let had_old_trash = if let Some(old_trash) = self.metadata.files.remove(&trash_path) {
             self.free_entry_blocks(&old_trash);
-        }
+            true
+        } else {
+            false
+        };
 
         entry.virtual_path = trash_path.clone();
         self.metadata.files.insert(trash_path.clone(), entry);
         self.ensure_parent_dirs(&trash_path);
-        self.compact_all_active_disks();
+        if had_old_trash {
+            self.compact_all_active_disks();
+        }
 
-        // Incremental edits (delete + upsert into trash) instead of a full SQLite snapshot.
-        self.save_delete_file_and_sync_peers(&vpath)?;
-        self.save_file_and_sync_peers(&trash_path, true)?;
+        // Single incremental RenameFile edit instead of delete + upsert.
+        self.save_rename_and_sync_peers(&vpath, &trash_path)?;
         Ok(false)
     }
 
@@ -177,8 +181,18 @@ impl ZilogFs {
     pub fn rmdir(&mut self, virtual_path: &str) -> Result<()> {
         let vpath = normalize_virtual_path(virtual_path)?;
         let prefix = format!("{vpath}/");
-        let has_children = self.metadata.files.keys().any(|k| k.starts_with(&prefix))
-            || self.metadata.dirs.keys().any(|k| k.starts_with(&prefix));
+        let has_children = self
+            .metadata
+            .files
+            .range(prefix.clone()..)
+            .next()
+            .is_some_and(|(k, _)| k.starts_with(&prefix))
+            || self
+                .metadata
+                .dirs
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(k, _)| k.starts_with(&prefix));
         if has_children {
             return Err(ZilogError::InvalidPath(format!(
                 "Directory not empty: {vpath}"
