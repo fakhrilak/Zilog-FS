@@ -12,7 +12,7 @@ pub use display::{
 };
 pub use peer::{
     decode_snapshot_frame, encode_snapshot_frame, log_file_path, prune_old_logs,
-    pull_snapshot_from_peer, push_snapshot_to_peer, read_sync_log, sync_log_path,
+    pull_snapshot_from_peer, push_snapshot_to_peer, read_sync_log, bump_epoch, read_epoch, write_epoch, pull_snapshot_from_peer_epoch, sync_log_path,
 };
 
 use crate::config::{DiskConfig, DiskState, ZilogConfig};
@@ -379,7 +379,7 @@ impl ZilogFs {
         let cfg_toml = fs::read_to_string(&self.config_path).unwrap_or_default();
         let token = self.config.cluster_token.clone();
         for peer in active_peers {
-            let _ = push_snapshot_to_peer(peer, &token, &cfg_toml, db_bytes);
+            let _ = push_snapshot_to_peer(peer, &token, &cfg_toml, db_bytes, read_epoch(&self.config_path));
         }
     }
 

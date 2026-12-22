@@ -608,6 +608,13 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                                         )
                                         .unwrap(),
                                     )
+                                    .with_header(
+                                        Header::from_bytes(
+                                            "X-Zilog-Epoch",
+                                            crate::fs::read_epoch(cfg_path.as_path()).to_string(),
+                                        )
+                                        .unwrap(),
+                                    )
                             }
                             Err(e) => Response::from_data(e.to_string().into_bytes())
                                 .with_status_code(StatusCode(500)),
@@ -640,6 +647,23 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                                 Response::from_data(b"Unauthorized".to_vec())
                                     .with_status_code(StatusCode(401))
                             } else {
+                                let in_epoch: u64 = req
+                                    .headers()
+                                    .iter()
+                                    .find(|h| h.field.equiv("X-Zilog-Epoch"))
+                                    .and_then(|h| h.value.as_str().parse().ok())
+                                    .unwrap_or(0);
+                                let local_epoch = crate::fs::read_epoch(cfg_path.as_path());
+                                if in_epoch < local_epoch {
+                                    Response::from_data(
+                                        format!("FENCED: epoch {in_epoch} < {local_epoch}")
+                                            .into_bytes(),
+                                    )
+                                    .with_status_code(StatusCode(409))
+                                } else {
+                                if in_epoch > local_epoch {
+                                    let _ = crate::fs::write_epoch(cfg_path.as_path(), in_epoch);
+                                }
                                 match crate::fs::decode_snapshot_frame(&frame)
                                     .and_then(|(cfg, db)| zfs.apply_peer_snapshot(&cfg, &db))
                                 {
@@ -651,6 +675,7 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                                     .with_status_code(StatusCode(200)),
                                     Err(e) => Response::from_data(e.to_string().into_bytes())
                                         .with_status_code(StatusCode(400)),
+                                }
                                 }
                             }
                         }

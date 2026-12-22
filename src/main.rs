@@ -270,6 +270,9 @@ enum Commands {
     /// Show or generate the cluster join token for workers
     Token,
 
+    /// Bump the fencing epoch (run on the master being promoted; older masters get rejected)
+    BumpEpoch,
+
     /// Join as a new Active-Active Master by pulling config & metadata from an existing Master
     MasterJoin {
         /// Existing Master control URL (e.g. http://192.168.100.21:9001)
@@ -862,6 +865,10 @@ fn run(cli: Cli) -> Result<()> {
                 "Rebalance complete (replicas_moved={}, bytes_moved={}, blocks_compacted={})",
                 report.replicas_moved, report.bytes_moved, report.blocks_compacted
             );
+        }
+        Commands::BumpEpoch => {
+            let e = zilog_fs::fs::bump_epoch(&cli.config)?;
+            println!("fencing epoch = {e}");
         }
         Commands::Token => {
             let mut cfg = zilog_fs::ZilogConfig::load(&cli.config)?;

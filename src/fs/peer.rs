@@ -88,7 +88,7 @@ fn peer_sync_queue() -> &'static (Mutex<PendingPeerSyncMap>, Condvar) {
                     };
                     let cfg_toml = fs::read_to_string(&config_path).unwrap_or_default();
                     for peer in active_peers {
-                        let _ = push_snapshot_to_peer(&peer, &token, &cfg_toml, &db_bytes);
+                        let _ = push_snapshot_to_peer(&peer, &token, &cfg_toml, &db_bytes, read_epoch(&config_path));
                     }
                 }
             }
@@ -214,10 +214,17 @@ impl ZilogFs {
         let token = self.config.cluster_token.clone();
         let peers = self.config.peers.clone();
         for peer in peers {
-            if let Ok((cfg_toml, db_bytes)) = pull_snapshot_from_peer(&peer, &token)
-                && self.apply_peer_snapshot(&cfg_toml, &db_bytes)?
-            {
-                updated = true;
+            if let Ok((cfg_toml, db_bytes, ep)) = pull_snapshot_from_peer_epoch(&peer, &token) {
+                let local = read_epoch(&self.config_path);
+                if ep < local {
+                    continue; // fenced: stale master
+                }
+                if self.apply_peer_snapshot(&cfg_toml, &db_bytes)? {
+                    updated = true;
+                }
+                if ep > local {
+                    let _ = write_epoch(&self.config_path, ep);
+                }
             }
         }
         Ok(updated)
@@ -419,11 +426,41 @@ pub fn decode_snapshot_frame(frame: &[u8]) -> Result<(String, Vec<u8>)> {
     Ok((cfg_toml, db_bytes))
 }
 
+pub fn epoch_path(config_path: &Path) -> PathBuf {
+    let mut s = config_path.as_os_str().to_owned();
+    s.push(".epoch");
+    PathBuf::from(s)
+}
+
+/// Fencing epoch of this master; peers with a lower epoch are rejected.
+pub fn read_epoch(config_path: &Path) -> u64 {
+    fs::read_to_string(epoch_path(config_path))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+pub fn write_epoch(config_path: &Path, epoch: u64) -> Result<()> {
+    let p = epoch_path(config_path);
+    let tmp = p.with_extension("epoch.tmp");
+    fs::write(&tmp, epoch.to_string())?;
+    fs::rename(&tmp, &p)?;
+    Ok(())
+}
+
+/// Raises the epoch by one (fences any older master) and returns the new value.
+pub fn bump_epoch(config_path: &Path) -> Result<u64> {
+    let e = read_epoch(config_path) + 1;
+    write_epoch(config_path, e)?;
+    Ok(e)
+}
+
 pub fn push_snapshot_to_peer(
     peer_url: &str,
     token: &str,
     cfg_toml: &str,
     db_bytes: &[u8],
+    epoch: u64,
 ) -> Result<()> {
     let url = format!("{}/cluster/meta", peer_url.trim_end_matches('/'));
     let frame = encode_snapshot_frame(cfg_toml, db_bytes);
@@ -431,7 +468,7 @@ pub fn push_snapshot_to_peer(
         .timeout_connect(Duration::from_millis(500))
         .timeout(Duration::from_secs(5))
         .build();
-    let mut req = agent.post(&url);
+    let mut req = agent.post(&url).set("X-Zilog-Epoch", &epoch.to_string());
     if !token.is_empty() {
         req = req.set("X-Zilog-Token", token);
     }
@@ -448,6 +485,13 @@ pub fn push_snapshot_to_peer(
 }
 
 pub fn pull_snapshot_from_peer(peer_url: &str, token: &str) -> Result<(String, Vec<u8>)> {
+    pull_snapshot_from_peer_epoch(peer_url, token).map(|(c, d, _)| (c, d))
+}
+
+pub fn pull_snapshot_from_peer_epoch(
+    peer_url: &str,
+    token: &str,
+) -> Result<(String, Vec<u8>, u64)> {
     let url = format!("{}/cluster/meta", peer_url.trim_end_matches('/'));
     let mut req = ureq::get(&url).timeout(std::time::Duration::from_secs(10));
     if !token.is_empty() {
@@ -456,7 +500,12 @@ pub fn pull_snapshot_from_peer(peer_url: &str, token: &str) -> Result<(String, V
     let resp = req
         .call()
         .map_err(|e| ZilogError::RemoteError(format!("{url}: {e}")))?;
+    let epoch = resp
+        .header("X-Zilog-Epoch")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let mut bytes = Vec::new();
     resp.into_reader().read_to_end(&mut bytes)?;
-    decode_snapshot_frame(&bytes)
+    let (c, d) = decode_snapshot_frame(&bytes)?;
+    Ok((c, d, epoch))
 }
