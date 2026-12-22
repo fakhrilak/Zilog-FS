@@ -46,6 +46,17 @@ fn stable_default_nfstime() -> nfstime3 {
     }
 }
 
+/// Directory mtime/ctime derived from metadata version + staged change sequence.
+/// Stable when idle (so client caching works), but changes on every create/remove/rename so
+/// Linux NFS invalidates stale readdir pages instead of re-unlinking already-deleted entries.
+fn dir_nfstime(meta_ver: u64) -> nfstime3 {
+    let ver = meta_ver.wrapping_add(FS_CHANGE_SEQ.load(Ordering::Relaxed));
+    nfstime3 {
+        seconds: DEFAULT_EPOCH_SECS.wrapping_add((ver / 1_000_000_000) as u32),
+        nseconds: (ver % 1_000_000_000) as u32,
+    }
+}
+
 fn path_to_fileid(vpath: &str) -> fileid3 {
     if vpath.is_empty() {
         return 1;
@@ -347,17 +358,18 @@ impl ZilogNfs {
         vpath: &str,
         id: fileid3,
     ) -> std::result::Result<fattr3, nfsstat3> {
-        let mtime = stable_default_nfstime();
+        let file_mtime = stable_default_nfstime();
+        let d_mtime = dir_nfstime(zfs.metadata_version());
         if vpath.is_empty() {
             let d = zfs.get_dir_entry("/");
-            return Ok(Self::make_attr(id, true, 4096, d.uid, d.gid, d.mode, mtime));
+            return Ok(Self::make_attr(id, true, 4096, d.uid, d.gid, d.mode, d_mtime));
         }
         if let Ok(f) = zfs.get_entry(vpath) {
-            return Ok(Self::make_attr(id, false, f.size, f.uid, f.gid, f.mode, mtime));
+            return Ok(Self::make_attr(id, false, f.size, f.uid, f.gid, f.mode, file_mtime));
         }
         if zfs.has_dir(vpath) {
             let d = zfs.get_dir_entry(vpath);
-            return Ok(Self::make_attr(id, true, 4096, d.uid, d.gid, d.mode, mtime));
+            return Ok(Self::make_attr(id, true, 4096, d.uid, d.gid, d.mode, d_mtime));
         }
         Err(nfsstat3::NFS3ERR_NOENT)
     }
