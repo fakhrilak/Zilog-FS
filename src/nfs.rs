@@ -958,21 +958,30 @@ impl NFSFileSystem for ZilogNfs {
             } else {
                 false
             };
-            Self::run_locked_write(&cfg, &write_cache, |zfs| {
-                if staged_put {
-                    if zfs.get_entry(&src_cl).is_ok() {
+            if staged_put {
+                // Common case (`f.tmp -> f`): `src` was never flushed to ZilogFs, so skip the
+                // extra cluster lock + write lock entirely.
+                let src_in_zfs = ZilogFs::with_cached_readonly(&cfg, |zfs| {
+                    Ok(zfs.get_entry(&src_cl).is_ok())
+                })
+                .unwrap_or(false);
+                if src_in_zfs {
+                    let _ = Self::run_locked_write(&cfg, &write_cache, |zfs| {
                         let _ = zfs.delete_permanent(&src_cl);
-                    }
-                } else {
-                    zfs.rename(&src_cl, &dst_cl).map_err(|e| {
-                        eprintln!("NFS rename({src_cl} -> {dst_cl}) failed: {e}");
-                        match e {
-                            ZilogError::FileNotFound(_) => nfsstat3::NFS3ERR_NOENT,
-                            ZilogError::PermissionDenied(_) => nfsstat3::NFS3ERR_ACCES,
-                            _ => nfsstat3::NFS3ERR_IO,
-                        }
-                    })?;
+                        Ok(())
+                    });
                 }
+                return Ok(());
+            }
+            Self::run_locked_write(&cfg, &write_cache, |zfs| {
+                zfs.rename(&src_cl, &dst_cl).map_err(|e| {
+                    eprintln!("NFS rename({src_cl} -> {dst_cl}) failed: {e}");
+                    match e {
+                        ZilogError::FileNotFound(_) => nfsstat3::NFS3ERR_NOENT,
+                        ZilogError::PermissionDenied(_) => nfsstat3::NFS3ERR_ACCES,
+                        _ => nfsstat3::NFS3ERR_IO,
+                    }
+                })?;
                 Ok(())
             })
         })

@@ -19,6 +19,18 @@ const WORKER_HEALTH_TTL: Duration = Duration::from_secs(5);
 static WORKER_HEALTH_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Option<u64>)>>> =
     OnceLock::new();
 
+fn peek_cached_remote_health(ep: &str) -> Option<Option<u64>> {
+    let cache = WORKER_HEALTH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    let guard = cache.lock().unwrap();
+    if let Some(&(ts, avail)) = guard.get(ep)
+        && now.duration_since(ts) < WORKER_HEALTH_TTL
+    {
+        return Some(avail);
+    }
+    None
+}
+
 fn cached_remote_health(ep: &str) -> Option<Option<u64>> {
     let cache = WORKER_HEALTH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let now = Instant::now();
@@ -511,30 +523,40 @@ impl ZilogFs {
             (file_size as usize).div_ceil(block_size)
         };
 
-        // Disk free-space / worker health probing (may hit the network) -- no metadata lock.
-        let disk_avail: HashMap<String, Option<u64>> = std::thread::scope(|s| {
-            let handles: Vec<_> = active_disks
-                .iter()
-                .cloned()
-                .map(|d| {
-                    s.spawn(move || {
-                        if let Some(ep) = d.endpoint() {
-                            cached_remote_health(ep).map(|avail| (d.id, avail))
-                        } else if ensure_disk_layout(&d.path).is_ok() {
-                            let (_, avail) = stat_fs_bytes(&d.path);
-                            Some((d.id, avail))
-                        } else {
-                            None
-                        }
+        // Disk free-space / worker health probing -- fast path avoids OS thread spawns when cached.
+        let mut disk_avail: HashMap<String, Option<u64>> = HashMap::with_capacity(active_disks.len());
+        let mut uncached: Vec<DiskConfig> = Vec::new();
+        for d in &active_disks {
+            if let Some(ep) = d.endpoint() {
+                if let Some(avail) = peek_cached_remote_health(ep) {
+                    disk_avail.insert(d.id.clone(), avail);
+                } else {
+                    uncached.push(d.clone());
+                }
+            } else if ensure_disk_layout(&d.path).is_ok() {
+                let (_, avail) = stat_fs_bytes(&d.path);
+                disk_avail.insert(d.id.clone(), avail);
+            }
+        }
+        if !uncached.is_empty() {
+            let probed: HashMap<String, Option<u64>> = std::thread::scope(|s| {
+                let handles: Vec<_> = uncached
+                    .into_iter()
+                    .map(|d| {
+                        s.spawn(move || {
+                            d.endpoint()
+                                .and_then(cached_remote_health)
+                                .map(|avail| (d.id, avail))
+                        })
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .filter_map(|h| h.join().ok().flatten())
-                .collect()
-        });
-        let mut disk_avail = disk_avail;
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok().flatten())
+                    .collect()
+            });
+            disk_avail.extend(probed);
+        }
         if disk_avail.len() < min_replication {
             return Err(ZilogError::InvalidReplication {
                 requested: disk_avail.len(),

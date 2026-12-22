@@ -12,6 +12,8 @@ fn http_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
+            .max_idle_connections(64)
+            .max_idle_connections_per_host(32)
             .timeout_connect(std::time::Duration::from_secs(5))
             .timeout_read(std::time::Duration::from_secs(60))
             .timeout_write(std::time::Duration::from_secs(60))
@@ -713,8 +715,8 @@ pub fn remote_read_blocks(
         "{endpoint}/blocks/read?ids={}&size={total_size}&block_size={block_size}",
         encode_ids(block_ids)
     );
-    let resp = ureq::get(&url)
-        .timeout(std::time::Duration::from_secs(60))
+    let resp = http_agent()
+        .get(&url)
         .call()
         .map_err(|e| ZilogError::RemoteError(format!("{url}: {e}")))?;
     let mut bytes = Vec::with_capacity(total_size as usize);
@@ -724,8 +726,8 @@ pub fn remote_read_blocks(
 
 pub fn remote_truncate(endpoint: &str, len: u64) -> Result<()> {
     let url = format!("{endpoint}/blocks/truncate?len={len}");
-    ureq::post(&url)
-        .timeout(std::time::Duration::from_secs(10))
+    http_agent()
+        .post(&url)
         .call()
         .map_err(|e| ZilogError::RemoteError(format!("{url}: {e}")))?;
     Ok(())
