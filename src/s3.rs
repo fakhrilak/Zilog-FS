@@ -624,6 +624,33 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                 Err(e) => Response::from_data(e.to_string().into_bytes())
                     .with_status_code(StatusCode(500)),
             },
+            (Method::Post, "/v2/alloc") | (Method::Post, "/v2/commit") => {
+                let mut raw = Vec::new();
+                let _ = req.as_reader().read_to_end(&mut raw);
+                let expected = ZilogFs::with_cached_readonly(cfg_path.as_path(), |z| {
+                    Ok(z.config().cluster_token.clone())
+                })
+                .unwrap_or_default();
+                if !expected.is_empty() && req_token.as_deref() != Some(expected.as_str()) {
+                    Response::from_data(b"Unauthorized".to_vec()).with_status_code(StatusCode(401))
+                } else {
+                    let r = serde_json::from_slice::<serde_json::Value>(&raw)
+                        .map_err(|e| crate::error::ZilogError::RemoteError(e.to_string()))
+                        .and_then(|v| {
+                            if path == "/v2/alloc" {
+                                ZilogFs::direct_alloc(cfg_path.as_path(), &v)
+                            } else {
+                                ZilogFs::direct_commit(cfg_path.as_path(), &v)
+                            }
+                        });
+                    match r {
+                        Ok(v) => Response::from_data(v.to_string().into_bytes())
+                            .with_status_code(StatusCode(200)),
+                        Err(e) => Response::from_data(e.to_string().into_bytes())
+                            .with_status_code(StatusCode(500)),
+                    }
+                }
+            }
             (Method::Post, "/cluster/meta") => {
                 let mut frame = Vec::new();
                 if let Err(e) = req.as_reader().read_to_end(&mut frame) {

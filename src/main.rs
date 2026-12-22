@@ -270,6 +270,14 @@ enum Commands {
     /// Show or generate the cluster join token for workers
     Token,
 
+    /// Upload straight to workers; the master only allocates and commits metadata
+    PutDirect {
+        /// Master control API URL, e.g. http://127.0.0.1:9000
+        master: String,
+        local_path: PathBuf,
+        virtual_path: String,
+    },
+
     /// Bump the fencing epoch (run on the master being promoted; older masters get rejected)
     BumpEpoch,
 
@@ -865,6 +873,11 @@ fn run(cli: Cli) -> Result<()> {
                 "Rebalance complete (replicas_moved={}, bytes_moved={}, blocks_compacted={})",
                 report.replicas_moved, report.bytes_moved, report.blocks_compacted
             );
+        }
+        Commands::PutDirect { master, local_path, virtual_path } => {
+            let cfg = zilog_fs::ZilogConfig::load(&cli.config)?;
+            let r = zilog_fs::fs::direct::put_direct(&master, &cfg.cluster_token, &local_path, &virtual_path)?;
+            println!("Stored (direct): {r}");
         }
         Commands::BumpEpoch => {
             let e = zilog_fs::fs::bump_epoch(&cli.config)?;

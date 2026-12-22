@@ -1,4 +1,5 @@
 pub mod cluster;
+pub mod direct;
 pub mod display;
 pub mod io;
 pub mod namespace;

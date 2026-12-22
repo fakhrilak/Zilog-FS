@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-static IN_FLIGHT_UPLOADS: std::sync::atomic::AtomicUsize =
+pub(super) static IN_FLIGHT_UPLOADS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 const WORKER_HEALTH_TTL: Duration = Duration::from_secs(5);
