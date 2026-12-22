@@ -102,16 +102,22 @@ impl ZilogFs {
             .remove(&trash_path)
             .ok_or_else(|| ZilogError::FileNotFound(trash_path.clone()))?;
 
-        if let Some(existing) = self.metadata.files.remove(&dest_path) {
+        let overwrote = if let Some(existing) = self.metadata.files.remove(&dest_path) {
             self.free_entry_blocks(&existing);
-        }
+            true
+        } else {
+            false
+        };
 
         entry.virtual_path = dest_path.clone();
         self.metadata.files.insert(dest_path.clone(), entry.clone());
         self.ensure_parent_dirs(&dest_path);
-        self.compact_all_active_disks();
+        if overwrote {
+            self.compact_all_active_disks();
+        }
 
-        self.save_and_sync_peers()?;
+        // Single incremental RenameFile edit instead of a full snapshot.
+        self.save_rename_and_sync_peers(&trash_path, &dest_path)?;
         Ok(entry)
     }
 
