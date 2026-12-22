@@ -1115,9 +1115,7 @@ impl NFSFileSystem for ZilogNfs {
                         ),
                     });
                 }
-                let mut sorted_files: Vec<_> = child_files_map.into_iter().collect();
-                sorted_files.sort_by(|a, b| a.0.cmp(&b.0));
-                for (fname, (sz, uid, gid, mode)) in sorted_files {
+                for (fname, (sz, uid, gid, mode)) in child_files_map {
                     let full = if prefix.is_empty() {
                         fname.clone()
                     } else {
@@ -1140,6 +1138,10 @@ impl NFSFileSystem for ZilogNfs {
                 }
             }
 
+            // Sort by `fileid` (which is the NFSv3 cookie on the wire) so cookies are strictly
+            // monotonic and pagination survives concurrent deletions (e.g. `rm -rf`) cleanly.
+            entries.sort_unstable_by_key(|e| e.fileid);
+
             let arc_entries = Arc::new(entries);
             if !has_staged_here {
                 let mut guard = self.dir_cache.lock().unwrap();
@@ -1155,11 +1157,7 @@ impl NFSFileSystem for ZilogNfs {
         let start_idx = if start_after == 0 {
             0
         } else {
-            all_entries
-                .iter()
-                .position(|e| e.fileid == start_after)
-                .map(|i| i + 1)
-                .unwrap_or(all_entries.len())
+            all_entries.partition_point(|e| e.fileid <= start_after)
         };
 
         let end = start_idx + max_entries >= all_entries.len();
