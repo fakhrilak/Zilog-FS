@@ -231,6 +231,9 @@ impl ZilogFs {
             state.stamp = new_stamp;
         } else {
             // Invalidate on error so next op reloads clean state.
+            if let Err(e) = &res {
+                eprintln!("zilog: with_cached_mut error -> cache invalidated: {e}");
+            }
             guard.remove(cfg);
         }
         res
@@ -281,6 +284,37 @@ impl ZilogFs {
                 self.sync_peers_with_bytes(&db_bytes);
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn save_delete_file_and_sync_peers(&mut self, vpath: &str) -> Result<()> {
+        self.metadata.version += 1;
+        let edit = MetadataEdit::DeleteFile {
+            version: self.metadata.version,
+            virtual_path: vpath.to_string(),
+            allocators: self.metadata.allocators.clone(),
+        };
+        self.metadata.append_edit_for_master(&self.config_path, &edit)?;
+        enqueue_peer_sync(
+            &self.config_path,
+            &self.config.peers,
+            &self.config.cluster_token,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn save_delete_dir_and_sync_peers(&mut self, vpath: &str) -> Result<()> {
+        self.metadata.version += 1;
+        let edit = MetadataEdit::DeleteDir {
+            version: self.metadata.version,
+            virtual_path: vpath.to_string(),
+        };
+        self.metadata.append_edit_for_master(&self.config_path, &edit)?;
+        enqueue_peer_sync(
+            &self.config_path,
+            &self.config.peers,
+            &self.config.cluster_token,
+        );
         Ok(())
     }
 
@@ -390,6 +424,12 @@ fn ensure_shared_state(
 ) -> Result<()> {
     let need_reload = match guard.get_mut(cfg) {
         Some(state) if state.stamp == cur_stamp => false,
+        // `cur_stamp` was sampled BEFORE we got the write lock; another writer may have already
+        // advanced the cached state past it. The cache is newer than the sample: keep it
+        // (previously this fell through to a FULL SQLite reload on every concurrent write).
+        Some(state) if state.stamp.0 == cur_stamp.0
+            && state.stamp.1 == cur_stamp.1
+            && cur_stamp.2.1 < state.edits_offset => false,
         Some(state) if state.stamp.1 == cur_stamp.1 && cur_stamp.2.1 >= state.edits_offset => {
             let reload_cfg = state.stamp.0 != cur_stamp.0;
             match state.zfs.catch_up_edits(state.edits_offset, reload_cfg) {

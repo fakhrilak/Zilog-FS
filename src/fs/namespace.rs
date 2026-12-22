@@ -30,7 +30,9 @@ impl ZilogFs {
         self.ensure_parent_dirs(&trash_path);
         self.compact_all_active_disks();
 
-        self.save_and_sync_peers()?;
+        // Incremental edits (delete + upsert into trash) instead of a full SQLite snapshot.
+        self.save_delete_file_and_sync_peers(&vpath)?;
+        self.save_file_and_sync_peers(&trash_path, true)?;
         Ok(false)
     }
 
@@ -73,11 +75,11 @@ impl ZilogFs {
             return Ok(());
         };
 
+        // Single-file delete: blocks are freed exactly, so skip the O(total blocks)
+        // `reclaim_orphan_blocks` scan and the full SQLite snapshot; append one edit instead.
         self.free_entry_blocks(&entry);
-
-        self.reclaim_orphan_blocks();
         self.compact_all_active_disks();
-        self.save_and_sync_peers()?;
+        self.save_delete_file_and_sync_peers(&vpath)?;
         Ok(())
     }
 
@@ -185,7 +187,7 @@ impl ZilogFs {
         if self.metadata.dirs.remove(&vpath).is_none() {
             return Err(ZilogError::FileNotFound(vpath));
         }
-        self.save_and_sync_peers()?;
+        self.save_delete_dir_and_sync_peers(&vpath)?;
         Ok(())
     }
 
