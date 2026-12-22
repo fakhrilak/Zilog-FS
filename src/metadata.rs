@@ -595,6 +595,54 @@ impl ClusterMetadata {
         let mut reader = BufReader::new(file);
         let mut pos = byte_offset;
         let mut line = String::new();
+        // Lazily materialize `free_blocks` as HashSets during replay so replaying tens of
+        // thousands of compact edits (`allocators: None`) is O(total_blocks) instead of
+        // O(edits * free_blocks), and `compact_tail()` runs once at the end.
+        let mut free_sets: Option<BTreeMap<String, std::collections::HashSet<u64>>> = None;
+        fn ensure_free_sets<'a>(
+            allocators: &BTreeMap<String, DiskAllocator>,
+            free_sets: &'a mut Option<BTreeMap<String, std::collections::HashSet<u64>>>,
+        ) -> &'a mut BTreeMap<String, std::collections::HashSet<u64>> {
+            free_sets.get_or_insert_with(|| {
+                allocators
+                    .iter()
+                    .map(|(k, a)| (k.clone(), a.free_blocks.iter().copied().collect()))
+                    .collect()
+            })
+        }
+        let free_into_sets =
+            |sets: &mut BTreeMap<String, std::collections::HashSet<u64>>, entry: &FileEntry| {
+                for (disk_id, blocks) in &entry.replica_blocks {
+                    sets.entry(disk_id.clone()).or_default().extend(blocks.iter());
+                }
+                for chunk in &entry.chunks {
+                    for (disk_id, blocks) in &chunk.replica_blocks {
+                        sets.entry(disk_id.clone()).or_default().extend(blocks.iter());
+                    }
+                }
+            };
+        let alloc_from_sets = |allocators: &mut BTreeMap<String, DiskAllocator>,
+                               sets: &mut BTreeMap<String, std::collections::HashSet<u64>>,
+                               entry: &FileEntry| {
+            let mut apply = |disk_id: &String, blocks: &BlockExtents| {
+                let alloc = allocators.entry(disk_id.clone()).or_default();
+                let set = sets.entry(disk_id.clone()).or_default();
+                for b in blocks.iter() {
+                    if b + 1 > alloc.next_block {
+                        alloc.next_block = b + 1;
+                    }
+                    set.remove(&b);
+                }
+            };
+            for (disk_id, blocks) in &entry.replica_blocks {
+                apply(disk_id, blocks);
+            }
+            for chunk in &entry.chunks {
+                for (disk_id, blocks) in &chunk.replica_blocks {
+                    apply(disk_id, blocks);
+                }
+            }
+        };
         loop {
             line.clear();
             let n = reader.read_line(&mut line)?;
@@ -630,14 +678,13 @@ impl ClusterMetadata {
                     let old_entry = self.files.insert(entry.virtual_path.clone(), entry.clone());
                     if let Some(a) = allocators {
                         self.allocators = a;
+                        free_sets = None;
                     } else {
+                        let sets = ensure_free_sets(&self.allocators, &mut free_sets);
                         if let Some(old) = old_entry {
-                            Self::apply_free_entry_to_allocators(&mut self.allocators, &old);
+                            free_into_sets(sets, &old);
                         }
-                        Self::apply_alloc_entry_to_allocators(&mut self.allocators, &entry);
-                        for alloc in self.allocators.values_mut() {
-                            alloc.compact_tail();
-                        }
+                        alloc_from_sets(&mut self.allocators, sets, &entry);
                     }
                 }
                 MetadataEdit::DeleteFile {
@@ -652,11 +699,10 @@ impl ClusterMetadata {
                     let old_entry = self.files.remove(&virtual_path);
                     if let Some(a) = allocators {
                         self.allocators = a;
+                        free_sets = None;
                     } else if let Some(old) = old_entry {
-                        Self::apply_free_entry_to_allocators(&mut self.allocators, &old);
-                        for alloc in self.allocators.values_mut() {
-                            alloc.compact_tail();
-                        }
+                        let sets = ensure_free_sets(&self.allocators, &mut free_sets);
+                        free_into_sets(sets, &old);
                     }
                 }
                 MetadataEdit::UpsertDir { version, dir } => {
@@ -698,10 +744,19 @@ impl ClusterMetadata {
                     };
                     if let Some(a) = allocators {
                         self.allocators = a;
+                        free_sets = None;
                     } else if let Some(old) = old_dst {
-                        Self::apply_free_entry_to_allocators(&mut self.allocators, &old);
+                        let sets = ensure_free_sets(&self.allocators, &mut free_sets);
+                        free_into_sets(sets, &old);
                     }
                 }
+            }
+        }
+        if let Some(sets) = free_sets {
+            for (disk_id, set) in sets {
+                let alloc = self.allocators.entry(disk_id).or_default();
+                alloc.free_blocks = set.into_iter().collect();
+                alloc.compact_tail();
             }
         }
         Ok(pos)
@@ -735,66 +790,6 @@ impl ClusterMetadata {
             self.save_for_master(config_path)?;
         }
         Ok(())
-    }
-
-    fn apply_free_entry_to_allocators(
-        allocators: &mut BTreeMap<String, DiskAllocator>,
-        entry: &FileEntry,
-    ) {
-        for (disk_id, blocks) in &entry.replica_blocks {
-            allocators
-                .entry(disk_id.clone())
-                .or_default()
-                .free_extents(blocks);
-        }
-        for chunk in &entry.chunks {
-            for (disk_id, blocks) in &chunk.replica_blocks {
-                allocators
-                    .entry(disk_id.clone())
-                    .or_default()
-                    .free_extents(blocks);
-            }
-        }
-    }
-
-    fn apply_alloc_entry_to_allocators(
-        allocators: &mut BTreeMap<String, DiskAllocator>,
-        entry: &FileEntry,
-    ) {
-        let mut by_disk: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
-        for (disk_id, blocks) in &entry.replica_blocks {
-            by_disk
-                .entry(disk_id.as_str())
-                .or_default()
-                .extend(blocks.iter());
-        }
-        for chunk in &entry.chunks {
-            for (disk_id, blocks) in &chunk.replica_blocks {
-                by_disk
-                    .entry(disk_id.as_str())
-                    .or_default()
-                    .extend(blocks.iter());
-            }
-        }
-        for (disk_id, blks) in by_disk {
-            if blks.is_empty() {
-                continue;
-            }
-            let alloc = allocators.entry(disk_id.to_string()).or_default();
-            let mut max_blk = 0u64;
-            for &b in &blks {
-                if b >= max_blk {
-                    max_blk = b + 1;
-                }
-            }
-            if max_blk > alloc.next_block {
-                alloc.next_block = max_blk;
-            }
-            if !alloc.free_blocks.is_empty() {
-                let used: std::collections::HashSet<u64> = blks.into_iter().collect();
-                alloc.free_blocks.retain(|b| !used.contains(b));
-            }
-        }
     }
 
     /// Incrementally records a single file upsert via the append-only `<config>.edits` log.
