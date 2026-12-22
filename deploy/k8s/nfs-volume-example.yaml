@@ -1,0 +1,42 @@
+# Contoh memakai Zilog-FS sebagai volume RWX untuk aplikasi.
+# Subfolder harus sudah ada: mount root dulu, lalu `mkdir`, atau pakai nfs-subdir-external-provisioner.
+# Catatan: Service ClusterIP dipakai kubelet di node (bukan DNS cluster) -> pakai ClusterIP langsung,
+# cek dengan: kubectl -n zilog-fs get svc zilog-master
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: zilog-fs-pv
+spec:
+  capacity: { storage: 1Ti }
+  accessModes: ["ReadWriteMany"]
+  persistentVolumeReclaimPolicy: Retain
+  mountOptions: ["nfsvers=3", "proto=tcp", "port=2049", "mountport=2049", "nolock", "hard", "noatime"]
+  nfs:
+    server: 10.43.0.100   # GANTI: ClusterIP svc/zilog-master
+    path: /
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: zilog-fs-pvc
+  namespace: default
+spec:
+  accessModes: ["ReadWriteMany"]
+  storageClassName: ""
+  volumeName: zilog-fs-pv
+  resources: { requests: { storage: 1Ti } }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: zilog-fs-test
+  namespace: default
+spec:
+  containers:
+    - name: t
+      image: busybox
+      command: ["sh", "-c", "echo hello > /mnt/zilog/k8s-test.txt && cat /mnt/zilog/k8s-test.txt && sleep 3600"]
+      volumeMounts: [{ name: z, mountPath: /mnt/zilog }]
+  volumes:
+    - name: z
+      persistentVolumeClaim: { claimName: zilog-fs-pvc }

@@ -1,0 +1,72 @@
+# Headless service: DNS stabil per pod  zilog-worker-N.zilog-worker.zilog-fs.svc
+apiVersion: v1
+kind: Service
+metadata:
+  name: zilog-worker
+  namespace: zilog-fs
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: zilog-worker }
+  ports:
+    - { name: blocks, port: 7001, targetPort: 7001 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: zilog-worker
+  namespace: zilog-fs
+spec:
+  serviceName: zilog-worker
+  replicas: 2   # >= replication factor
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: { app: zilog-worker }
+  template:
+    metadata:
+      labels: { app: zilog-worker }
+    spec:
+      affinity:
+        podAntiAffinity:           # sebar worker ke node berbeda bila memungkinkan
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: { app: zilog-worker }
+      containers:
+        - name: worker
+          image: zilog-fs:latest
+          imagePullPolicy: IfNotPresent
+          args: ["worker"]
+          env:
+            - name: ZILOG_TOKEN
+              valueFrom: { secretKeyRef: { name: zilog-token, key: token } }
+            - name: ZILOG_MASTER_URL
+              value: "http://zilog-master.zilog-fs.svc:9001"
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: POD_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+            - name: WORKER_SERVICE
+              value: zilog-worker
+            - name: WORKER_DISKS
+              value: "1"
+          ports:
+            - { name: blocks, containerPort: 7001 }
+          readinessProbe:
+            tcpSocket: { port: 7001 }
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { memory: 1Gi }
+          volumeMounts:
+            - { name: data, mountPath: /data/01 }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        # storageClassName: local-path   # sesuaikan (local PV disarankan untuk disk fisik)
+        resources: { requests: { storage: 100Gi } }
