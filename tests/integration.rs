@@ -940,3 +940,229 @@ fn test_incremental_upsert_and_prefix_queries() {
     let doc_files = ro.list_files_with_prefix("docs/");
     assert_eq!(doc_files.len(), 1);
 }
+
+#[test]
+fn test_s3_sigv4_auth_and_presigned_url() {
+    use sha2::{Digest, Sha256};
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+    fn sha256_hex(data: &[u8]) -> String {
+        hex_encode(&Sha256::digest(data))
+    }
+    fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+        let mut k = [0u8; 64];
+        if key.len() > 64 {
+            k[..32].copy_from_slice(&Sha256::digest(key));
+        } else {
+            k[..key.len()].copy_from_slice(key);
+        }
+        let mut ipad = [0x36u8; 64];
+        let mut opad = [0x5cu8; 64];
+        for i in 0..64 {
+            ipad[i] ^= k[i];
+            opad[i] ^= k[i];
+        }
+        let mut inner = Sha256::new();
+        inner.update(ipad);
+        inner.update(data);
+        let ih = inner.finalize();
+        let mut outer = Sha256::new();
+        outer.update(opad);
+        outer.update(ih);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&outer.finalize());
+        out
+    }
+    fn sigv4_auth_header(
+        method: &str,
+        raw_path: &str,
+        host: &str,
+        ak: &str,
+        sk: &str,
+        amz_date: &str,
+        payload_hash: &str,
+    ) -> String {
+        let date = &amz_date[..8];
+        let scope = format!("{date}/us-east-1/s3/aws4_request");
+        let canonical_headers =
+            format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
+        let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+        let cr = format!(
+            "{method}\n{raw_path}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+        );
+        let sts = format!(
+            "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+            sha256_hex(cr.as_bytes())
+        );
+        let k_date = hmac_sha256(format!("AWS4{sk}").as_bytes(), date.as_bytes());
+        let k_region = hmac_sha256(&k_date, b"us-east-1");
+        let k_service = hmac_sha256(&k_region, b"s3");
+        let k_signing = hmac_sha256(&k_service, b"aws4_request");
+        let sig = hex_encode(&hmac_sha256(&k_signing, sts.as_bytes()));
+        format!(
+            "AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
+        )
+    }
+    fn presigned_query(
+        method: &str,
+        raw_path: &str,
+        host: &str,
+        ak: &str,
+        sk: &str,
+        amz_date: &str,
+        expires: u64,
+    ) -> String {
+        let date = &amz_date[..8];
+        let scope_enc = format!("{date}%2Fus-east-1%2Fs3%2Faws4_request");
+        let scope = format!("{date}/us-east-1/s3/aws4_request");
+        let canonical_qs = format!(
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={ak}%2F{scope_enc}&X-Amz-Date={amz_date}&X-Amz-Expires={expires}&X-Amz-SignedHeaders=host"
+        );
+        let cr = format!(
+            "{method}\n{raw_path}\n{canonical_qs}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD"
+        );
+        let sts = format!(
+            "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+            sha256_hex(cr.as_bytes())
+        );
+        let k_date = hmac_sha256(format!("AWS4{sk}").as_bytes(), date.as_bytes());
+        let k_region = hmac_sha256(&k_date, b"us-east-1");
+        let k_service = hmac_sha256(&k_region, b"s3");
+        let k_signing = hmac_sha256(&k_service, b"aws4_request");
+        let sig = hex_encode(&hmac_sha256(&k_signing, sts.as_bytes()));
+        format!("{canonical_qs}&X-Amz-Signature={sig}")
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("s3_auth.toml");
+    let d1 = tmp.path().join("d1");
+    let d2 = tmp.path().join("d2");
+    let zfs = ZilogFs::init(&cfg_path, 2, 1, vec![("d1".into(), d1), ("d2".into(), d2)]).unwrap();
+    drop(zfs);
+
+    let (ak, sk) = zilog_fs::ZilogConfig::generate_s3_credentials();
+    let mut cfg = zilog_fs::ZilogConfig::load(&cfg_path).unwrap();
+    cfg.s3_access_key = Some(ak.clone());
+    cfg.s3_secret_key = Some(sk.clone());
+    let cluster_token = cfg.cluster_token.clone();
+    cfg.save(&cfg_path).unwrap();
+
+    let port = free_port();
+    let host = format!("127.0.0.1:{port}");
+    let base = format!("http://{host}");
+    let cfg_clone = cfg_path.clone();
+    std::thread::spawn(move || {
+        let _ = zilog_fs::s3::serve_s3(&format!("127.0.0.1:{port}"), &cfg_clone, 0);
+    });
+    std::thread::sleep(std::time::Duration::from_millis(150));
+
+    let amz_date = "20261223T030000Z";
+
+    // 1. Unauthenticated PUT -> 403 AccessDenied
+    let err = ureq::put(&format!("{base}/authb/obj.txt"))
+        .send_bytes(b"secret")
+        .unwrap_err();
+    let resp = err.into_response().unwrap();
+    assert_eq!(resp.status(), 403);
+    assert!(resp.into_string().unwrap().contains("AccessDenied"));
+
+    // 2. Valid SigV4 PUT -> 200
+    let body = b"sigv4-e2e-payload";
+    let ph = sha256_hex(body);
+    let auth = sigv4_auth_header("PUT", "/authb/obj.txt", &host, &ak, &sk, amz_date, &ph);
+    let put_resp = ureq::put(&format!("{base}/authb/obj.txt"))
+        .set("Host", &host)
+        .set("x-amz-date", amz_date)
+        .set("x-amz-content-sha256", &ph)
+        .set("Authorization", &auth)
+        .send_bytes(body)
+        .unwrap();
+    assert_eq!(put_resp.status(), 200);
+
+    // 3. Valid SigV4 GET -> 200
+    let empty_ph = sha256_hex(b"");
+    let auth_get = sigv4_auth_header("GET", "/authb/obj.txt", &host, &ak, &sk, amz_date, &empty_ph);
+    let got = ureq::get(&format!("{base}/authb/obj.txt"))
+        .set("Host", &host)
+        .set("x-amz-date", amz_date)
+        .set("x-amz-content-sha256", &empty_ph)
+        .set("Authorization", &auth_get)
+        .call()
+        .unwrap()
+        .into_string()
+        .unwrap();
+    assert_eq!(got, "sigv4-e2e-payload");
+
+    // 4. Wrong secret key -> 403 SignatureDoesNotMatch
+    let bad_sk = sigv4_auth_header("GET", "/authb/obj.txt", &host, &ak, "wrong-sk", amz_date, &empty_ph);
+    let resp = ureq::get(&format!("{base}/authb/obj.txt"))
+        .set("Host", &host)
+        .set("x-amz-date", amz_date)
+        .set("x-amz-content-sha256", &empty_ph)
+        .set("Authorization", &bad_sk)
+        .call()
+        .unwrap_err()
+        .into_response()
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    assert!(resp.into_string().unwrap().contains("SignatureDoesNotMatch"));
+
+    // 5. Wrong access key -> 403 InvalidAccessKeyId
+    let bad_ak = sigv4_auth_header(
+        "GET",
+        "/authb/obj.txt",
+        &host,
+        "ZLOGINVALID000000000",
+        &sk,
+        amz_date,
+        &empty_ph,
+    );
+    let resp = ureq::get(&format!("{base}/authb/obj.txt"))
+        .set("Host", &host)
+        .set("x-amz-date", amz_date)
+        .set("x-amz-content-sha256", &empty_ph)
+        .set("Authorization", &bad_ak)
+        .call()
+        .unwrap_err()
+        .into_response()
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    assert!(resp.into_string().unwrap().contains("InvalidAccessKeyId"));
+
+    // 6. Valid Presigned URL GET -> 200
+    let qs = presigned_query("GET", "/authb/obj.txt", &host, &ak, &sk, amz_date, 3600);
+    let got_pre = ureq::get(&format!("{base}/authb/obj.txt?{qs}"))
+        .set("Host", &host)
+        .call()
+        .unwrap()
+        .into_string()
+        .unwrap();
+    assert_eq!(got_pre, "sigv4-e2e-payload");
+
+    // 7. Expired Presigned URL GET -> 403 Request has expired
+    let expired_qs =
+        presigned_query("GET", "/authb/obj.txt", &host, &ak, &sk, "20200101T000000Z", 60);
+    let resp = ureq::get(&format!("{base}/authb/obj.txt?{expired_qs}"))
+        .set("Host", &host)
+        .call()
+        .unwrap_err()
+        .into_response()
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    assert!(resp.into_string().unwrap().contains("expired"));
+
+    // 8. Internal cluster token bypass -> 200
+    let link_resp = ureq::put(&format!("{base}/authb/from-link.txt"))
+        .set("X-Zilog-Token", &cluster_token)
+        .send_bytes(b"internal-link")
+        .unwrap();
+    assert_eq!(link_resp.status(), 200);
+}

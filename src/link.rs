@@ -469,18 +469,24 @@ fn stream_file_to_remote(cfg_path: &Path, link: &ClusterLink, vpath: &str) -> Re
     let url = format!("{}/{enc}", link.s3_peer);
 
     if size == 0 {
-        ureq::put(&url)
+        let mut req = ureq::put(&url)
             .set("Content-Length", "0")
-            .timeout(Duration::from_secs(60))
-            .send_bytes(&[])
+            .timeout(Duration::from_secs(60));
+        if !link.token.is_empty() {
+            req = req.set("X-Zilog-Token", &link.token);
+        }
+        req.send_bytes(&[])
             .map_err(|e| ZilogError::RemoteError(format!("S3 PUT {url}: {e}")))?;
     } else {
         let reader = ZilogRangeReader::new(cfg_path.to_path_buf(), vpath.to_string(), size);
-        ureq::put(&url)
+        let mut req = ureq::put(&url)
             .set("Content-Length", &size.to_string())
             .set("Content-Type", "application/octet-stream")
-            .timeout(Duration::from_secs(600))
-            .send(reader)
+            .timeout(Duration::from_secs(600));
+        if !link.token.is_empty() {
+            req = req.set("X-Zilog-Token", &link.token);
+        }
+        req.send(reader)
             .map_err(|e| ZilogError::RemoteError(format!("S3 PUT {url}: {e}")))?;
     }
 

@@ -67,6 +67,10 @@ pub struct ZilogConfig {
     pub offline_grace_secs: u64,
     #[serde(default)]
     pub cluster_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_access_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_secret_key: Option<String>,
     #[serde(default)]
     pub peers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -112,25 +116,62 @@ fn default_log_retention_days() -> u64 {
 }
 
 impl ZilogConfig {
+    fn random_bytes(out: &mut [u8]) {
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
+            use std::io::Read;
+            if f.read_exact(out).is_ok() {
+                return;
+            }
+        }
+        let mut seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1);
+        for chunk in out.chunks_mut(16) {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let bytes = seed.to_le_bytes();
+            let n = chunk.len();
+            chunk.copy_from_slice(&bytes[..n]);
+        }
+    }
+
+    fn random_chars(len: usize, charset: &[u8]) -> String {
+        let mut buf = vec![0u8; len];
+        Self::random_bytes(&mut buf);
+        buf.into_iter()
+            .map(|b| charset[(b as usize) % charset.len()] as char)
+            .collect()
+    }
+
     /// Generates a random 32-character hex cluster join token.
     pub fn generate_token() -> String {
         let mut buf = [0u8; 16];
-        if let Ok(mut f) = fs::File::open("/dev/urandom") {
-            use std::io::Read;
-            let _ = f.read_exact(&mut buf);
-        } else {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(1);
-            buf.copy_from_slice(&nanos.to_le_bytes());
-        }
+        Self::random_bytes(&mut buf);
         let mut hex = String::with_capacity(32);
         for b in buf {
             use std::fmt::Write;
             let _ = write!(&mut hex, "{:02x}", b);
         }
         hex
+    }
+
+    /// Generates a random AWS-style S3 access key ID (20 chars: `ZLOG` + 16 uppercase alphanumeric).
+    pub fn generate_s3_access_key() -> String {
+        const ALNUM_UPPER: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        format!("ZLOG{}", Self::random_chars(16, ALNUM_UPPER))
+    }
+
+    /// Generates a random AWS-style S3 secret access key (40 alphanumeric chars).
+    pub fn generate_s3_secret_key() -> String {
+        const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        Self::random_chars(40, ALNUM)
+    }
+
+    /// Generates a new `(access_key, secret_key)` pair for the S3 gateway.
+    pub fn generate_s3_credentials() -> (String, String) {
+        (Self::generate_s3_access_key(), Self::generate_s3_secret_key())
     }
 
     /// Creates and validates a new configuration.
@@ -146,6 +187,8 @@ impl ZilogConfig {
             batch_size_mb: default_batch_size_mb(),
             offline_grace_secs: default_offline_grace_secs(),
             cluster_token: Self::generate_token(),
+            s3_access_key: None,
+            s3_secret_key: None,
             peers: Vec::new(),
             revoked_hosts: Vec::new(),
             vip: None,

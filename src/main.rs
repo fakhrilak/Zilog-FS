@@ -270,6 +270,16 @@ enum Commands {
     /// Show or generate the cluster join token for workers
     Token,
 
+    /// Show, generate, rotate, or disable S3 access key & secret key credentials
+    S3Key {
+        /// Generate a new access key and secret key pair (overwrites existing keys)
+        #[arg(long, alias = "generate")]
+        rotate: bool,
+        /// Disable S3 authentication by removing configured keys from config
+        #[arg(long)]
+        disable: bool,
+    },
+
     /// Upload straight to workers; the master only allocates and commits metadata
     PutDirect {
         /// Master control API URL, e.g. http://127.0.0.1:9000
@@ -890,6 +900,30 @@ fn run(cli: Cli) -> Result<()> {
                 cfg.save(&cli.config)?;
             }
             println!("{}", cfg.cluster_token);
+        }
+        Commands::S3Key { rotate, disable } => {
+            let mut cfg = zilog_fs::ZilogConfig::load(&cli.config)?;
+            if disable {
+                cfg.s3_access_key = None;
+                cfg.s3_secret_key = None;
+                cfg.save(&cli.config)?;
+                println!("S3 authentication disabled (removed s3_access_key and s3_secret_key from {}).", cli.config.display());
+            } else {
+                let needs_gen = rotate
+                    || cfg.s3_access_key.as_deref().unwrap_or("").is_empty()
+                    || cfg.s3_secret_key.as_deref().unwrap_or("").is_empty();
+                if needs_gen {
+                    let (ak, sk) = zilog_fs::ZilogConfig::generate_s3_credentials();
+                    cfg.s3_access_key = Some(ak);
+                    cfg.s3_secret_key = Some(sk);
+                    cfg.save(&cli.config)?;
+                }
+                println!("s3_access_key = {}", cfg.s3_access_key.as_deref().unwrap_or(""));
+                println!("s3_secret_key = {}", cfg.s3_secret_key.as_deref().unwrap_or(""));
+                if needs_gen {
+                    println!("Saved S3 credentials to {}.", cli.config.display());
+                }
+            }
         }
         Commands::MasterJoin { peer, token } => {
             let (cfg_toml, db_bytes) = zilog_fs::fs::pull_snapshot_from_peer(&peer, &token)?;

@@ -237,6 +237,15 @@ zilog-fs rebalance
 
 Master menjalankan S3-compatible HTTP gateway secara otomatis di port `9000` (atau dapat dijalankan terpisah dengan `zilog-fs s3 --listen 0.0.0.0:9000`).
 
+### Generate Access Key & Secret Key (Opsional, AWS SigV4)
+Secara default autentikasi S3 nonaktif jika `s3_access_key` / `s3_secret_key` belum diset di `zilog-fs.toml`. Untuk mengaktifkan dan meng-generate kredensial:
+```bash
+zilog-fs s3-key            # Tampilkan key (atau generate otomatis jika belum ada)
+zilog-fs s3-key --rotate   # Generate ulang pasangan key baru
+zilog-fs s3-key --disable  # Nonaktifkan autentikasi S3
+```
+Konfigurasi langsung aktif pada S3 gateway (config dibaca ulang otomatis ketika file berubah).
+
 ### Menggunakan AWS CLI
 ```bash
 aws --endpoint-url http://192.168.100.21:9000 s3 ls

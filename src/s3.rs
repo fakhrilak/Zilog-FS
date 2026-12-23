@@ -9,10 +9,51 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+use sha2::{Digest, Sha256};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 static MPU_COUNTER: AtomicU64 = AtomicU64::new(1);
 static HOLDING_VIP: AtomicBool = AtomicBool::new(false);
+
+const S3_STREAM_CHUNK_BYTES: usize = 1024 * 1024; // 1 MiB streaming window
+const S3_DIRECT_READ_THRESHOLD: u64 = 2 * 1024 * 1024; // 2 MiB direct buffer threshold
+
+struct ZilogS3RangeReader {
+    cfg_path: Arc<PathBuf>,
+    vpath: String,
+    pos: u64,
+    end: u64, // exclusive
+    buf: Vec<u8>,
+    buf_pos: usize,
+}
+
+impl Read for ZilogS3RangeReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.buf_pos >= self.buf.len() {
+            if self.pos >= self.end {
+                return Ok(0);
+            }
+            let want = (self.end - self.pos).min(S3_STREAM_CHUNK_BYTES as u64) as usize;
+            let offset = self.pos;
+            let vpath = &self.vpath;
+            let chunk = ZilogFs::with_cached_readonly(self.cfg_path.as_path(), |zfs| {
+                zfs.read_range(vpath, offset, want)
+            })
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+            if chunk.is_empty() {
+                return Ok(0);
+            }
+            self.pos += chunk.len() as u64;
+            self.buf = chunk;
+            self.buf_pos = 0;
+        }
+        let avail = &self.buf[self.buf_pos..];
+        let n = avail.len().min(out.len());
+        out[..n].copy_from_slice(&avail[..n]);
+        self.buf_pos += n;
+        Ok(n)
+    }
+}
 
 pub(crate) fn is_holding_vip() -> bool {
     HOLDING_VIP.load(Ordering::Relaxed)
@@ -95,61 +136,95 @@ pub fn serve_master(
         thread::spawn(move || run_vip_ha_loop(&vip, &iface, priority, &peers));
     }
 
+    let auth_enabled = ZilogFs::with_cached_readonly(config_path, |z| {
+        Ok(z.config().s3_access_key.as_deref().is_some_and(|s| !s.is_empty())
+            && z.config().s3_secret_key.as_deref().is_some_and(|s| !s.is_empty()))
+    })
+    .unwrap_or(false);
     let server = Server::http(s3_listen).map_err(|e| {
         ZilogError::RemoteError(format!("Failed to bind S3 gateway on {s3_listen}: {e}"))
     })?;
     println!(
-        "zilog-FS S3/S3A gateway listening on http://{} (config={}, scrub_interval={}s)",
+        "zilog-FS S3/S3A gateway listening on http://{} (config={}, scrub_interval={}s, auth={})",
         s3_listen,
         config_path.display(),
-        scrub_interval_secs
+        scrub_interval_secs,
+        if auth_enabled { "sigv4" } else { "disabled" }
     );
 
     for mut req in server.incoming_requests() {
-        let url = req.url().to_string();
-        let (raw_path, query) = url.split_once('?').unwrap_or((&url, ""));
-        let decoded_path = percent_decode(raw_path);
-        let path = decoded_path.trim_start_matches('/');
-        let method = req.method().clone();
-        let range_hdr = req
-            .headers()
-            .iter()
-            .find(|h| h.field.equiv("Range"))
-            .map(|h| h.value.as_str().to_string());
-        let copy_src = req
-            .headers()
-            .iter()
-            .find(|h| h.field.equiv("x-amz-copy-source"))
-            .map(|h| percent_decode(h.value.as_str()));
+        let cfg_path = Arc::clone(&cfg_path);
+        let mpu = Arc::clone(&mpu);
+        thread::spawn(move || {
+            let url = req.url().to_string();
+            let (raw_path, query) = url.split_once('?').unwrap_or((&url, ""));
+            let decoded_path = percent_decode(raw_path);
+            let path = decoded_path.trim_start_matches('/');
+            let method = req.method().clone();
 
-        let resp = if path.is_empty() {
-            match method {
-                Method::Get => handle_list_buckets(&cfg_path),
-                _ => Response::from_data(Vec::new()).with_status_code(StatusCode(405)),
+            let auth_cfg = ZilogFs::with_cached_readonly(cfg_path.as_path(), |z| {
+                Ok((
+                    z.config().s3_access_key.clone(),
+                    z.config().s3_secret_key.clone(),
+                    z.config().cluster_token.clone(),
+                ))
+            })
+            .ok();
+            if let Some((Some(ak), Some(sk), tok)) = auth_cfg
+                && !ak.is_empty()
+                && !sk.is_empty()
+                && let Err((code, msg)) =
+                    verify_s3_auth(&method, raw_path, query, req.headers(), &ak, &sk, &tok)
+            {
+                let _ = req.respond(s3_error_xml(code, msg, 403));
+                return;
             }
-        } else if let Some((bucket, key)) = path.split_once('/') {
-            if key.is_empty() {
-                handle_bucket_op(method, bucket, query, req.as_reader(), &cfg_path)
+            let range_hdr = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Range"))
+                .map(|h| h.value.as_str().to_string());
+            let copy_src = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("x-amz-copy-source"))
+                .map(|h| percent_decode(h.value.as_str()));
+
+            if path.is_empty() {
+                let resp = match method {
+                    Method::Get => handle_list_buckets(&cfg_path),
+                    _ => Response::from_data(Vec::new()).with_status_code(StatusCode(405)),
+                };
+                let _ = req.respond(resp);
+            } else if let Some((bucket, key)) = path.split_once('/') {
+                if key.is_empty() {
+                    let resp = handle_bucket_op(method, bucket, query, req.as_reader(), &cfg_path);
+                    let _ = req.respond(resp);
+                } else {
+                    let vpath = format!("{bucket}/{key}");
+                    if method == Method::Get {
+                        let resp = handle_object_get(&vpath, range_hdr.as_deref(), &cfg_path);
+                        let _ = req.respond(resp);
+                    } else {
+                        let resp = handle_object_op(
+                            method,
+                            bucket,
+                            key,
+                            &vpath,
+                            query,
+                            copy_src.as_deref(),
+                            req.as_reader(),
+                            &cfg_path,
+                            &mpu,
+                        );
+                        let _ = req.respond(resp);
+                    }
+                }
             } else {
-                let vpath = format!("{bucket}/{key}");
-                handle_object_op(
-                    method,
-                    bucket,
-                    key,
-                    &vpath,
-                    query,
-                    range_hdr.as_deref(),
-                    copy_src.as_deref(),
-                    req.as_reader(),
-                    &cfg_path,
-                    &mpu,
-                )
+                let resp = handle_bucket_op(method, path, query, req.as_reader(), &cfg_path);
+                let _ = req.respond(resp);
             }
-        } else {
-            handle_bucket_op(method, path, query, req.as_reader(), &cfg_path)
-        };
-
-        let _ = req.respond(resp);
+        });
     }
 
     Ok(())
@@ -846,29 +921,31 @@ pub fn run_scrub_daemon(config_path: &Path, interval_secs: u64) -> Result<()> {
 }
 
 fn handle_list_buckets(cfg_path: &Path) -> Response<std::io::Cursor<Vec<u8>>> {
-    let zfs = match ZilogFs::open_readonly(cfg_path) {
-        Ok(z) => z,
+    let buckets = match ZilogFs::with_cached_readonly(cfg_path, |zfs| {
+        let mut buckets = BTreeSet::new();
+        for d in zfs.list_dirs() {
+            if let Some(first) = d.virtual_path.split('/').next()
+                && !first.is_empty()
+                && first != ".Trash"
+            {
+                buckets.insert(first.to_string());
+            }
+        }
+        for entry in zfs.list() {
+            if let Some((b, _)) = entry.virtual_path.split_once('/')
+                && b != ".Trash"
+            {
+                buckets.insert(b.to_string());
+            }
+        }
+        Ok(buckets)
+    }) {
+        Ok(b) => b,
         Err(e) => {
             return Response::from_data(e.to_string().into_bytes())
                 .with_status_code(StatusCode(500));
         }
     };
-    let mut buckets = BTreeSet::new();
-    for d in zfs.list_dirs() {
-        if let Some(first) = d.virtual_path.split('/').next()
-            && !first.is_empty()
-            && first != ".Trash"
-        {
-            buckets.insert(first.to_string());
-        }
-    }
-    for entry in zfs.list() {
-        if let Some((b, _)) = entry.virtual_path.split_once('/')
-            && b != ".Trash"
-        {
-            buckets.insert(b.to_string());
-        }
-    }
 
     let mut xml = String::from(
         r#"<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Owner><ID>zilog-fs</ID><DisplayName>zilog-fs</DisplayName></Owner><Buckets>"#,
@@ -928,57 +1005,60 @@ fn handle_bucket_op(
             }
         }
         Method::Get => {
-            let zfs = match ZilogFs::open_readonly(cfg_path) {
-                Ok(z) => z,
-                Err(e) => {
-                    return Response::from_data(e.to_string().into_bytes())
-                        .with_status_code(StatusCode(500));
-                }
-            };
             let prefix_param = query_param(query, "prefix").unwrap_or_default();
             let delimiter = query_param(query, "delimiter").unwrap_or_default();
             let bucket_prefix = format!("{bucket}/");
             let full_prefix = format!("{bucket_prefix}{prefix_param}");
 
-            let mut contents = String::new();
-            let mut common_prefixes = BTreeSet::new();
-            let mut count = 0usize;
+            let listing = ZilogFs::with_cached_readonly(cfg_path, |zfs| {
+                let mut contents = String::new();
+                let mut common_prefixes = BTreeSet::new();
+                let mut count = 0usize;
 
-            for entry in zfs.list() {
-                if let Some(rest) = entry.virtual_path.strip_prefix(&bucket_prefix)
-                    && entry.virtual_path.starts_with(&full_prefix)
-                {
-                    if !delimiter.is_empty()
-                        && let Some(after_prefix) = rest.strip_prefix(&prefix_param)
-                        && let Some((sub, _)) = after_prefix.split_once(&delimiter)
+                for entry in zfs.list() {
+                    if let Some(rest) = entry.virtual_path.strip_prefix(&bucket_prefix)
+                        && entry.virtual_path.starts_with(&full_prefix)
                     {
-                        common_prefixes.insert(format!("{prefix_param}{sub}{delimiter}"));
-                        continue;
-                    }
-                    count += 1;
-                    contents.push_str(&format!(
-                        "<Contents><Key>{}</Key><LastModified>2026-12-17T00:00:00.000Z</LastModified><ETag>\"{}\"</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",
-                        xml_escape(rest),
-                        entry.sha256,
-                        entry.size
-                    ));
-                }
-            }
-
-            if !delimiter.is_empty() {
-                for d in zfs.list_dirs() {
-                    if let Some(rest) = d.virtual_path.strip_prefix(&bucket_prefix) {
-                        let as_prefix = format!("{rest}/");
-                        if as_prefix.starts_with(&prefix_param)
-                            && let Some(after_prefix) = as_prefix.strip_prefix(&prefix_param)
+                        if !delimiter.is_empty()
+                            && let Some(after_prefix) = rest.strip_prefix(&prefix_param)
                             && let Some((sub, _)) = after_prefix.split_once(&delimiter)
-                            && !sub.is_empty()
                         {
                             common_prefixes.insert(format!("{prefix_param}{sub}{delimiter}"));
+                            continue;
+                        }
+                        count += 1;
+                        contents.push_str(&format!(
+                            "<Contents><Key>{}</Key><LastModified>2026-12-17T00:00:00.000Z</LastModified><ETag>\"{}\"</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",
+                            xml_escape(rest),
+                            entry.sha256,
+                            entry.size
+                        ));
+                    }
+                }
+
+                if !delimiter.is_empty() {
+                    for d in zfs.list_dirs() {
+                        if let Some(rest) = d.virtual_path.strip_prefix(&bucket_prefix) {
+                            let as_prefix = format!("{rest}/");
+                            if as_prefix.starts_with(&prefix_param)
+                                && let Some(after_prefix) = as_prefix.strip_prefix(&prefix_param)
+                                && let Some((sub, _)) = after_prefix.split_once(&delimiter)
+                                && !sub.is_empty()
+                            {
+                                common_prefixes.insert(format!("{prefix_param}{sub}{delimiter}"));
+                            }
                         }
                     }
                 }
-            }
+                Ok((contents, common_prefixes, count))
+            });
+            let (contents, common_prefixes, mut count) = match listing {
+                Ok(v) => v,
+                Err(e) => {
+                    return Response::from_data(e.to_string().into_bytes())
+                        .with_status_code(StatusCode(500));
+                }
+            };
 
             let mut cp_xml = String::new();
             for cp in &common_prefixes {
@@ -1003,6 +1083,139 @@ fn handle_bucket_op(
     }
 }
 
+fn handle_object_get(
+    vpath: &str,
+    range_hdr: Option<&str>,
+    cfg_path: &Arc<PathBuf>,
+) -> Response<Box<dyn Read + Send>> {
+    let meta = ZilogFs::with_cached_readonly(cfg_path.as_path(), |zfs| {
+        let e = zfs.get_entry(vpath)?;
+        Ok((e.size, e.sha256.clone()))
+    });
+    let (total_size, sha256) = match meta {
+        Ok(m) => m,
+        Err(ZilogError::FileNotFound(_)) => {
+            return Response::from_data(b"NoSuchKey".to_vec())
+                .with_status_code(StatusCode(404))
+                .boxed();
+        }
+        Err(e) => {
+            return Response::from_data(e.to_string().into_bytes())
+                .with_status_code(StatusCode(500))
+                .boxed();
+        }
+    };
+
+    let etag = format!("\"{sha256}\"");
+
+    if let Some(rh) = range_hdr {
+        let Some((start, end)) = parse_byte_range(rh, total_size) else {
+            return Response::from_data(Vec::new())
+                .with_status_code(StatusCode(416))
+                .with_header(
+                    Header::from_bytes("Content-Range", format!("bytes */{total_size}")).unwrap(),
+                )
+                .with_header(Header::from_bytes("Accept-Ranges", "bytes").unwrap())
+                .boxed();
+        };
+        let len = end - start + 1;
+        let headers = vec![
+            Header::from_bytes(
+                "Content-Range",
+                format!("bytes {start}-{end}/{total_size}"),
+            )
+            .unwrap(),
+            Header::from_bytes("Accept-Ranges", "bytes").unwrap(),
+            Header::from_bytes("ETag", etag).unwrap(),
+            Header::from_bytes("Content-Type", "application/octet-stream").unwrap(),
+        ];
+
+        if len <= S3_DIRECT_READ_THRESHOLD {
+            match ZilogFs::with_cached_readonly(cfg_path.as_path(), |zfs| {
+                zfs.read_range(vpath, start, len as usize)
+            }) {
+                Ok(slice) => {
+                    let mut resp = Response::from_data(slice).with_status_code(StatusCode(206));
+                    for h in headers {
+                        resp = resp.with_header(h);
+                    }
+                    return resp.boxed();
+                }
+                Err(e) => {
+                    return Response::from_data(e.to_string().into_bytes())
+                        .with_status_code(StatusCode(500))
+                        .boxed();
+                }
+            }
+        }
+
+        let reader = ZilogS3RangeReader {
+            cfg_path: Arc::clone(cfg_path),
+            vpath: vpath.to_string(),
+            pos: start,
+            end: end + 1,
+            buf: Vec::new(),
+            buf_pos: 0,
+        };
+        return Response::new(
+            StatusCode(206),
+            headers,
+            Box::new(reader) as Box<dyn Read + Send>,
+            Some(len as usize),
+            None,
+        );
+    }
+
+    let headers = vec![
+        Header::from_bytes("Accept-Ranges", "bytes").unwrap(),
+        Header::from_bytes("ETag", etag).unwrap(),
+        Header::from_bytes("Content-Type", "application/octet-stream").unwrap(),
+    ];
+
+    if total_size == 0 {
+        let mut resp = Response::from_data(Vec::new()).with_status_code(StatusCode(200));
+        for h in headers {
+            resp = resp.with_header(h);
+        }
+        return resp.boxed();
+    }
+
+    if total_size <= S3_DIRECT_READ_THRESHOLD {
+        match ZilogFs::with_cached_readonly(cfg_path.as_path(), |zfs| {
+            zfs.read_range(vpath, 0, total_size as usize)
+        }) {
+            Ok(bytes) => {
+                let mut resp = Response::from_data(bytes).with_status_code(StatusCode(200));
+                for h in headers {
+                    resp = resp.with_header(h);
+                }
+                return resp.boxed();
+            }
+            Err(e) => {
+                return Response::from_data(e.to_string().into_bytes())
+                    .with_status_code(StatusCode(500))
+                    .boxed();
+            }
+        }
+    }
+
+    let reader = ZilogS3RangeReader {
+        cfg_path: Arc::clone(cfg_path),
+        vpath: vpath.to_string(),
+        pos: 0,
+        end: total_size,
+        buf: Vec::new(),
+        buf_pos: 0,
+    };
+    Response::new(
+        StatusCode(200),
+        headers,
+        Box::new(reader) as Box<dyn Read + Send>,
+        Some(total_size as usize),
+        None,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_object_op(
     method: Method,
@@ -1010,7 +1223,6 @@ fn handle_object_op(
     key: &str,
     vpath: &str,
     query: &str,
-    range_hdr: Option<&str>,
     copy_src: Option<&str>,
     reader: &mut dyn Read,
     cfg_path: &Path,
@@ -1218,85 +1430,35 @@ fn handle_object_op(
                     .with_status_code(StatusCode(500)),
             }
         }
-        Method::Get => {
-            let zfs = match ZilogFs::open_readonly(cfg_path) {
-                Ok(z) => z,
-                Err(e) => {
-                    return Response::from_data(e.to_string().into_bytes())
-                        .with_status_code(StatusCode(500));
-                }
-            };
-            let entry = match zfs.get_entry(vpath) {
-                Ok(e) => e.clone(),
-                Err(ZilogError::FileNotFound(_)) => {
-                    return Response::from_data(b"NoSuchKey".to_vec())
-                        .with_status_code(StatusCode(404));
-                }
-                Err(e) => {
-                    return Response::from_data(e.to_string().into_bytes())
-                        .with_status_code(StatusCode(500));
-                }
-            };
-            match zfs.get(vpath) {
-                Ok(bytes) => {
-                    if let Some((start, end)) = range_hdr.and_then(|r| parse_byte_range(r, bytes.len())) {
-                        let slice = bytes[start..=end].to_vec();
-                        Response::from_data(slice)
-                            .with_status_code(StatusCode(206))
-                            .with_header(
-                                Header::from_bytes(
-                                    "Content-Range",
-                                    format!("bytes {start}-{end}/{}", bytes.len()),
-                                )
-                                .unwrap(),
-                            )
-                            .with_header(
-                                Header::from_bytes("ETag", format!("\"{}\"", entry.sha256)).unwrap(),
-                            )
-                    } else {
-                        Response::from_data(bytes)
-                            .with_status_code(StatusCode(200))
-                            .with_header(
-                                Header::from_bytes("ETag", format!("\"{}\"", entry.sha256)).unwrap(),
-                            )
-                            .with_header(
-                                Header::from_bytes("Content-Type", "application/octet-stream")
-                                    .unwrap(),
-                            )
-                    }
-                }
-                Err(e) => Response::from_data(e.to_string().into_bytes())
-                    .with_status_code(StatusCode(500)),
-            }
-        }
         Method::Head => {
-            let zfs = match ZilogFs::open_readonly(cfg_path) {
-                Ok(z) => z,
-                Err(_) => {
-                    return Response::from_data(Vec::new()).with_status_code(StatusCode(500));
-                }
-            };
             if key.ends_with('/') {
                 let norm = vpath.trim_matches('/');
-                let exists = zfs.list_dirs().iter().any(|d| d.virtual_path == norm)
-                    || zfs.list().iter().any(|f| f.virtual_path.starts_with(&format!("{norm}/")));
-                return if exists {
-                    Response::from_data(Vec::new())
+                let exists = ZilogFs::with_cached_readonly(cfg_path, |zfs| {
+                    Ok(zfs.list_dirs().iter().any(|d| d.virtual_path == norm)
+                        || zfs
+                            .list()
+                            .iter()
+                            .any(|f| f.virtual_path.starts_with(&format!("{norm}/"))))
+                });
+                return match exists {
+                    Ok(true) => Response::from_data(Vec::new())
                         .with_status_code(StatusCode(200))
-                        .with_header(Header::from_bytes("Content-Length", "0").unwrap())
-                } else {
-                    Response::from_data(Vec::new()).with_status_code(StatusCode(404))
+                        .with_header(Header::from_bytes("Content-Length", "0").unwrap()),
+                    Ok(false) => {
+                        Response::from_data(Vec::new()).with_status_code(StatusCode(404))
+                    }
+                    Err(_) => Response::from_data(Vec::new()).with_status_code(StatusCode(500)),
                 };
             }
-            match zfs.get_entry(vpath) {
-                Ok(entry) => Response::from_data(Vec::new())
+            match ZilogFs::with_cached_readonly(cfg_path, |zfs| {
+                let e = zfs.get_entry(vpath)?;
+                Ok((e.size, e.sha256.clone()))
+            }) {
+                Ok((size, sha256)) => Response::from_data(Vec::new())
                     .with_status_code(StatusCode(200))
-                    .with_header(
-                        Header::from_bytes("Content-Length", entry.size.to_string()).unwrap(),
-                    )
-                    .with_header(
-                        Header::from_bytes("ETag", format!("\"{}\"", entry.sha256)).unwrap(),
-                    ),
+                    .with_header(Header::from_bytes("Content-Length", size.to_string()).unwrap())
+                    .with_header(Header::from_bytes("Accept-Ranges", "bytes").unwrap())
+                    .with_header(Header::from_bytes("ETag", format!("\"{sha256}\"")).unwrap()),
                 Err(ZilogError::FileNotFound(_)) => {
                     Response::from_data(Vec::new()).with_status_code(StatusCode(404))
                 }
@@ -1323,17 +1485,28 @@ fn handle_object_op(
     }
 }
 
-fn parse_byte_range(hdr: &str, total_len: usize) -> Option<(usize, usize)> {
+fn parse_byte_range(hdr: &str, total_len: u64) -> Option<(u64, u64)> {
     if total_len == 0 {
         return None;
     }
-    let spec = hdr.strip_prefix("bytes=")?;
+    let spec = hdr.trim().strip_prefix("bytes=")?;
     let (s, e) = spec.split_once('-')?;
-    let start = s.parse::<usize>().ok()?;
+    let s = s.trim();
+    let e = e.trim();
+    if s.is_empty() {
+        // Suffix range: bytes=-N
+        let suffix = e.parse::<u64>().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some((start, total_len - 1));
+    }
+    let start = s.parse::<u64>().ok()?;
     let end = if e.is_empty() {
         total_len - 1
     } else {
-        e.parse::<usize>().ok()?.min(total_len - 1)
+        e.parse::<u64>().ok()?.min(total_len - 1)
     };
     (start <= end && start < total_len).then_some((start, end))
 }
@@ -1406,6 +1579,365 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
+fn s3_error_xml(code: &str, message: &str, status: u16) -> Response<std::io::Cursor<Vec<u8>>> {
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>{}</Code><Message>{}</Message></Error>"#,
+        xml_escape(code),
+        xml_escape(message)
+    );
+    xml_response(xml, status)
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    hex_encode(&digest)
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut k = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        k[..32].copy_from_slice(&hashed);
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let out = outer.finalize();
+    let mut res = [0u8; 32];
+    res.copy_from_slice(&out);
+    res
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn canonical_query_string_excluding(query: &str, exclude_key: Option<&str>) -> String {
+    if query.is_empty() {
+        return String::new();
+    }
+    let mut pairs: Vec<(&str, &str)> = query
+        .split('&')
+        .filter(|s| !s.is_empty())
+        .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+        .filter(|(k, _)| exclude_key != Some(*k))
+        .collect();
+    pairs.sort();
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn canonical_query_string(query: &str) -> String {
+    canonical_query_string_excluding(query, None)
+}
+
+/// Parses an AWS SigV4 compact UTC timestamp (`YYYYMMDDTHHMMSSZ`) into Unix epoch seconds.
+fn parse_amz_date_unix(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[4..6].parse().ok()?;
+    let day: u32 = s[6..8].parse().ok()?;
+    let hour: i64 = s[9..11].parse().ok()?;
+    let min: i64 = s[11..13].parse().ok()?;
+    let sec: i64 = s[13..15].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    // Howard Hinnant's days_from_civil algorithm.
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = month as i64;
+    let d = day as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+fn verify_sigv4_signature(
+    method: &Method,
+    raw_path: &str,
+    canonical_qs: &str,
+    headers: &[Header],
+    signed_headers: &str,
+    payload_hash: &str,
+    amz_date: &str,
+    date: &str,
+    region: &str,
+    service: &str,
+    expected_sk: &str,
+    provided_sig: &str,
+) -> std::result::Result<(), (&'static str, &'static str)> {
+    let canonical_uri = if raw_path.is_empty() { "/" } else { raw_path };
+    let mut canonical_headers = String::new();
+    for hname in signed_headers.split(';') {
+        let hname_lc = hname.trim().to_ascii_lowercase();
+        let vals: Vec<String> = headers
+            .iter()
+            .filter(|h| h.field.as_str().as_str().eq_ignore_ascii_case(&hname_lc))
+            .map(|h| collapse_ws(h.value.as_str().trim()))
+            .collect();
+        if vals.is_empty() {
+            return Err((
+                "SignatureDoesNotMatch",
+                "Signed header missing from request",
+            ));
+        }
+        canonical_headers.push_str(&hname_lc);
+        canonical_headers.push(':');
+        canonical_headers.push_str(&vals.join(","));
+        canonical_headers.push('\n');
+    }
+
+    let method_str = method.as_str().to_ascii_uppercase();
+    let canonical_request = format!(
+        "{method_str}\n{canonical_uri}\n{canonical_qs}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
+    let scope = format!("{date}/{region}/{service}/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+
+    let k_date = hmac_sha256(format!("AWS4{expected_sk}").as_bytes(), date.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let expected_sig = hex_encode(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    if !constant_time_eq(
+        expected_sig.as_bytes(),
+        provided_sig.to_ascii_lowercase().as_bytes(),
+    ) {
+        return Err((
+            "SignatureDoesNotMatch",
+            "The request signature we calculated does not match the signature you provided.",
+        ));
+    }
+
+    Ok(())
+}
+
+fn verify_s3_presigned(
+    method: &Method,
+    raw_path: &str,
+    query: &str,
+    headers: &[Header],
+    expected_ak: &str,
+    expected_sk: &str,
+) -> std::result::Result<(), (&'static str, &'static str)> {
+    let algo = query_param(query, "X-Amz-Algorithm")
+        .ok_or(("AccessDenied", "Missing X-Amz-Algorithm"))?;
+    if algo != "AWS4-HMAC-SHA256" {
+        return Err(("AccessDenied", "Unsupported X-Amz-Algorithm"));
+    }
+    let credential = query_param(query, "X-Amz-Credential")
+        .ok_or(("AuthorizationQueryParametersError", "Missing X-Amz-Credential"))?;
+    let amz_date = query_param(query, "X-Amz-Date")
+        .ok_or(("AuthorizationQueryParametersError", "Missing X-Amz-Date"))?;
+    let signed_headers = query_param(query, "X-Amz-SignedHeaders")
+        .ok_or(("AuthorizationQueryParametersError", "Missing X-Amz-SignedHeaders"))?;
+    let signature = query_param(query, "X-Amz-Signature")
+        .ok_or(("AuthorizationQueryParametersError", "Missing X-Amz-Signature"))?;
+
+    let cred_parts: Vec<&str> = credential.split('/').collect();
+    if cred_parts.len() != 5 || cred_parts[4] != "aws4_request" {
+        return Err(("AuthorizationQueryParametersError", "Invalid X-Amz-Credential scope"));
+    }
+    let ak = cred_parts[0];
+    let date = cred_parts[1];
+    let region = cred_parts[2];
+    let service = cred_parts[3];
+
+    if !constant_time_eq(ak.as_bytes(), expected_ak.as_bytes()) {
+        return Err((
+            "InvalidAccessKeyId",
+            "The AWS Access Key Id you provided does not exist in our records.",
+        ));
+    }
+
+    if let Some(expires_str) = query_param(query, "X-Amz-Expires") {
+        let expires: i64 = expires_str
+            .parse()
+            .map_err(|_| ("AuthorizationQueryParametersError", "Invalid X-Amz-Expires"))?;
+        let signed_ts = parse_amz_date_unix(&amz_date)
+            .ok_or(("AuthorizationQueryParametersError", "Invalid X-Amz-Date"))?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        if expires < 0 || now > signed_ts.saturating_add(expires) {
+            return Err(("AccessDenied", "Request has expired"));
+        }
+    }
+
+    let payload_hash = headers
+        .iter()
+        .find(|h| h.field.equiv("x-amz-content-sha256"))
+        .map(|h| h.value.as_str().trim())
+        .unwrap_or("UNSIGNED-PAYLOAD");
+
+    let canonical_qs = canonical_query_string_excluding(query, Some("X-Amz-Signature"));
+    verify_sigv4_signature(
+        method,
+        raw_path,
+        &canonical_qs,
+        headers,
+        &signed_headers,
+        payload_hash,
+        &amz_date,
+        date,
+        region,
+        service,
+        expected_sk,
+        &signature,
+    )
+}
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn verify_s3_auth(
+    method: &Method,
+    raw_path: &str,
+    query: &str,
+    headers: &[Header],
+    expected_ak: &str,
+    expected_sk: &str,
+    cluster_token: &str,
+) -> std::result::Result<(), (&'static str, &'static str)> {
+    // Allow internal cluster-link replication authenticated with cluster_token.
+    if !cluster_token.is_empty()
+        && let Some(tok) = headers
+            .iter()
+            .find(|h| h.field.equiv("X-Zilog-Token"))
+            .map(|h| h.value.as_str())
+        && constant_time_eq(tok.as_bytes(), cluster_token.as_bytes())
+    {
+        return Ok(());
+    }
+
+    // Support SigV4 presigned URLs (query-string authentication).
+    if query_param(query, "X-Amz-Algorithm").is_some()
+        || query_param(query, "X-Amz-Signature").is_some()
+    {
+        return verify_s3_presigned(method, raw_path, query, headers, expected_ak, expected_sk);
+    }
+
+    let auth_hdr = headers
+        .iter()
+        .find(|h| h.field.equiv("Authorization"))
+        .map(|h| h.value.as_str().trim())
+        .ok_or(("AccessDenied", "Missing Authorization header"))?;
+
+    let rest = auth_hdr
+        .strip_prefix("AWS4-HMAC-SHA256 ")
+        .ok_or(("AccessDenied", "Unsupported Authorization scheme (expected AWS4-HMAC-SHA256)"))?;
+
+    let mut credential = None;
+    let mut signed_headers = None;
+    let mut signature = None;
+    for part in rest.split(',') {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix("Credential=") {
+            credential = Some(v.trim());
+        } else if let Some(v) = part.strip_prefix("SignedHeaders=") {
+            signed_headers = Some(v.trim());
+        } else if let Some(v) = part.strip_prefix("Signature=") {
+            signature = Some(v.trim());
+        }
+    }
+
+    let credential = credential.ok_or(("AuthorizationHeaderMalformed", "Missing Credential"))?;
+    let signed_headers =
+        signed_headers.ok_or(("AuthorizationHeaderMalformed", "Missing SignedHeaders"))?;
+    let signature = signature.ok_or(("AuthorizationHeaderMalformed", "Missing Signature"))?;
+
+    let cred_parts: Vec<&str> = credential.split('/').collect();
+    if cred_parts.len() != 5 || cred_parts[4] != "aws4_request" {
+        return Err(("AuthorizationHeaderMalformed", "Invalid Credential scope"));
+    }
+    let ak = cred_parts[0];
+    let date = cred_parts[1];
+    let region = cred_parts[2];
+    let service = cred_parts[3];
+
+    if !constant_time_eq(ak.as_bytes(), expected_ak.as_bytes()) {
+        return Err((
+            "InvalidAccessKeyId",
+            "The AWS Access Key Id you provided does not exist in our records.",
+        ));
+    }
+
+    let amz_date = headers
+        .iter()
+        .find(|h| h.field.equiv("x-amz-date"))
+        .or_else(|| headers.iter().find(|h| h.field.equiv("date")))
+        .map(|h| h.value.as_str().trim())
+        .ok_or(("AccessDenied", "Missing x-amz-date header"))?;
+
+    let payload_hash = headers
+        .iter()
+        .find(|h| h.field.equiv("x-amz-content-sha256"))
+        .map(|h| h.value.as_str().trim())
+        .unwrap_or("UNSIGNED-PAYLOAD");
+
+    let canonical_qs = canonical_query_string(query);
+    verify_sigv4_signature(
+        method,
+        raw_path,
+        &canonical_qs,
+        headers,
+        signed_headers,
+        payload_hash,
+        amz_date,
+        date,
+        region,
+        service,
+        expected_sk,
+        signature,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1418,5 +1950,129 @@ mod tests {
         );
         assert_eq!(percent_decode("plain/path.txt"), "plain/path.txt");
         assert_eq!(percent_decode("bad%ZZpct"), "bad%ZZpct");
+    }
+
+    #[test]
+    fn test_hmac_sha256_rfc4231() {
+        // Test case 2 from RFC 4231
+        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            hex_encode(&mac),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    fn sign_test_headers(
+        method: &str,
+        raw_path: &str,
+        query: &str,
+        ak: &str,
+        sk: &str,
+        host: &str,
+        amz_date: &str,
+        payload_hash: &str,
+    ) -> Vec<Header> {
+        let date = &amz_date[..8];
+        let scope = format!("{date}/us-east-1/s3/aws4_request");
+        let canonical_qs = canonical_query_string(query);
+        let canonical_headers = format!(
+            "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
+        );
+        let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+        let canonical_request = format!(
+            "{method}\n{raw_path}\n{canonical_qs}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+        );
+        let sts = format!(
+            "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+            sha256_hex(canonical_request.as_bytes())
+        );
+        let k_date = hmac_sha256(format!("AWS4{sk}").as_bytes(), date.as_bytes());
+        let k_region = hmac_sha256(&k_date, b"us-east-1");
+        let k_service = hmac_sha256(&k_region, b"s3");
+        let k_signing = hmac_sha256(&k_service, b"aws4_request");
+        let sig = hex_encode(&hmac_sha256(&k_signing, sts.as_bytes()));
+        let auth = format!(
+            "AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
+        );
+        vec![
+            Header::from_bytes("Host", host).unwrap(),
+            Header::from_bytes("x-amz-content-sha256", payload_hash).unwrap(),
+            Header::from_bytes("x-amz-date", amz_date).unwrap(),
+            Header::from_bytes("Authorization", auth).unwrap(),
+        ]
+    }
+
+    #[test]
+    fn test_verify_s3_auth_sigv4() {
+        let (ak, sk) = crate::config::ZilogConfig::generate_s3_credentials();
+        assert!(ak.starts_with("ZLOG") && ak.len() == 20);
+        assert_eq!(sk.len(), 40);
+
+        let payload_hash = sha256_hex(b"hello");
+        let headers = sign_test_headers(
+            "PUT",
+            "/mybucket/file.txt",
+            "partNumber=1&uploadId=abc",
+            &ak,
+            &sk,
+            "127.0.0.1:9000",
+            "20261223T025417Z",
+            &payload_hash,
+        );
+
+        assert!(verify_s3_auth(
+            &Method::Put,
+            "/mybucket/file.txt",
+            "uploadId=abc&partNumber=1",
+            &headers,
+            &ak,
+            &sk,
+            "cluster-tok",
+        )
+        .is_ok());
+
+        // Wrong secret key
+        assert_eq!(
+            verify_s3_auth(
+                &Method::Put,
+                "/mybucket/file.txt",
+                "uploadId=abc&partNumber=1",
+                &headers,
+                &ak,
+                "wrong-secret",
+                "cluster-tok",
+            ),
+            Err((
+                "SignatureDoesNotMatch",
+                "The request signature we calculated does not match the signature you provided."
+            ))
+        );
+
+        // Wrong access key
+        assert_eq!(
+            verify_s3_auth(
+                &Method::Put,
+                "/mybucket/file.txt",
+                "uploadId=abc&partNumber=1",
+                &headers,
+                "ZLOGWRONGKEY00000000",
+                &sk,
+                "cluster-tok",
+            ),
+            Err((
+                "InvalidAccessKeyId",
+                "The AWS Access Key Id you provided does not exist in our records."
+            ))
+        );
+
+        // Missing Authorization header
+        assert_eq!(
+            verify_s3_auth(&Method::Get, "/", "", &[], &ak, &sk, "cluster-tok"),
+            Err(("AccessDenied", "Missing Authorization header"))
+        );
+
+        // Internal cluster token bypass
+        let tok_headers = vec![Header::from_bytes("X-Zilog-Token", "cluster-tok").unwrap()];
+        assert!(verify_s3_auth(&Method::Put, "/b/k", "", &tok_headers, &ak, &sk, "cluster-tok").is_ok());
     }
 }
