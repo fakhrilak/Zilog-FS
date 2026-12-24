@@ -192,6 +192,17 @@ pub trait NFSFileSystem: Sync {
     /// Reads a symlink
     async fn readlink(&self, id: fileid3) -> Result<nfspath3, nfsstat3>;
 
+    /// Optional Ranger-style policy check for `(id, auth, access_bits)`.
+    /// Return `Some(true)` to allow, `Some(false)` to deny, or `None` to fall back to POSIX mode checks.
+    async fn check_policy(
+        &self,
+        _id: fileid3,
+        _auth: &crate::rpc::auth_unix,
+        _needed: u32,
+    ) -> Option<bool> {
+        None
+    }
+
     /// Get static file system Information
     async fn fsinfo(&self, root_fileid: fileid3) -> Result<fsinfo3, nfsstat3> {
         let dir_attr: nfs::post_op_attr = match self.getattr(root_fileid).await {

@@ -246,6 +246,22 @@ zilog-fs s3-key --disable  # Nonaktifkan autentikasi S3
 ```
 Konfigurasi langsung aktif pada S3 gateway (config dibaca ulang otomatis ketika file berubah).
 
+### TLS / HTTPS & Distribusi Sertifikat ke Worker
+Tambahkan di `zilog-fs.toml` (atau otomatis ditulis oleh `zilog-fs tls init`):
+```toml
+tls_cert = "/etc/ssl/zilog/zilog.cer"
+tls_key = "/etc/ssl/zilog/zilog.key"
+```
+Perintah manajemen sertifikat:
+```bash
+zilog-fs tls status                  # Lihat path & SHA-256 fingerprint sertifikat
+zilog-fs tls init --distribute       # Generate self-signed cert & distribusi ke semua worker
+zilog-fs tls rotate                  # Rotate self-signed cert & auto-distribute ke semua worker
+zilog-fs tls distribute              # Push cert saat ini dari master ke semua worker aktif
+```
+- S3 gateway otomatis memakai HTTPS (`rustls`) saat `tls_cert` & `tls_key` ada, dan melakukan hot-reload ketika sertifikat berubah.
+- Master menyediakan `GET /cluster/tls` (ditarik worker saat startup) dan `POST /cluster/tls/push`; worker menerima di `POST /internal/tls` (terproteksi `X-Zilog-Token`).
+
 ### Menggunakan AWS CLI
 ```bash
 aws --endpoint-url http://192.168.100.21:9000 s3 ls

@@ -588,6 +588,8 @@ fn test_multi_disk_worker_auto_join_and_clean() {
             master: Some(format!("http://127.0.0.1:{ctrl_port}")),
             token: Some(w_token),
             clean_on_join: true,
+            tls_cert: None,
+            tls_key: None,
             disks: vec![
                 zilog_fs::worker::WorkerDiskConfig {
                     id: "w1".into(),
@@ -1064,7 +1066,7 @@ fn test_s3_sigv4_auth_and_presigned_url() {
     });
     std::thread::sleep(std::time::Duration::from_millis(150));
 
-    let amz_date = "20261223T030000Z";
+    let amz_date = "20990101T000000Z";
 
     // 1. Unauthenticated PUT -> 403 AccessDenied
     let err = ureq::put(&format!("{base}/authb/obj.txt"))

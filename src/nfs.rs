@@ -175,7 +175,36 @@ impl ZilogNfs {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let stage_dir = base_tmp.join(format!("zilog-nfs-stage-{}-{inst}", std::process::id()));
+        let my_pid = std::process::id();
+        // Clean up stale `zilog-nfs-stage-<pid>-*` directories left behind by crashed/restarted processes.
+        if let Ok(entries) = fs::read_dir(&base_tmp) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                let Some(rest) = name_str.strip_prefix("zilog-nfs-stage-") else {
+                    continue;
+                };
+                let Some(pid_str) = rest.split('-').next() else {
+                    continue;
+                };
+                let Ok(pid) = pid_str.parse::<u32>() else {
+                    continue;
+                };
+                if pid == my_pid {
+                    continue;
+                }
+                #[cfg(unix)]
+                let alive = unsafe { libc::kill(pid as libc::pid_t, 0) == 0 };
+                #[cfg(not(unix))]
+                let alive = false;
+                if !alive && entry.path().is_dir() {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+        let stage_dir = base_tmp.join(format!("zilog-nfs-stage-{my_pid}-{inst}"));
         let _ = fs::create_dir_all(&stage_dir);
         Self {
             config_path: config_path.as_ref().to_path_buf(),
@@ -1211,6 +1240,58 @@ impl NFSFileSystem for ZilogNfs {
 
     async fn readlink(&self, _id: fileid3) -> std::result::Result<nfspath3, nfsstat3> {
         Err(nfsstat3::NFS3ERR_NOTSUPP)
+    }
+
+    async fn check_policy(
+        &self,
+        id: fileid3,
+        auth: &nfsserve::rpc::auth_unix,
+        needed: u32,
+    ) -> Option<bool> {
+        if auth.uid == 0 {
+            return Some(true);
+        }
+        let (vpath, _) = self.resolve_id(id).await.ok()?;
+        let (user_name, groups) =
+            crate::policy::resolve_caller_groups(auth.uid, auth.gid, &auth.gids);
+        let caller = crate::policy::Caller {
+            user: user_name.as_deref(),
+            uid: Some(auth.uid),
+            groups: &groups,
+        };
+        let mut perms = Vec::with_capacity(3);
+        // NFSv3 access bits: READ=0x01, LOOKUP=0x02, MODIFY=0x04, EXTEND=0x08, DELETE=0x10, EXECUTE=0x20
+        if (needed & 0x01) != 0 {
+            perms.push(crate::policy::Perm::Read);
+        }
+        if (needed & (0x04 | 0x08 | 0x10)) != 0 {
+            perms.push(crate::policy::Perm::Write);
+        }
+        if (needed & (0x02 | 0x20)) != 0 {
+            perms.push(crate::policy::Perm::Execute);
+        }
+        if perms.is_empty() {
+            return None;
+        }
+        let mut saw_allow = false;
+        let mut saw_no_policy = false;
+        for perm in perms {
+            match crate::policy::PolicyStore::evaluate_cached(
+                &self.config_path,
+                &caller,
+                &vpath,
+                perm,
+            ) {
+                crate::policy::PolicyDecision::Deny => return Some(false),
+                crate::policy::PolicyDecision::Allow => saw_allow = true,
+                crate::policy::PolicyDecision::NoPolicy => saw_no_policy = true,
+            }
+        }
+        if saw_allow && !saw_no_policy {
+            Some(true)
+        } else {
+            None
+        }
     }
 }
 

@@ -13,6 +13,13 @@ use std::time::{Duration, Instant};
 
 const PENDING_TTL: Duration = Duration::from_secs(900);
 
+struct PendingChunk {
+    size: u64,
+    reps: BTreeMap<String, Vec<u64>>,
+    ec: Option<crate::ec::EcStripe>,
+    ec_shard_index: BTreeMap<String, usize>,
+}
+
 struct Pending {
     vpath: String,
     created: Instant,
@@ -20,8 +27,7 @@ struct Pending {
     uid: u32,
     gid: u32,
     mode: u32,
-    /// Per chunk: (byte size, disk -> block ids)
-    chunks: Vec<(u64, BTreeMap<String, Vec<u64>>)>,
+    chunks: Vec<PendingChunk>,
 }
 
 fn pending_map() -> &'static Mutex<HashMap<String, Pending>> {
@@ -44,8 +50,8 @@ fn bad(msg: &str) -> ZilogError {
 
 impl ZilogFs {
     fn release_pending(zfs: &mut ZilogFs, p: &Pending) {
-        for (_, reps) in &p.chunks {
-            for (did, ids) in reps {
+        for c in &p.chunks {
+            for (did, ids) in &c.reps {
                 zfs.metadata.allocators.entry(did.clone()).or_default().free(ids);
             }
         }
@@ -100,6 +106,43 @@ impl ZilogFs {
             let mut left = size;
             while left > 0 {
                 let this = left.min(chunk_bytes as u64);
+                if zfs.ec_enabled_for_chunk(this, pool.len()) {
+                    let k = zfs.config.ec_data_shards;
+                    let m = zfs.config.ec_parity_shards;
+                    let total_shards = k + m;
+                    let shard_size = crate::ec::calc_shard_size(this as usize, k, block_size);
+                    let shard_blocks = shard_size.div_ceil(block_size);
+                    let chosen =
+                        zfs.select_target_disks_with_load(&pool, &[], total_shards, &extra);
+                    if chosen.len() == total_shards {
+                        let mut reps = BTreeMap::new();
+                        let mut idx_map = BTreeMap::new();
+                        for (s_idx, d) in chosen.into_iter().enumerate() {
+                            let ids = zfs
+                                .metadata
+                                .allocators
+                                .entry(d.clone())
+                                .or_default()
+                                .allocate(shard_blocks);
+                            *extra.entry(d.clone()).or_insert(0) += shard_blocks;
+                            reps.insert(d.clone(), ids);
+                            idx_map.insert(d, s_idx);
+                        }
+                        chunks.push(PendingChunk {
+                            size: this,
+                            reps,
+                            ec: Some(crate::ec::EcStripe {
+                                data_shards: k,
+                                parity_shards: m,
+                                shard_size,
+                                original_size: this,
+                            }),
+                            ec_shard_index: idx_map,
+                        });
+                        left -= this;
+                        continue;
+                    }
+                }
                 let nblocks = (this as usize).div_ceil(block_size);
                 let chosen = zfs.select_target_disks_with_load(&pool, &[], target_count, &extra);
                 let mut reps = BTreeMap::new();
@@ -113,7 +156,12 @@ impl ZilogFs {
                     *extra.entry(d.clone()).or_insert(0) += nblocks;
                     reps.insert(d, ids);
                 }
-                chunks.push((this, reps));
+                chunks.push(PendingChunk {
+                    size: this,
+                    reps,
+                    ec: None,
+                    ec_shard_index: BTreeMap::new(),
+                });
                 left -= this;
             }
             let id = format!(
@@ -127,8 +175,9 @@ impl ZilogFs {
             let out_chunks: Vec<Value> = chunks
                 .iter()
                 .enumerate()
-                .map(|(i, (sz, reps))| {
-                    let targets: Vec<Value> = reps
+                .map(|(i, pc)| {
+                    let targets: Vec<Value> = pc
+                        .reps
                         .iter()
                         .map(|(did, ids)| {
                             let ep = zfs
@@ -136,10 +185,22 @@ impl ZilogFs {
                                 .disk_by_id(did)
                                 .and_then(|d| d.endpoint().map(|s| s.to_string()))
                                 .unwrap_or_default();
-                            json!({"disk_id": did, "endpoint": ep, "block_ids": ids})
+                            let mut obj = json!({"disk_id": did, "endpoint": ep, "block_ids": ids});
+                            if let Some(&s_idx) = pc.ec_shard_index.get(did) {
+                                obj["shard_index"] = json!(s_idx);
+                            }
+                            obj
                         })
                         .collect();
-                    json!({"index": i, "size": sz, "targets": targets})
+                    let mut obj = json!({"index": i, "size": pc.size, "targets": targets});
+                    if let Some(ec) = &pc.ec {
+                        obj["ec"] = json!({
+                            "data_shards": ec.data_shards,
+                            "parity_shards": ec.parity_shards,
+                            "shard_size": ec.shard_size,
+                        });
+                    }
+                    obj
                 })
                 .collect();
             super::io::IN_FLIGHT_UPLOADS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -167,28 +228,38 @@ impl ZilogFs {
             let mut chunks = Vec::new();
             let mut ok_all = results.len() == p.chunks.len();
             let mut frees: Vec<(String, Vec<u64>)> = Vec::new();
-            for (i, (sz, reps)) in p.chunks.iter().enumerate() {
+            for (i, pc) in p.chunks.iter().enumerate() {
                 let r = results.iter().find(|r| r["index"].as_u64() == Some(i as u64));
                 let oks: Vec<String> = r
                     .and_then(|r| r["ok"].as_array())
                     .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
                     .unwrap_or_default();
                 let mut rb = BTreeMap::new();
-                for (did, ids) in reps {
+                let mut shard_idx = BTreeMap::new();
+                for (did, ids) in &pc.reps {
                     if oks.contains(did) {
                         rb.insert(did.clone(), BlockExtents::from(ids.clone()));
+                        if let Some(&s_idx) = pc.ec_shard_index.get(did) {
+                            shard_idx.insert(did.clone(), s_idx);
+                        }
                     } else {
                         frees.push((did.clone(), ids.clone()));
                     }
                 }
-                if rb.len() < min_rep {
+                if let Some(ec) = &pc.ec {
+                    if rb.len() < ec.data_shards + ec.parity_shards {
+                        ok_all = false;
+                    }
+                } else if rb.len() < min_rep {
                     ok_all = false;
                 }
                 chunks.push(FileChunk {
                     index: i,
-                    size: *sz,
+                    size: pc.size,
                     sha256: r.and_then(|r| r["sha256"].as_str()).unwrap_or("").to_string(),
                     replica_blocks: rb,
+                    ec: pc.ec.clone(),
+                    ec_shard_index: shard_idx,
                 });
             }
             if !ok_all {
@@ -242,6 +313,7 @@ fn post_json(url: &str, token: &str, body: &Value) -> Result<Value> {
 /// block allocation and the final metadata commit.
 pub fn put_direct(master_url: &str, token: &str, local: &Path, vpath: &str) -> Result<Value> {
     use std::io::Read;
+    crate::worker::set_client_token(token);
     let base = master_url.trim_end_matches('/');
     let mut f = std::fs::File::open(local)?;
     let size = f.metadata()?.len();
@@ -257,7 +329,26 @@ pub fn put_direct(master_url: &str, token: &str, local: &Path, vpath: &str) -> R
         whole.update(&buf);
         let csha = hex(&Sha256::digest(&buf));
         let targets = c["targets"].as_array().cloned().unwrap_or_default();
+        let ec_shards: Option<Vec<Vec<u8>>> = if let Some(ec_obj) = c["ec"].as_object() {
+            let k = ec_obj
+                .get("data_shards")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let m = ec_obj
+                .get("parity_shards")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            if k > 0 && m > 0 {
+                let (_, shards) = crate::ec::encode_stripe(&buf, k, m, block_size)?;
+                Some(shards)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let buf_ref = &buf;
+        let shards_ref = ec_shards.as_deref();
         let oks: Vec<String> = std::thread::scope(|s| {
             let hs: Vec<_> = targets
                 .iter()
@@ -268,8 +359,19 @@ pub fn put_direct(master_url: &str, token: &str, local: &Path, vpath: &str) -> R
                             .as_array()
                             .map(|a| a.iter().filter_map(|v| v.as_u64()).collect())
                             .unwrap_or_default();
-                        let ok = crate::worker::remote_write_blocks(ep, &ids, buf_ref, block_size)
-                            .is_ok();
+                        let payload: &[u8] = if let (Some(shards), Some(s_idx)) =
+                            (shards_ref, t["shard_index"].as_u64().map(|v| v as usize))
+                        {
+                            match shards.get(s_idx) {
+                                Some(sh) => sh.as_slice(),
+                                None => return None,
+                            }
+                        } else {
+                            buf_ref
+                        };
+                        let ok =
+                            crate::worker::remote_write_blocks(ep, &ids, payload, block_size)
+                                .is_ok();
                         ok.then(|| t["disk_id"].as_str().unwrap_or("").to_string())
                     })
                 })

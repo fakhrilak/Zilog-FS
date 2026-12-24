@@ -1,10 +1,14 @@
 pub mod config;
+pub mod ec;
 pub mod error;
 pub mod fs;
+pub mod jobs;
 pub mod link;
 pub mod metadata;
 pub mod nfs;
+pub mod policy;
 pub mod s3;
+pub mod tls;
 pub mod worker;
 
 pub use config::{DiskConfig, DiskState, ZilogConfig};

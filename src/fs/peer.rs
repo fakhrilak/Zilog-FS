@@ -260,7 +260,7 @@ pub(crate) fn acquire_cluster_lock(config_path: &Path, readonly: bool) -> Result
     Ok(lock_file)
 }
 
-fn resolve_log_dir(config_path: &Path) -> PathBuf {
+pub fn resolve_log_dir(config_path: &Path) -> PathBuf {
     if let Ok(cfg) = crate::config::ZilogConfig::load(config_path)
         && let Some(dir) = cfg
             .log_dir

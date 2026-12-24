@@ -19,6 +19,9 @@ pub enum ZilogError {
     #[error("Metadata SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
+    #[error("Metadata DB error: {0}")]
+    MetadataDb(String),
+
     #[error("Invalid replication configuration: requested {requested}, minimum allowed is {min}")]
     InvalidReplication { requested: usize, min: usize },
 
@@ -79,4 +82,7 @@ pub enum ZilogError {
 
     #[error("Insufficient disk space: {0}")]
     InsufficientSpace(String),
+
+    #[error("Operation cancelled: {0}")]
+    Cancelled(String),
 }

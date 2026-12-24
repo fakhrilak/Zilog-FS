@@ -1,6 +1,7 @@
 use crate::config::DiskConfig;
-use crate::error::Result;
-use rusqlite::{params, Connection};
+use crate::error::{Result, ZilogError};
+use redb::{Database, ReadableTable, TableDefinition};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -8,6 +9,13 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const META_FILE: &str = "zilog.meta";
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+const REDB_CLUSTER_INFO: TableDefinition<&str, u64> = TableDefinition::new("cluster_info");
+const REDB_FILES: TableDefinition<&str, &[u8]> = TableDefinition::new("files");
+const REDB_DIRS: TableDefinition<&str, &[u8]> = TableDefinition::new("dirs");
+const REDB_ALLOCATORS: TableDefinition<&str, &[u8]> = TableDefinition::new("allocators");
+const REDB_DISK_OFFLINE: TableDefinition<&str, u64> = TableDefinition::new("disk_offline");
 
 /// Compact in-memory run-length encoded list of block IDs (`[(start, len), ...]`).
 /// Reduces 41.6 GiB of 4 KiB block maps from ~22 million `u64`s (~1.3 GiB RAM) to a tiny list of extents.
@@ -100,6 +108,25 @@ impl BlockExtents {
         let mut ids = self.to_ids();
         if idx < ids.len() {
             ids[idx] = new_id;
+            *self = Self::from_ids(&ids);
+        }
+    }
+
+    /// Applies many `(logical_idx, new_block_id)` updates in a single expand/re-encode pass
+    /// instead of O(k * N) repeated `set_at` calls.
+    pub fn set_many(&mut self, updates: &[(usize, u64)]) {
+        if updates.is_empty() {
+            return;
+        }
+        let mut ids = self.to_ids();
+        let mut changed = false;
+        for &(idx, new_id) in updates {
+            if idx < ids.len() && ids[idx] != new_id {
+                ids[idx] = new_id;
+                changed = true;
+            }
+        }
+        if changed {
             *self = Self::from_ids(&ids);
         }
     }
@@ -444,6 +471,11 @@ pub struct FileChunk {
     pub sha256: String,
     #[serde(default)]
     pub replica_blocks: BTreeMap<String, BlockExtents>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ec: Option<crate::ec::EcStripe>,
+    /// Maps `disk_id -> shard_index` (`0..k` data, `k..k+m` parity) when `ec.is_some()`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ec_shard_index: BTreeMap<String, usize>,
 }
 
 /// Metadata record for a single file stored as blocks in zilog-FS.
@@ -550,18 +582,21 @@ impl ClusterMetadata {
     }
 
     /// Loads metadata from the Master's `fsimage` (`<config>.meta`) and replays any `<config>.edits`.
+    /// Auto-migrates seamlessly from legacy JSON and SQLite `zilog-fs.meta` into pure-Rust `redb`.
     pub fn load_for_master(config_path: &Path, active_disks: &[&DiskConfig]) -> Result<Self> {
         let master_path = Self::master_meta_path(config_path);
         let mut meta = if master_path.exists() {
-            let mut first = [0u8; 1];
+            let mut header = [0u8; 16];
             let n = fs::File::open(&master_path)
-                .and_then(|mut f| std::io::Read::read(&mut f, &mut first))
+                .and_then(|mut f| std::io::Read::read(&mut f, &mut header))
                 .unwrap_or(0);
-            if n == 0 || first[0] == b'{' {
+            if n == 0 || header[0] == b'{' {
                 let bytes = fs::read(&master_path)?;
                 Self::decode_bytes(&bytes)?
-            } else {
+            } else if n == 16 && &header == SQLITE_MAGIC {
                 Self::load_sqlite_file(&master_path)?
+            } else {
+                Self::load_redb_file(&master_path)?
             }
         } else {
             Self::load_from_disks(active_disks)?
@@ -627,11 +662,20 @@ impl ClusterMetadata {
             let mut apply = |disk_id: &String, blocks: &BlockExtents| {
                 let alloc = allocators.entry(disk_id.clone()).or_default();
                 let set = sets.entry(disk_id.clone()).or_default();
-                for b in blocks.iter() {
-                    if b + 1 > alloc.next_block {
-                        alloc.next_block = b + 1;
+                let set_empty = set.is_empty();
+                for &(start, len) in &blocks.runs {
+                    if len == 0 {
+                        continue;
                     }
-                    set.remove(&b);
+                    let end = start.saturating_add(len);
+                    if end > alloc.next_block {
+                        alloc.next_block = end;
+                    }
+                    if !set_empty {
+                        for b in start..end {
+                            set.remove(&b);
+                        }
+                    }
                 }
             };
             for (disk_id, blocks) in &entry.replica_blocks {
@@ -885,8 +929,10 @@ impl ClusterMetadata {
         if bytes.first().copied() == Some(b'{') {
             return Ok(serde_json::from_slice(bytes)?);
         }
+        let is_sqlite = bytes.len() >= 16 && &bytes[..16] == SQLITE_MAGIC;
+        let ext = if is_sqlite { "db" } else { "redb" };
         let tmp = std::env::temp_dir().join(format!(
-            "zilog_meta_read_{}_{}.db",
+            "zilog_meta_read_{}_{}.{ext}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -894,9 +940,131 @@ impl ClusterMetadata {
                 .unwrap_or(0)
         ));
         fs::write(&tmp, bytes)?;
-        let res = Self::load_sqlite_file(&tmp);
+        let res = if is_sqlite {
+            Self::load_sqlite_file(&tmp)
+        } else {
+            Self::load_redb_file(&tmp)
+        };
         let _ = fs::remove_file(&tmp);
         res
+    }
+
+    fn load_redb_file(path: &Path) -> Result<Self> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut wait_ms = 5u64;
+        let db = loop {
+            match Database::open(path) {
+                Ok(db) => break db,
+                Err(redb::DatabaseError::DatabaseAlreadyOpen)
+                    if std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                    wait_ms = (wait_ms * 2).min(100);
+                }
+                Err(e) => {
+                    return Err(ZilogError::MetadataDb(format!("redb open: {e}")));
+                }
+            }
+        };
+        let read_txn = db
+            .begin_read()
+            .map_err(|e| ZilogError::MetadataDb(format!("redb begin_read: {e}")))?;
+
+        let version = match read_txn.open_table(REDB_CLUSTER_INFO) {
+            Ok(table) => table
+                .get("version")
+                .map_err(|e| ZilogError::MetadataDb(format!("redb get version: {e}")))?
+                .map(|v| v.value())
+                .unwrap_or(0),
+            Err(redb::TableError::TableDoesNotExist(_)) => 0,
+            Err(e) => return Err(ZilogError::MetadataDb(format!("redb open cluster_info: {e}"))),
+        };
+
+        let mut files = BTreeMap::new();
+        match read_txn.open_table(REDB_FILES) {
+            Ok(table) => {
+                for item in table
+                    .iter()
+                    .map_err(|e| ZilogError::MetadataDb(format!("redb iter files: {e}")))?
+                {
+                    let (k, v) =
+                        item.map_err(|e| ZilogError::MetadataDb(format!("redb read file row: {e}")))?;
+                    let entry: FileEntry = rmp_serde::from_slice(v.value()).map_err(|e| {
+                        ZilogError::MetadataDb(format!("rmp decode file '{}': {e}", k.value()))
+                    })?;
+                    files.insert(k.value().to_string(), entry);
+                }
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(e) => return Err(ZilogError::MetadataDb(format!("redb open files: {e}"))),
+        }
+
+        let mut dirs = BTreeMap::new();
+        match read_txn.open_table(REDB_DIRS) {
+            Ok(table) => {
+                for item in table
+                    .iter()
+                    .map_err(|e| ZilogError::MetadataDb(format!("redb iter dirs: {e}")))?
+                {
+                    let (k, v) =
+                        item.map_err(|e| ZilogError::MetadataDb(format!("redb read dir row: {e}")))?;
+                    let entry: DirEntry = rmp_serde::from_slice(v.value()).map_err(|e| {
+                        ZilogError::MetadataDb(format!("rmp decode dir '{}': {e}", k.value()))
+                    })?;
+                    dirs.insert(k.value().to_string(), entry);
+                }
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(e) => return Err(ZilogError::MetadataDb(format!("redb open dirs: {e}"))),
+        }
+
+        let mut allocators = BTreeMap::new();
+        match read_txn.open_table(REDB_ALLOCATORS) {
+            Ok(table) => {
+                for item in table
+                    .iter()
+                    .map_err(|e| ZilogError::MetadataDb(format!("redb iter allocators: {e}")))?
+                {
+                    let (k, v) = item
+                        .map_err(|e| ZilogError::MetadataDb(format!("redb read alloc row: {e}")))?;
+                    let alloc: DiskAllocator = rmp_serde::from_slice(v.value()).map_err(|e| {
+                        ZilogError::MetadataDb(format!("rmp decode allocator '{}': {e}", k.value()))
+                    })?;
+                    allocators.insert(k.value().to_string(), alloc);
+                }
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(e) => return Err(ZilogError::MetadataDb(format!("redb open allocators: {e}"))),
+        }
+
+        let mut disk_offline_since = BTreeMap::new();
+        match read_txn.open_table(REDB_DISK_OFFLINE) {
+            Ok(table) => {
+                for item in table
+                    .iter()
+                    .map_err(|e| ZilogError::MetadataDb(format!("redb iter disk_offline: {e}")))?
+                {
+                    let (k, v) = item.map_err(|e| {
+                        ZilogError::MetadataDb(format!("redb read disk_offline row: {e}"))
+                    })?;
+                    disk_offline_since.insert(k.value().to_string(), v.value());
+                }
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(e) => {
+                return Err(ZilogError::MetadataDb(format!(
+                    "redb open disk_offline: {e}"
+                )));
+            }
+        }
+
+        Ok(Self {
+            version,
+            files,
+            dirs,
+            allocators,
+            disk_offline_since,
+        })
     }
 
     fn load_sqlite_file(path: &Path) -> Result<Self> {
@@ -1021,9 +1189,14 @@ impl ClusterMetadata {
         })
     }
 
+    /// Encodes metadata as a compact pure-Rust `redb` database with MessagePack (`rmp_serde`) values.
     pub fn encode_sqlite_bytes(&self) -> Result<Vec<u8>> {
+        self.encode_redb_bytes()
+    }
+
+    pub fn encode_redb_bytes(&self) -> Result<Vec<u8>> {
         let tmp = std::env::temp_dir().join(format!(
-            "zilog_meta_write_{}_{}.db",
+            "zilog_meta_write_{}_{}.redb",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1033,90 +1206,67 @@ impl ClusterMetadata {
         let _ = fs::remove_file(&tmp);
 
         {
-            let mut conn = Connection::open(&tmp)?;
-            conn.execute_batch(
-                "PRAGMA journal_mode = DELETE;
-                 PRAGMA synchronous = NORMAL;
-                 CREATE TABLE cluster_info (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL);
-                 CREATE TABLE files (
-                     virtual_path TEXT PRIMARY KEY,
-                     size INTEGER NOT NULL,
-                     sha256 TEXT NOT NULL,
-                     version INTEGER NOT NULL,
-                     uid INTEGER NOT NULL,
-                     gid INTEGER NOT NULL,
-                     mode INTEGER NOT NULL,
-                     replica_blocks_json TEXT NOT NULL,
-                     chunks_json TEXT NOT NULL
-                 );
-                 CREATE TABLE dirs (
-                     virtual_path TEXT PRIMARY KEY,
-                     uid INTEGER NOT NULL,
-                     gid INTEGER NOT NULL,
-                     mode INTEGER NOT NULL
-                 );
-                 CREATE TABLE allocators (
-                     disk_id TEXT PRIMARY KEY,
-                     next_block INTEGER NOT NULL,
-                     free_blocks_json TEXT NOT NULL
-                 );
-                 CREATE TABLE disk_offline (
-                     disk_id TEXT PRIMARY KEY,
-                     offline_since INTEGER NOT NULL
-                 );",
-            )?;
-
-            let tx = conn.transaction()?;
-            tx.execute(
-                "INSERT INTO cluster_info (id, version) VALUES (1, ?1)",
-                params![self.version as i64],
-            )?;
+            let db = Database::create(&tmp)
+                .map_err(|e| ZilogError::MetadataDb(format!("redb create: {e}")))?;
+            let write_txn = db
+                .begin_write()
+                .map_err(|e| ZilogError::MetadataDb(format!("redb begin_write: {e}")))?;
             {
-                let mut stmt = tx.prepare(
-                    "INSERT INTO files (virtual_path, size, sha256, version, uid, gid, mode, replica_blocks_json, chunks_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                )?;
+                let mut t = write_txn
+                    .open_table(REDB_CLUSTER_INFO)
+                    .map_err(|e| ZilogError::MetadataDb(format!("redb cluster_info: {e}")))?;
+                t.insert("version", self.version)
+                    .map_err(|e| ZilogError::MetadataDb(format!("redb insert version: {e}")))?;
+            }
+            {
+                let mut t = write_txn
+                    .open_table(REDB_FILES)
+                    .map_err(|e| ZilogError::MetadataDb(format!("redb files: {e}")))?;
                 for f in self.files.values() {
-                    let rep_json = serde_json::to_string(&f.replica_blocks)?;
-                    let chunks_json = serde_json::to_string(&f.chunks)?;
-                    stmt.execute(params![
-                        f.virtual_path,
-                        f.size as i64,
-                        f.sha256,
-                        f.version as i64,
-                        f.uid,
-                        f.gid,
-                        f.mode,
-                        rep_json,
-                        chunks_json,
-                    ])?;
+                    let encoded = rmp_serde::to_vec(f).map_err(|e| {
+                        ZilogError::MetadataDb(format!("rmp encode file '{}': {e}", f.virtual_path))
+                    })?;
+                    t.insert(f.virtual_path.as_str(), encoded.as_slice())
+                        .map_err(|e| ZilogError::MetadataDb(format!("redb insert file: {e}")))?;
                 }
             }
             {
-                let mut stmt = tx.prepare(
-                    "INSERT INTO dirs (virtual_path, uid, gid, mode) VALUES (?1, ?2, ?3, ?4)",
-                )?;
+                let mut t = write_txn
+                    .open_table(REDB_DIRS)
+                    .map_err(|e| ZilogError::MetadataDb(format!("redb dirs: {e}")))?;
                 for d in self.dirs.values() {
-                    stmt.execute(params![d.virtual_path, d.uid, d.gid, d.mode])?;
+                    let encoded = rmp_serde::to_vec(d).map_err(|e| {
+                        ZilogError::MetadataDb(format!("rmp encode dir '{}': {e}", d.virtual_path))
+                    })?;
+                    t.insert(d.virtual_path.as_str(), encoded.as_slice())
+                        .map_err(|e| ZilogError::MetadataDb(format!("redb insert dir: {e}")))?;
                 }
             }
             {
-                let mut stmt = tx.prepare(
-                    "INSERT INTO allocators (disk_id, next_block, free_blocks_json) VALUES (?1, ?2, ?3)",
-                )?;
+                let mut t = write_txn
+                    .open_table(REDB_ALLOCATORS)
+                    .map_err(|e| ZilogError::MetadataDb(format!("redb allocators: {e}")))?;
                 for (disk_id, alloc) in &self.allocators {
-                    let free_json = extent_serde::serialize_vec_json(&alloc.free_blocks)?;
-                    stmt.execute(params![disk_id, alloc.next_block as i64, free_json])?;
+                    let encoded = rmp_serde::to_vec(alloc).map_err(|e| {
+                        ZilogError::MetadataDb(format!("rmp encode allocator '{disk_id}': {e}"))
+                    })?;
+                    t.insert(disk_id.as_str(), encoded.as_slice())
+                        .map_err(|e| ZilogError::MetadataDb(format!("redb insert allocator: {e}")))?;
                 }
             }
             {
-                let mut stmt = tx.prepare(
-                    "INSERT INTO disk_offline (disk_id, offline_since) VALUES (?1, ?2)",
-                )?;
+                let mut t = write_txn
+                    .open_table(REDB_DISK_OFFLINE)
+                    .map_err(|e| ZilogError::MetadataDb(format!("redb disk_offline: {e}")))?;
                 for (disk_id, &since) in &self.disk_offline_since {
-                    stmt.execute(params![disk_id, since as i64])?;
+                    t.insert(disk_id.as_str(), since).map_err(|e| {
+                        ZilogError::MetadataDb(format!("redb insert disk_offline: {e}"))
+                    })?;
                 }
             }
-            tx.commit()?;
+            write_txn
+                .commit()
+                .map_err(|e| ZilogError::MetadataDb(format!("redb commit: {e}")))?;
         }
 
         let bytes = fs::read(&tmp)?;

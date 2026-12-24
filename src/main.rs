@@ -27,6 +27,126 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum JobCommands {
+    /// List recent background jobs
+    #[command(visible_alias = "ls")]
+    List,
+    /// Show status and recent log lines for a job
+    Status {
+        id: String,
+        #[arg(short = 'n', long, default_value_t = 20)]
+        lines: usize,
+    },
+    /// Show recent log output for a job
+    Logs {
+        id: String,
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: usize,
+    },
+    /// Gracefully cancel a running job (sends SIGINT)
+    Cancel { id: String },
+}
+
+#[derive(Subcommand)]
+enum TlsCommands {
+    /// Show configured tls_cert / tls_key paths and SHA-256 fingerprint
+    Status,
+    /// Generate a self-signed certificate and save tls_cert/tls_key to config
+    Init {
+        /// Certificate output path (PEM)
+        #[arg(long, default_value = zilog_fs::tls::DEFAULT_TLS_CERT)]
+        cert: PathBuf,
+        /// Private key output path (PEM)
+        #[arg(long, default_value = zilog_fs::tls::DEFAULT_TLS_KEY)]
+        key: PathBuf,
+        /// Common Name (CN)
+        #[arg(long, default_value = "zilog-fs")]
+        cn: String,
+        /// Subject Alternative Names (e.g. DNS:localhost,IP:127.0.0.1)
+        #[arg(long, default_value = "DNS:localhost,IP:127.0.0.1")]
+        san: String,
+        /// Validity period in days
+        #[arg(long, default_value_t = 365)]
+        days: u32,
+        /// Also distribute generated cert/key to all active workers
+        #[arg(long)]
+        distribute: bool,
+    },
+    /// Rotate (regenerate) the self-signed certificate and auto-distribute to all active workers
+    Rotate {
+        /// Common Name (CN)
+        #[arg(long, default_value = "zilog-fs")]
+        cn: String,
+        /// Subject Alternative Names (e.g. DNS:localhost,IP:127.0.0.1)
+        #[arg(long, default_value = "DNS:localhost,IP:127.0.0.1")]
+        san: String,
+        /// Validity period in days
+        #[arg(long, default_value_t = 365)]
+        days: u32,
+        /// Skip auto-distributing to workers after rotation
+        #[arg(long)]
+        no_distribute: bool,
+    },
+    /// Push current master tls_cert/tls_key to all active workers
+    Distribute,
+}
+
+#[derive(Subcommand)]
+enum PolicyCommands {
+    /// List all Ranger-style policies
+    List,
+    /// Add a path policy rule (allow/deny read, write, execute)
+    Add {
+        /// Policy name
+        #[arg(long)]
+        name: String,
+        /// Virtual path prefix (e.g. /finance, /app/bin, /)
+        #[arg(long)]
+        path: String,
+        /// Permissions (e.g. read,write,execute or r,w,x or rx or all)
+        #[arg(long)]
+        perms: String,
+        /// Comma-separated usernames, UIDs, or "*"
+        #[arg(long, default_value = "")]
+        users: String,
+        /// Comma-separated group names, GIDs, or "*"
+        #[arg(long, default_value = "")]
+        groups: String,
+        /// Policy effect: allow or deny (deny always overrides allow)
+        #[arg(long, default_value = "allow")]
+        effect: String,
+    },
+    /// Remove a policy by ID (e.g. p-1) or name
+    Rm { id_or_name: String },
+    /// Evaluate whether a user/group has permission on a path
+    Check {
+        #[arg(long)]
+        user: String,
+        #[arg(long, default_value = "")]
+        groups: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        perm: String,
+    },
+    /// Add or update a policy user (optionally generating S3 access/secret keys)
+    UserAdd {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        uid: Option<u32>,
+        #[arg(long, default_value = "")]
+        groups: String,
+        #[arg(long)]
+        gen_s3_key: bool,
+    },
+    /// List all policy users
+    UserList,
+    /// Remove a policy user
+    UserRm { name: String },
+}
+
+#[derive(Subcommand)]
 enum LinkCommands {
     /// Add a one-way async replication link to another zilog-FS cluster
     Add {
@@ -125,6 +245,12 @@ enum Commands {
     /// Change file permissions in octal (e.g. '0644', '755')
     Chmod { mode: String, virtual_path: String },
 
+    /// Manage Apache Ranger-style path policies and per-user S3 keys (policies.toml)
+    Policy {
+        #[command(subcommand)]
+        action: PolicyCommands,
+    },
+
     /// List files in zilog-FS (use -l/--long for details, -D/--disk-desc for replica disks, -H for human sizes)
     Ls {
         #[arg(default_value = "/")]
@@ -217,10 +343,24 @@ enum Commands {
     Df,
 
     /// Decommission a disk safely (keeps cluster alive as long as active >= min_replication)
-    Decom { disk: String },
+    Decom {
+        disk: String,
+        /// Run in foreground and wait until finished
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, hide = true)]
+        job_id: Option<String>,
+    },
 
     /// Decommission all active disks on a host (by IP or hostname, e.g. '192.168.100.22' or 'dev-2')
-    DecomHost { host: String },
+    DecomHost {
+        host: String,
+        /// Run in foreground and wait until finished
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, hide = true)]
+        job_id: Option<String>,
+    },
 
     /// Permanently remove a decommissioned host's disks (and peer entry) from cluster config
     #[command(visible_alias = "delete-host")]
@@ -236,10 +376,22 @@ enum Commands {
         disk_id: String,
         #[arg(short, long)]
         path: Option<PathBuf>,
+        /// Run in foreground and wait until finished
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, hide = true)]
+        job_id: Option<String>,
     },
 
     /// Recommission all decommissioned disks on a host (by IP or hostname) and auto-sync replicas
-    RecomHost { host: String },
+    RecomHost {
+        host: String,
+        /// Run in foreground and wait until finished
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, hide = true)]
+        job_id: Option<String>,
+    },
 
     /// Manually trigger replica synchronization across all active disks (or show sync log with --status)
     Sync {
@@ -249,12 +401,23 @@ enum Commands {
         /// Number of recent log lines to display with --status
         #[arg(short = 'n', long, default_value_t = 30)]
         lines: usize,
+        /// List unrecoverable files with 0 surviving replicas (combine with --include-corrupt)
+        #[arg(long = "list-lost")]
+        list_lost: bool,
         /// Remove metadata entries for unrecoverable files with 0 surviving replicas
         #[arg(long = "prune-lost")]
         prune_lost: bool,
+        /// Also verify SHA-256 on under-replicated files to include corrupt 0-healthy entries
+        #[arg(long = "include-corrupt")]
+        include_corrupt: bool,
         /// Fast sync: only check & repair files that are currently under-replicated
         #[arg(long)]
         fast: bool,
+        /// Run in foreground and wait until finished
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, hide = true)]
+        job_id: Option<String>,
     },
 
     /// Show recent sync/rebalance log entries
@@ -265,7 +428,25 @@ enum Commands {
     },
 
     /// Rebalance replicas evenly across active disks and compact zilog.blk holes
-    Rebalance,
+    Rebalance {
+        /// Run in foreground and wait until finished
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, hide = true)]
+        job_id: Option<String>,
+    },
+
+    /// Inspect or cancel background jobs (rebalance, sync, decom, recom)
+    Job {
+        #[command(subcommand)]
+        action: JobCommands,
+    },
+
+    /// Manage S3/cluster TLS certificates (status, init, rotate, distribute)
+    Tls {
+        #[command(subcommand)]
+        action: TlsCommands,
+    },
 
     /// Show or generate the cluster join token for workers
     Token,
@@ -479,7 +660,6 @@ fn run(cli: Cli) -> Result<()> {
             local_path,
             virtual_path,
         } => {
-            let mut zfs = ZilogFs::open(&cli.config)?;
             let target_vpath = if virtual_path == "/" || virtual_path.ends_with('/') {
                 let fname = local_path
                     .file_name()
@@ -491,6 +671,24 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 virtual_path
             };
+            // When running against the live cluster config, route CLI `put` through the master's
+            // single authoritative allocator (`put_direct`) so separate CLI processes can never
+            // collide on in-flight NFS/S3 block allocations and avoid reloading metadata per call.
+            if let Some((master_url, token)) = try_live_master_endpoint(&cli.config) {
+                match zilog_fs::fs::direct::put_direct(&master_url, &token, &local_path, &target_vpath) {
+                    Ok(v) => {
+                        let p = v["path"].as_str().unwrap_or(&target_vpath);
+                        let sz = v["size"].as_u64().unwrap_or(0);
+                        let ver = v["version"].as_u64().unwrap_or(1);
+                        println!("Stored '{p}' ({sz} bytes, v{ver}, via master)");
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        eprintln!("Warning: master put-direct failed ({e}), falling back to local write");
+                    }
+                }
+            }
+            let mut zfs = ZilogFs::open(&cli.config)?;
             let entry = zfs.put_file(&target_vpath, &local_path)?;
             println!(
                 "Stored '{}' ({} bytes, v{}, replicas={:?})",
@@ -603,19 +801,153 @@ fn run(cli: Cli) -> Result<()> {
             };
             println!("Changed mode of '{}' to {:04o}", display_path, entry.mode);
         }
+        Commands::Policy { action } => {
+            use zilog_fs::policy::{Caller, Effect, Perm, PolicyDecision, PolicyStore};
+            let split_csv = |s: &str| -> Vec<String> {
+                s.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            };
+            match action {
+                PolicyCommands::List => {
+                    let store = PolicyStore::load(&cli.config)?;
+                    if store.policies.is_empty() {
+                        println!("No policies configured ({}).", PolicyStore::policy_path(&cli.config).display());
+                    } else {
+                        println!("{:<6} {:<18} {:<7} {:<24} {:<18} {:<18} {}", "ID", "Name", "Effect", "Path", "Users", "Groups", "Perms");
+                        for p in &store.policies {
+                            let eff = match p.effect { Effect::Allow => "allow", Effect::Deny => "deny" };
+                            let path_disp = if p.path.is_empty() { "/" } else { &p.path };
+                            let perms: Vec<&str> = p.perms.iter().map(|x| x.as_str()).collect();
+                            let users_disp = if p.users.is_empty() { "-".to_string() } else { p.users.join(",") };
+                            let groups_disp = if p.groups.is_empty() { "-".to_string() } else { p.groups.join(",") };
+                            println!(
+                                "{:<6} {:<18} {:<7} {:<24} {:<18} {:<18} {}",
+                                p.id,
+                                p.name,
+                                eff,
+                                path_disp,
+                                users_disp,
+                                groups_disp,
+                                perms.join(",")
+                            );
+                        }
+                    }
+                }
+                PolicyCommands::Add {
+                    name,
+                    path,
+                    perms,
+                    users,
+                    groups,
+                    effect,
+                } => {
+                    let mut store = PolicyStore::load(&cli.config)?;
+                    let parsed_perms = Perm::parse_list(&perms)?;
+                    let parsed_effect = Effect::parse(&effect)?;
+                    let user_list = split_csv(&users);
+                    let group_list = split_csv(&groups);
+                    if user_list.is_empty() && group_list.is_empty() {
+                        return Err(zilog_fs::ZilogError::InvalidPath(
+                            "Policy must specify at least one --users or --groups entry".into(),
+                        ));
+                    }
+                    let rule = store.add_rule(name, path, parsed_effect, user_list, group_list, parsed_perms);
+                    store.save(&cli.config)?;
+                    let path_disp = if rule.path.is_empty() { "/" } else { &rule.path };
+                    println!("Added policy {} ('{}') path={}", rule.id, rule.name, path_disp);
+                }
+                PolicyCommands::Rm { id_or_name } => {
+                    let mut store = PolicyStore::load(&cli.config)?;
+                    let removed = store.remove_rule(&id_or_name).ok_or_else(|| {
+                        zilog_fs::ZilogError::FileNotFound(format!("Policy '{id_or_name}'"))
+                    })?;
+                    store.save(&cli.config)?;
+                    println!("Removed policy {} ('{}')", removed.id, removed.name);
+                }
+                PolicyCommands::Check {
+                    user,
+                    groups,
+                    path,
+                    perm,
+                } => {
+                    let store = PolicyStore::load(&cli.config)?;
+                    let parsed_perms = Perm::parse_list(&perm)?;
+                    let group_list = split_csv(&groups);
+                    let uid = user.parse::<u32>().ok();
+                    let caller = Caller {
+                        user: Some(&user),
+                        uid,
+                        groups: &group_list,
+                    };
+                    for p in parsed_perms {
+                        let decision = store.evaluate(&caller, &path, p);
+                        let label = match decision {
+                            PolicyDecision::Allow => "ALLOW",
+                            PolicyDecision::Deny => "DENY",
+                            PolicyDecision::NoPolicy => "NO_POLICY (fallback to POSIX)",
+                        };
+                        println!("{} {} {} -> {}", user, p.as_str(), path, label);
+                    }
+                }
+                PolicyCommands::UserAdd {
+                    name,
+                    uid,
+                    groups,
+                    gen_s3_key,
+                } => {
+                    let mut store = PolicyStore::load(&cli.config)?;
+                    let user = store.upsert_user(name, uid, split_csv(&groups), gen_s3_key);
+                    store.save(&cli.config)?;
+                    println!("Saved policy user '{}'", user.name);
+                    if let (Some(ak), Some(sk)) = (user.s3_access_key, user.s3_secret_key) {
+                        println!("  s3_access_key = {ak}");
+                        println!("  s3_secret_key = {sk}");
+                    }
+                }
+                PolicyCommands::UserList => {
+                    let store = PolicyStore::load(&cli.config)?;
+                    if store.users.is_empty() {
+                        println!("No policy users configured.");
+                    } else {
+                        println!("{:<18} {:<8} {:<24} {}", "Name", "UID", "Groups", "S3 Access Key");
+                        for u in &store.users {
+                            let groups_disp = if u.groups.is_empty() { "-".to_string() } else { u.groups.join(",") };
+                            println!(
+                                "{:<18} {:<8} {:<24} {}",
+                                u.name,
+                                u.uid.map(|x| x.to_string()).unwrap_or_else(|| "-".into()),
+                                groups_disp,
+                                u.s3_access_key.as_deref().unwrap_or("-")
+                            );
+                        }
+                    }
+                }
+                PolicyCommands::UserRm { name } => {
+                    let mut store = PolicyStore::load(&cli.config)?;
+                    store.remove_user(&name).ok_or_else(|| {
+                        zilog_fs::ZilogError::FileNotFound(format!("Policy user '{name}'"))
+                    })?;
+                    store.save(&cli.config)?;
+                    println!("Removed policy user '{name}'");
+                }
+            }
+        }
         Commands::Ls {
             path,
             long,
             disk_desc,
             human,
         } => {
-            if !cli.config.exists()
-                && let Some(text) = try_remote_master_get(&format!(
+            if (!cli.config.exists() || cli.config == std::path::Path::new("/etc/zilog-fs/zilog-fs.toml"))
+                && !human
+                && let Ok(Some(text)) = try_remote_master_get(&format!(
                     "/cluster/ls?path={}&long={}&desc={}",
                     path,
                     if long || disk_desc { 1 } else { 0 },
                     if disk_desc { 1 } else { 0 }
-                ))?
+                ))
             {
                 print!("{text}");
                 return Ok(());
@@ -688,14 +1020,13 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Commands::Status { disk_usage } => {
-            if !cli.config.exists()
-                && let Some(text) = try_remote_master_get(
-                    if disk_usage {
-                        "/cluster/status?df=1"
-                    } else {
-                        "/cluster/status?df=0"
-                    },
-                )?
+            let q = if disk_usage {
+                "/cluster/status?df=1"
+            } else {
+                "/cluster/status?df=0"
+            };
+            if (!cli.config.exists() || cli.config == std::path::Path::new("/etc/zilog-fs/zilog-fs.toml"))
+                && let Ok(Some(text)) = try_remote_master_get(q)
             {
                 print!("{text}");
                 return Ok(());
@@ -773,8 +1104,8 @@ fn run(cli: Cli) -> Result<()> {
             }
         },
         Commands::Df => {
-            if !cli.config.exists()
-                && let Some(text) = try_remote_master_get("/cluster/df")?
+            if (!cli.config.exists() || cli.config == std::path::Path::new("/etc/zilog-fs/zilog-fs.toml"))
+                && let Ok(Some(text)) = try_remote_master_get("/cluster/df")
             {
                 print!("{text}");
                 return Ok(());
@@ -782,23 +1113,75 @@ fn run(cli: Cli) -> Result<()> {
             let zfs = ZilogFs::open_readonly(&cli.config)?;
             print!("{}", format_disk_usage_table(&zfs.disk_usage()));
         }
-        Commands::Decom { disk } => {
+        Commands::Decom { disk, wait, job_id } => {
             require_active_master(&cli.config)?;
-            let mut zfs = ZilogFs::open(&cli.config)?;
-            let report = zfs.decom(&disk)?;
-            println!(
-                "Decommissioned disk '{}' (migrated {} replica(s), active_disks_remaining={})",
-                report.disk_id, report.files_migrated, report.active_disks_remaining
-            );
+            if !wait && job_id.is_none() {
+                let rec = zilog_fs::jobs::spawn_detached_job(
+                    &cli.config,
+                    "decom",
+                    "decom",
+                    &["decom".to_string(), disk],
+                )?;
+                zilog_fs::jobs::print_started(&rec);
+            } else {
+                let res = (|| -> Result<String> {
+                    let mut zfs = ZilogFs::open(&cli.config)?;
+                    let report = zfs.decom(&disk)?;
+                    Ok(format!(
+                        "Decommissioned disk '{}' (migrated {} replica(s), active_disks_remaining={})",
+                        report.disk_id, report.files_migrated, report.active_disks_remaining
+                    ))
+                })();
+                match res {
+                    Ok(msg) => {
+                        if let Some(id) = &job_id {
+                            zilog_fs::jobs::mark_completed(&cli.config, id, msg.clone());
+                        }
+                        println!("{msg}");
+                    }
+                    Err(e) => {
+                        if let Some(id) = &job_id {
+                            zilog_fs::jobs::mark_failed(&cli.config, id, e.to_string());
+                        }
+                        return Err(e);
+                    }
+                }
+            }
         }
-        Commands::DecomHost { host } => {
+        Commands::DecomHost { host, wait, job_id } => {
             require_active_master(&cli.config)?;
-            let mut zfs = ZilogFs::open(&cli.config)?;
-            let report = zfs.decom_host(&host)?;
-            println!(
-                "Decommissioned host '{}' (migrated {} replica(s), active_disks_remaining={})",
-                report.disk_id, report.files_migrated, report.active_disks_remaining
-            );
+            if !wait && job_id.is_none() {
+                let rec = zilog_fs::jobs::spawn_detached_job(
+                    &cli.config,
+                    "decom-host",
+                    "decom",
+                    &["decom-host".to_string(), host],
+                )?;
+                zilog_fs::jobs::print_started(&rec);
+            } else {
+                let res = (|| -> Result<String> {
+                    let mut zfs = ZilogFs::open(&cli.config)?;
+                    let report = zfs.decom_host(&host)?;
+                    Ok(format!(
+                        "Decommissioned host '{}' (migrated {} replica(s), active_disks_remaining={})",
+                        report.disk_id, report.files_migrated, report.active_disks_remaining
+                    ))
+                })();
+                match res {
+                    Ok(msg) => {
+                        if let Some(id) = &job_id {
+                            zilog_fs::jobs::mark_completed(&cli.config, id, msg.clone());
+                        }
+                        println!("{msg}");
+                    }
+                    Err(e) => {
+                        if let Some(id) = &job_id {
+                            zilog_fs::jobs::mark_failed(&cli.config, id, e.to_string());
+                        }
+                        return Err(e);
+                    }
+                }
+            }
         }
         Commands::RmHost { host, force } => {
             require_active_master(&cli.config)?;
@@ -809,81 +1192,277 @@ fn run(cli: Cli) -> Result<()> {
                 host, removed
             );
         }
-        Commands::Recom { disk_id, path } => {
+        Commands::Recom {
+            disk_id,
+            path,
+            wait,
+            job_id,
+        } => {
             require_active_master(&cli.config)?;
-            let mut zfs = ZilogFs::open(&cli.config)?;
-            let report = zfs.recom(&disk_id, path)?;
-            println!(
-                "Recommissioned disk '{}' and auto-synced (files_checked={}, replicas_created={}, bytes_synced={}, under_replicated_remaining={})",
-                disk_id,
-                report.files_checked,
-                report.replicas_created,
-                report.bytes_synced,
-                report.under_replicated_remaining
-            );
+            if !wait && job_id.is_none() {
+                let mut args = vec!["recom".to_string(), disk_id];
+                if let Some(p) = path {
+                    args.push("--path".to_string());
+                    args.push(p.to_string_lossy().to_string());
+                }
+                let rec =
+                    zilog_fs::jobs::spawn_detached_job(&cli.config, "recom", "recom", &args)?;
+                zilog_fs::jobs::print_started(&rec);
+            } else {
+                let res = (|| -> Result<String> {
+                    let mut zfs = ZilogFs::open(&cli.config)?;
+                    let report = zfs.recom(&disk_id, path)?;
+                    Ok(format!(
+                        "Recommissioned disk '{}' and auto-synced (files_checked={}, replicas_created={}, bytes_synced={}, under_replicated_remaining={})",
+                        disk_id,
+                        report.files_checked,
+                        report.replicas_created,
+                        report.bytes_synced,
+                        report.under_replicated_remaining
+                    ))
+                })();
+                match res {
+                    Ok(msg) => {
+                        if let Some(id) = &job_id {
+                            zilog_fs::jobs::mark_completed(&cli.config, id, msg.clone());
+                        }
+                        println!("{msg}");
+                    }
+                    Err(e) => {
+                        if let Some(id) = &job_id {
+                            zilog_fs::jobs::mark_failed(&cli.config, id, e.to_string());
+                        }
+                        return Err(e);
+                    }
+                }
+            }
         }
-        Commands::RecomHost { host } => {
+        Commands::RecomHost { host, wait, job_id } => {
             require_active_master(&cli.config)?;
-            let mut zfs = ZilogFs::open(&cli.config)?;
-            let report = zfs.recom_host(&host)?;
-            println!(
-                "Recommissioned host '{}' and auto-synced (files_checked={}, replicas_created={}, bytes_synced={}, under_replicated_remaining={})",
-                host,
-                report.files_checked,
-                report.replicas_created,
-                report.bytes_synced,
-                report.under_replicated_remaining
-            );
+            if !wait && job_id.is_none() {
+                let rec = zilog_fs::jobs::spawn_detached_job(
+                    &cli.config,
+                    "recom-host",
+                    "recom",
+                    &["recom-host".to_string(), host],
+                )?;
+                zilog_fs::jobs::print_started(&rec);
+            } else {
+                let res = (|| -> Result<String> {
+                    let mut zfs = ZilogFs::open(&cli.config)?;
+                    let report = zfs.recom_host(&host)?;
+                    Ok(format!(
+                        "Recommissioned host '{}' and auto-synced (files_checked={}, replicas_created={}, bytes_synced={}, under_replicated_remaining={})",
+                        host,
+                        report.files_checked,
+                        report.replicas_created,
+                        report.bytes_synced,
+                        report.under_replicated_remaining
+                    ))
+                })();
+                match res {
+                    Ok(msg) => {
+                        if let Some(id) = &job_id {
+                            zilog_fs::jobs::mark_completed(&cli.config, id, msg.clone());
+                        }
+                        println!("{msg}");
+                    }
+                    Err(e) => {
+                        if let Some(id) = &job_id {
+                            zilog_fs::jobs::mark_failed(&cli.config, id, e.to_string());
+                        }
+                        return Err(e);
+                    }
+                }
+            }
         }
         Commands::Sync {
             status,
             lines,
+            list_lost,
             prune_lost,
+            include_corrupt,
             fast,
+            wait,
+            job_id,
         } => {
             if status {
                 print_sync_log(&cli.config, lines)?;
+            } else if list_lost {
+                let zfs = ZilogFs::open_readonly(&cli.config)?;
+                let lost = zfs.find_lost_files(include_corrupt);
+                let mut total_bytes = 0u64;
+                for (path, size, reason) in &lost {
+                    total_bytes += *size;
+                    println!("[{reason}] {path} ({})", zilog_fs::fs::format_bytes(*size));
+                }
+                println!(
+                    "Found {} unrecoverable file(s) ({})",
+                    lost.len(),
+                    zilog_fs::fs::format_bytes(total_bytes)
+                );
             } else if prune_lost {
                 require_active_master(&cli.config)?;
                 let mut zfs = ZilogFs::open(&cli.config)?;
-                let (count, bytes) = zfs.prune_lost_files()?;
+                let (count, bytes) = zfs.prune_lost_files(include_corrupt)?;
                 println!(
-                    "Pruned {} unrecoverable 0-replica file(s) ({} B / {})",
+                    "Pruned {} unrecoverable file(s) ({} B / {})",
                     count,
                     bytes,
                     zilog_fs::fs::format_bytes(bytes)
                 );
+            } else if !wait && job_id.is_none() {
+                require_active_master(&cli.config)?;
+                let mut args = vec!["sync".to_string()];
+                if fast {
+                    args.push("--fast".to_string());
+                }
+                let rec =
+                    zilog_fs::jobs::spawn_detached_job(&cli.config, "sync", "sync", &args)?;
+                zilog_fs::jobs::print_started(&rec);
             } else {
                 require_active_master(&cli.config)?;
-                let report = ZilogFs::sync_cooperative(&cli.config, fast)?;
-                println!(
-                    "Sync complete (files_checked={}, replicas_created={}, bytes_synced={}, under_replicated_remaining={})",
-                    report.files_checked,
-                    report.replicas_created,
-                    report.bytes_synced,
-                    report.under_replicated_remaining
-                );
-                if !report.unrecoverable_files.is_empty() {
-                    eprintln!(
-                        "Warning: {} file(s) lost all replicas and cannot be recovered: {:?}",
-                        report.unrecoverable_files.len(),
-                        report.unrecoverable_files
-                    );
+                zilog_fs::jobs::clear_cancel();
+                zilog_fs::jobs::install_cancel_handler();
+                match ZilogFs::sync_cooperative(&cli.config, fast) {
+                    Ok(report) => {
+                        let msg = format!(
+                            "Sync complete (files_checked={}, replicas_created={}, bytes_synced={}, under_replicated_remaining={})",
+                            report.files_checked,
+                            report.replicas_created,
+                            report.bytes_synced,
+                            report.under_replicated_remaining
+                        );
+                        if !report.unrecoverable_files.is_empty() {
+                            eprintln!(
+                                "Warning: {} file(s) lost all replicas and cannot be recovered: {:?}",
+                                report.unrecoverable_files.len(),
+                                report.unrecoverable_files
+                            );
+                        }
+                        if let Some(id) = &job_id {
+                            zilog_fs::jobs::mark_completed(&cli.config, id, msg.clone());
+                        }
+                        println!("{msg}");
+                        println!("Log saved to {}", sync_log_path(&cli.config).display());
+                    }
+                    Err(zilog_fs::error::ZilogError::Cancelled(msg)) => {
+                        if let Some(id) = &job_id {
+                            zilog_fs::jobs::mark_cancelled(&cli.config, id, msg.clone());
+                        }
+                        println!("{msg}");
+                    }
+                    Err(e) => {
+                        if let Some(id) = &job_id {
+                            zilog_fs::jobs::mark_failed(&cli.config, id, e.to_string());
+                        }
+                        return Err(e);
+                    }
                 }
-                println!("Log saved to {}", sync_log_path(&cli.config).display());
             }
         }
         Commands::SyncStatus { lines } => {
             print_sync_log(&cli.config, lines)?;
         }
-        Commands::Rebalance => {
+        Commands::Rebalance { wait, job_id } => {
             require_active_master(&cli.config)?;
-            let report = ZilogFs::rebalance_cooperative(&cli.config)?;
-            println!(
-                "Rebalance complete (replicas_moved={}, bytes_moved={}, blocks_compacted={})",
-                report.replicas_moved, report.bytes_moved, report.blocks_compacted
-            );
+            if !wait && job_id.is_none() {
+                let rec = zilog_fs::jobs::spawn_detached_job(
+                    &cli.config,
+                    "rebalance",
+                    "reb",
+                    &["rebalance".to_string()],
+                )?;
+                zilog_fs::jobs::print_started(&rec);
+            } else {
+                match ZilogFs::rebalance_cooperative(&cli.config) {
+                    Ok(report) => {
+                        let msg = format!(
+                            "Rebalance complete (replicas_moved={}, bytes_moved={}, blocks_compacted={})",
+                            report.replicas_moved, report.bytes_moved, report.blocks_compacted
+                        );
+                        if let Some(id) = &job_id {
+                            zilog_fs::jobs::mark_completed(&cli.config, id, msg.clone());
+                        }
+                        println!("{msg}");
+                    }
+                    Err(zilog_fs::error::ZilogError::Cancelled(msg)) => {
+                        if let Some(id) = &job_id {
+                            zilog_fs::jobs::mark_cancelled(&cli.config, id, msg.clone());
+                        }
+                        println!("{msg}");
+                    }
+                    Err(e) => {
+                        if let Some(id) = &job_id {
+                            zilog_fs::jobs::mark_failed(&cli.config, id, e.to_string());
+                        }
+                        return Err(e);
+                    }
+                }
+            }
         }
+        Commands::Job { action } => match action {
+            JobCommands::List => {
+                let jobs = zilog_fs::jobs::list_jobs(&cli.config)?;
+                if jobs.is_empty() {
+                    println!("No background jobs found.");
+                } else {
+                    println!(
+                        "{:<26} {:<11} {:<10} {:<8} {:<8} {}",
+                        "ID", "KIND", "STATE", "PID", "ELAPSED", "SUMMARY/ERROR"
+                    );
+                    for j in jobs {
+                        let pid = j.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into());
+                        let elapsed = zilog_fs::jobs::format_elapsed(j.started_at, j.finished_at);
+                        let detail = j
+                            .summary
+                            .as_deref()
+                            .or(j.error.as_deref())
+                            .unwrap_or("-");
+                        println!(
+                            "{:<26} {:<11} {:<10} {:<8} {:<8} {}",
+                            j.id, j.kind, j.state, pid, elapsed, detail
+                        );
+                    }
+                }
+            }
+            JobCommands::Status { id, lines } => {
+                let j = zilog_fs::jobs::load_job(&cli.config, &id)?;
+                let elapsed = zilog_fs::jobs::format_elapsed(j.started_at, j.finished_at);
+                println!("Job:     {}", j.id);
+                println!("Kind:    {}", j.kind);
+                println!("State:   {}", j.state);
+                println!(
+                    "PID:     {}",
+                    j.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into())
+                );
+                println!("Elapsed: {}", elapsed);
+                println!("Log:     {}", j.log_path.display());
+                if let Some(s) = &j.summary {
+                    println!("Summary: {s}");
+                }
+                if let Some(e) = &j.error {
+                    println!("Error:   {e}");
+                }
+                let tail = zilog_fs::jobs::read_log_tail(&j.log_path, lines);
+                if !tail.is_empty() {
+                    println!("--- Last {} log line(s) ---", tail.len());
+                    for line in tail {
+                        println!("{line}");
+                    }
+                }
+            }
+            JobCommands::Logs { id, lines } => {
+                let j = zilog_fs::jobs::load_job(&cli.config, &id)?;
+                for line in zilog_fs::jobs::read_log_tail(&j.log_path, lines) {
+                    println!("{line}");
+                }
+            }
+            JobCommands::Cancel { id } => {
+                let j = zilog_fs::jobs::cancel_job(&cli.config, &id)?;
+                println!("Job '{}' state: {}", j.id, j.state);
+            }
+        },
         Commands::PutDirect { master, local_path, virtual_path } => {
             let cfg = zilog_fs::ZilogConfig::load(&cli.config)?;
             let r = zilog_fs::fs::direct::put_direct(&master, &cfg.cluster_token, &local_path, &virtual_path)?;
@@ -893,6 +1472,81 @@ fn run(cli: Cli) -> Result<()> {
             let e = zilog_fs::fs::bump_epoch(&cli.config)?;
             println!("fencing epoch = {e}");
         }
+        Commands::Tls { action } => match action {
+            TlsCommands::Status => {
+                let cfg = zilog_fs::ZilogConfig::load(&cli.config)?;
+                let (cp, kp) = (cfg.tls_cert.as_deref(), cfg.tls_key.as_deref());
+                println!("tls_cert = {}", cp.map(|p| p.display().to_string()).unwrap_or_else(|| "(not set)".into()));
+                println!("tls_key  = {}", kp.map(|p| p.display().to_string()).unwrap_or_else(|| "(not set)".into()));
+                if let (Some(c), Some(k)) = (cp, kp) {
+                    if c.exists() && k.exists() {
+                        let bundle = zilog_fs::tls::load_tls_bundle(c, k)?;
+                        println!("status   = active");
+                        println!("sha256   = {}", bundle.fingerprint);
+                    } else {
+                        println!("status   = files missing");
+                    }
+                } else {
+                    println!("status   = disabled");
+                }
+            }
+            TlsCommands::Init {
+                cert,
+                key,
+                cn,
+                san,
+                days,
+                distribute,
+            } => {
+                let mut cfg = zilog_fs::ZilogConfig::load(&cli.config)?;
+                let bundle = zilog_fs::tls::generate_self_signed_cert(&cert, &key, &cn, &san, days)?;
+                cfg.tls_cert = Some(cert.clone());
+                cfg.tls_key = Some(key.clone());
+                cfg.save(&cli.config)?;
+                println!("Generated self-signed TLS cert:");
+                println!("  tls_cert = {}", cert.display());
+                println!("  tls_key  = {}", key.display());
+                println!("  sha256   = {}", bundle.fingerprint);
+                println!("Saved config to {}", cli.config.display());
+                if distribute {
+                    print_tls_distribute_results(zilog_fs::tls::distribute_tls_to_workers(&cfg, &bundle));
+                }
+            }
+            TlsCommands::Rotate {
+                cn,
+                san,
+                days,
+                no_distribute,
+            } => {
+                let mut cfg = zilog_fs::ZilogConfig::load(&cli.config)?;
+                let (cert, key) = zilog_fs::tls::resolve_tls_paths(
+                    cfg.tls_cert.as_deref(),
+                    cfg.tls_key.as_deref(),
+                );
+                let bundle = zilog_fs::tls::generate_self_signed_cert(&cert, &key, &cn, &san, days)?;
+                cfg.tls_cert = Some(cert.clone());
+                cfg.tls_key = Some(key.clone());
+                cfg.save(&cli.config)?;
+                println!("Rotated self-signed TLS cert:");
+                println!("  tls_cert = {}", cert.display());
+                println!("  tls_key  = {}", key.display());
+                println!("  sha256   = {}", bundle.fingerprint);
+                if !no_distribute {
+                    print_tls_distribute_results(zilog_fs::tls::distribute_tls_to_workers(&cfg, &bundle));
+                }
+            }
+            TlsCommands::Distribute => {
+                let cfg = zilog_fs::ZilogConfig::load(&cli.config)?;
+                let (Some(cp), Some(kp)) = (cfg.tls_cert.as_deref(), cfg.tls_key.as_deref()) else {
+                    return Err(zilog_fs::ZilogError::InvalidPath(
+                        "tls_cert and tls_key are not configured; run `zilog-fs tls init` first".into(),
+                    ));
+                };
+                let bundle = zilog_fs::tls::load_tls_bundle(cp, kp)?;
+                println!("Distributing TLS cert (sha256={})...", &bundle.fingerprint[..16.min(bundle.fingerprint.len())]);
+                print_tls_distribute_results(zilog_fs::tls::distribute_tls_to_workers(&cfg, &bundle));
+            }
+        },
         Commands::Token => {
             let mut cfg = zilog_fs::ZilogConfig::load(&cli.config)?;
             if cfg.cluster_token.is_empty() {
@@ -1088,6 +1742,8 @@ fn run(cli: Cli) -> Result<()> {
                     master,
                     token,
                     clean_on_join: clean,
+                    tls_cert: None,
+                    tls_key: None,
                     disks: parsed_disks,
                 }
             };
@@ -1108,6 +1764,8 @@ fn run(cli: Cli) -> Result<()> {
                 master,
                 token,
                 clean_on_join: clean,
+                tls_cert: None,
+                tls_key: None,
                 disks: disks
                     .into_iter()
                     .map(|(id, path)| zilog_fs::worker::WorkerDiskConfig { id, path })
@@ -1241,6 +1899,25 @@ fn self_update_from_master(
     Ok(())
 }
 
+fn try_live_master_endpoint(config_path: &std::path::Path) -> Option<(String, String)> {
+    if config_path != std::path::Path::new("/etc/zilog-fs/zilog-fs.toml") {
+        return None;
+    }
+    let cfg = zilog_fs::ZilogConfig::load(config_path).ok()?;
+    let master_url = std::path::Path::new("/etc/zilog-fs/worker.toml")
+        .exists()
+        .then(|| zilog_fs::worker::WorkerConfig::load(std::path::Path::new("/etc/zilog-fs/worker.toml")).ok())
+        .flatten()
+        .and_then(|w| w.master)
+        .unwrap_or_else(|| "http://127.0.0.1:9001".to_string());
+    let ping_url = format!("{}/cluster/ping", master_url.trim_end_matches('/'));
+    ureq::get(&ping_url)
+        .timeout(std::time::Duration::from_millis(500))
+        .call()
+        .ok()?;
+    Some((master_url, cfg.cluster_token))
+}
+
 fn try_remote_master_get(path_and_query: &str) -> Result<Option<String>> {
     let worker_cfg_path = std::path::Path::new("/etc/zilog-fs/worker.toml");
     if !worker_cfg_path.exists() {
@@ -1262,6 +1939,19 @@ fn try_remote_master_get(path_and_query: &str) -> Result<Option<String>> {
         .into_string()
         .map_err(|e| zilog_fs::ZilogError::RemoteError(e.to_string()))?;
     Ok(Some(body))
+}
+
+fn print_tls_distribute_results(results: Vec<(String, std::result::Result<String, String>)>) {
+    if results.is_empty() {
+        println!("No active remote workers to distribute TLS cert to.");
+        return;
+    }
+    for (worker, res) in results {
+        match res {
+            Ok(msg) => println!("  [OK]   {worker} -> {msg}"),
+            Err(e) => println!("  [FAIL] {worker} -> {e}"),
+        }
+    }
 }
 
 fn print_sync_log(config_path: &PathBuf, limit: usize) -> Result<()> {

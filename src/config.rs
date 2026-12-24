@@ -71,6 +71,10 @@ pub struct ZilogConfig {
     pub s3_access_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s3_secret_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_key: Option<PathBuf>,
     #[serde(default)]
     pub peers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -91,6 +95,15 @@ pub struct ZilogConfig {
     /// Number of days to retain daily rotated log files (default: 3).
     #[serde(default = "default_log_retention_days")]
     pub log_retention_days: u64,
+    /// Optional Reed-Solomon Erasure Coding data shard count (0 disables EC, e.g. 2 for EC 2+1).
+    #[serde(default)]
+    pub ec_data_shards: usize,
+    /// Optional Reed-Solomon Erasure Coding parity shard count (0 disables EC, e.g. 1 for EC 2+1).
+    #[serde(default)]
+    pub ec_parity_shards: usize,
+    /// Minimum chunk/file size in MiB eligible for EC encoding (smaller files use replication).
+    #[serde(default = "default_ec_min_size_mb")]
+    pub ec_min_size_mb: usize,
     #[serde(default)]
     pub disks: Vec<DiskConfig>,
 }
@@ -113,6 +126,10 @@ fn default_offline_grace_secs() -> u64 {
 
 fn default_log_retention_days() -> u64 {
     3
+}
+
+fn default_ec_min_size_mb() -> usize {
+    4
 }
 
 impl ZilogConfig {
@@ -189,6 +206,8 @@ impl ZilogConfig {
             cluster_token: Self::generate_token(),
             s3_access_key: None,
             s3_secret_key: None,
+            tls_cert: None,
+            tls_key: None,
             peers: Vec::new(),
             revoked_hosts: Vec::new(),
             vip: None,
@@ -197,6 +216,9 @@ impl ZilogConfig {
             tmp_dir: None,
             log_dir: None,
             log_retention_days: default_log_retention_days(),
+            ec_data_shards: 0,
+            ec_parity_shards: 0,
+            ec_min_size_mb: default_ec_min_size_mb(),
             disks,
         };
         cfg.validate()?;

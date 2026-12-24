@@ -4,9 +4,10 @@ use crate::metadata::{DirEntry, FileEntry};
 use std::path::{Component, Path};
 
 impl ZilogFs {
-    /// Moves a file to `.Trash/<virtual_path>` (or permanently deletes if already in `.Trash/`).
+    /// Deletes a file (moving it to `.Trash/` unless already inside `.Trash/`).
     pub fn delete(&mut self, virtual_path: &str) -> Result<bool> {
         let vpath = normalize_virtual_path(virtual_path)?;
+        self.check_parent_dirs_exec(&vpath)?;
         if vpath == ".Trash" || vpath.starts_with(".Trash/") {
             self.delete_permanent(&vpath)?;
             return Ok(true);
@@ -43,6 +44,7 @@ impl ZilogFs {
     /// Permanently deletes a file from metadata, frees its blocks, and compacts trailing free blocks.
     pub fn delete_permanent(&mut self, virtual_path: &str) -> Result<()> {
         let vpath = normalize_virtual_path(virtual_path)?;
+        self.check_parent_dirs_exec(&vpath)?;
         if let Some(existing) = self.metadata.files.get(&vpath) {
             check_posix_perm(existing.uid, existing.gid, existing.mode, true, &vpath)?;
         }
@@ -160,6 +162,7 @@ impl ZilogFs {
     /// Creates a virtual directory (and any missing parent directories).
     pub fn mkdir(&mut self, virtual_path: &str) -> Result<DirEntry> {
         let vpath = normalize_virtual_path(virtual_path)?;
+        self.check_parent_dirs_exec(&vpath)?;
         self.ensure_parent_dirs(&vpath);
         #[cfg(unix)]
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
@@ -186,6 +189,7 @@ impl ZilogFs {
     /// Removes an empty virtual directory.
     pub fn rmdir(&mut self, virtual_path: &str) -> Result<()> {
         let vpath = normalize_virtual_path(virtual_path)?;
+        self.check_parent_dirs_exec(&vpath)?;
         let prefix = format!("{vpath}/");
         let has_children = self
             .metadata
@@ -218,6 +222,8 @@ impl ZilogFs {
         if src == dst {
             return Ok(());
         }
+        self.check_parent_dirs_exec(&src)?;
+        self.check_parent_dirs_exec(&dst)?;
 
         if let Some(mut entry) = self.metadata.files.remove(&src) {
             if let Some(old_dst) = self.metadata.files.remove(&dst) {
@@ -511,17 +517,61 @@ impl ZilogFs {
     }
 
     /// Returns the current metadata version counter.
+    /// Verifies the calling process has execute/traverse (`0o1`) permission on every ancestor directory of `vpath`.
+    pub(crate) fn check_parent_dirs_exec(&self, vpath: &str) -> Result<()> {
+        #[cfg(unix)]
+        {
+            if unsafe { libc::geteuid() } == 0 {
+                return Ok(());
+            }
+            let root = self.get_dir_entry("/");
+            check_posix_mode(root.uid, root.gid, root.mode, 0o1, "/")?;
+            let parts: Vec<&str> = vpath.split('/').filter(|s| !s.is_empty()).collect();
+            let mut cur = String::new();
+            for part in parts.iter().take(parts.len().saturating_sub(1)) {
+                if !cur.is_empty() {
+                    cur.push('/');
+                }
+                cur.push_str(part);
+                let d = self.get_dir_entry(&cur);
+                check_posix_mode(d.uid, d.gid, d.mode, 0o1, &cur)?;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = vpath;
+        }
+        Ok(())
+    }
+
     pub fn metadata_version(&self) -> u64 {
         self.metadata.version
     }
 
 }
 
-pub(crate) fn check_posix_perm(
+#[cfg(unix)]
+fn caller_in_group(gid: u32) -> bool {
+    if unsafe { libc::getegid() } == gid {
+        return true;
+    }
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count <= 0 {
+        return false;
+    }
+    let mut groups = vec![0 as libc::gid_t; count as usize];
+    let n = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+    if n <= 0 {
+        return false;
+    }
+    groups[..n as usize].contains(&gid)
+}
+
+pub(crate) fn check_posix_mode(
     uid: u32,
     gid: u32,
     mode: u32,
-    write: bool,
+    needed: u32,
     vpath: &str,
 ) -> Result<()> {
     #[cfg(unix)]
@@ -530,11 +580,9 @@ pub(crate) fn check_posix_perm(
         if euid == 0 {
             return Ok(());
         }
-        let egid = unsafe { libc::getegid() };
-        let needed = if write { 0o2 } else { 0o4 };
         let shift = if euid == uid {
             6
-        } else if egid == gid {
+        } else if caller_in_group(gid) {
             3
         } else {
             0
@@ -545,9 +593,20 @@ pub(crate) fn check_posix_perm(
     }
     #[cfg(not(unix))]
     {
-        let _ = (uid, gid, mode, write, vpath);
+        let _ = (uid, gid, mode, needed, vpath);
     }
     Ok(())
+}
+
+pub(crate) fn check_posix_perm(
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    write: bool,
+    vpath: &str,
+) -> Result<()> {
+    let needed = if write { 0o2 } else { 0o4 };
+    check_posix_mode(uid, gid, mode, needed, vpath)
 }
 
 pub(crate) fn normalize_virtual_path(raw: &str) -> Result<String> {

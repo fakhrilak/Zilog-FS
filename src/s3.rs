@@ -92,6 +92,9 @@ pub fn serve_master(
         let bg_cfg = Arc::clone(&cfg_path);
         thread::spawn(move || loop {
             thread::sleep(Duration::from_secs(scrub_interval_secs));
+            if crate::jobs::has_running_job_of_kind(bg_cfg.as_path(), "rebalance") {
+                continue;
+            }
             let needs_sync = match ZilogFs::with_cached_readonly(bg_cfg.as_path(), |zfs| {
                 // When VIP HA is configured, only the active VIP holder runs background scrub
                 // so a standby master never races with or truncates blocks written by primary.
@@ -136,16 +139,49 @@ pub fn serve_master(
         thread::spawn(move || run_vip_ha_loop(&vip, &iface, priority, &peers));
     }
 
-    let auth_enabled = ZilogFs::with_cached_readonly(config_path, |z| {
-        Ok(z.config().s3_access_key.as_deref().is_some_and(|s| !s.is_empty())
-            && z.config().s3_secret_key.as_deref().is_some_and(|s| !s.is_empty()))
+    let (auth_enabled, tls_cert, tls_key) = ZilogFs::with_cached_readonly(config_path, |z| {
+        Ok((
+            z.config().s3_access_key.as_deref().is_some_and(|s| !s.is_empty())
+                && z.config().s3_secret_key.as_deref().is_some_and(|s| !s.is_empty()),
+            z.config().tls_cert.clone(),
+            z.config().tls_key.clone(),
+        ))
     })
-    .unwrap_or(false);
-    let server = Server::http(s3_listen).map_err(|e| {
-        ZilogError::RemoteError(format!("Failed to bind S3 gateway on {s3_listen}: {e}"))
-    })?;
+    .unwrap_or((false, None, None));
+    let (server, live_tls, scheme) = crate::tls::bind_with_optional_tls(
+        s3_listen,
+        tls_cert.as_deref(),
+        tls_key.as_deref(),
+        "S3 gateway",
+    )?;
+    if let (Some(live), Some(cp), Some(kp)) = (live_tls, tls_cert, tls_key) {
+        thread::spawn(move || {
+            let mut last_fp = fs::read(&cp)
+                .ok()
+                .map(|b| crate::tls::cert_fingerprint_sha256(&b));
+            loop {
+                thread::sleep(Duration::from_secs(5));
+                let cur_fp = fs::read(&cp)
+                    .ok()
+                    .map(|b| crate::tls::cert_fingerprint_sha256(&b));
+                if cur_fp.is_some() && cur_fp != last_fp {
+                    match live.reload_from_files(&cp, &kp) {
+                        Ok(fp) => {
+                            last_fp = Some(fp.clone());
+                            println!(
+                                "Reloaded S3 TLS cert from {} (fp={})",
+                                cp.display(),
+                                &fp[..16.min(fp.len())]
+                            );
+                        }
+                        Err(e) => eprintln!("Failed to reload S3 TLS cert: {e}"),
+                    }
+                }
+            }
+        });
+    }
     println!(
-        "zilog-FS S3/S3A gateway listening on http://{} (config={}, scrub_interval={}s, auth={})",
+        "zilog-FS S3/S3A gateway listening on {scheme}://{} (config={}, scrub_interval={}s, auth={})",
         s3_listen,
         config_path.display(),
         scrub_interval_secs,
@@ -170,25 +206,107 @@ pub fn serve_master(
                 ))
             })
             .ok();
-            if let Some((Some(ak), Some(sk), tok)) = auth_cfg
-                && !ak.is_empty()
-                && !sk.is_empty()
-                && let Err((code, msg)) =
-                    verify_s3_auth(&method, raw_path, query, req.headers(), &ak, &sk, &tok)
-            {
-                let _ = req.respond(s3_error_xml(code, msg, 403));
-                return;
+            let has_global_auth = auth_cfg.as_ref().is_some_and(|(ak, sk, _)| {
+                ak.as_deref().is_some_and(|s| !s.is_empty())
+                    && sk.as_deref().is_some_and(|s| !s.is_empty())
+            });
+            let has_user_auth = crate::policy::PolicyStore::has_any_s3_users_cached(cfg_path.as_path());
+            let mut s3_user: Option<crate::policy::PolicyUser> = None;
+
+            if has_global_auth || has_user_auth {
+                let (global_ak, global_sk, tok) = auth_cfg.unwrap_or((None, None, String::new()));
+                let mut authed = false;
+                if let (Some(ak), Some(sk)) = (global_ak.as_deref(), global_sk.as_deref())
+                    && !ak.is_empty()
+                    && !sk.is_empty()
+                    && verify_s3_auth(&method, raw_path, query, req.headers(), ak, sk, &tok).is_ok()
+                {
+                    authed = true;
+                }
+                if !authed && has_user_auth {
+                    if let Some(req_ak) = extract_s3_access_key(req.headers(), query)
+                        && let Some(pu) =
+                            crate::policy::PolicyStore::find_s3_user_cached(cfg_path.as_path(), &req_ak)
+                        && let (Some(uak), Some(usk)) =
+                            (pu.s3_access_key.as_deref(), pu.s3_secret_key.as_deref())
+                        && verify_s3_auth(&method, raw_path, query, req.headers(), uak, usk, &tok)
+                            .is_ok()
+                    {
+                        s3_user = Some(pu);
+                        authed = true;
+                    }
+                }
+                if !authed {
+                    let err = if let (Some(ak), Some(sk)) = (global_ak.as_deref(), global_sk.as_deref())
+                        && !ak.is_empty()
+                        && !sk.is_empty()
+                    {
+                        verify_s3_auth(&method, raw_path, query, req.headers(), ak, sk, &tok)
+                            .unwrap_err()
+                    } else {
+                        ("AccessDenied", "Access Denied")
+                    };
+                    let _ = req.respond(s3_error_xml(err.0, err.1, 403));
+                    return;
+                }
+            }
+            let copy_src = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("x-amz-copy-source"))
+                .map(|h| percent_decode(h.value.as_str()));
+
+            // Enforce Apache Ranger-style path policy for authenticated per-user S3 keys.
+            if let Some(ref pu) = s3_user {
+                let caller = crate::policy::Caller {
+                    user: Some(pu.name.as_str()),
+                    uid: pu.uid,
+                    groups: &pu.groups,
+                };
+                let needed_perm = match method {
+                    Method::Get | Method::Head => crate::policy::Perm::Read,
+                    _ => crate::policy::Perm::Write,
+                };
+                let target_vpath = if path.is_empty() { "/" } else { path };
+                let decision = crate::policy::PolicyStore::evaluate_cached(
+                    cfg_path.as_path(),
+                    &caller,
+                    target_vpath,
+                    needed_perm,
+                );
+                if decision == crate::policy::PolicyDecision::Deny {
+                    let _ = req.respond(s3_error_xml("AccessDenied", "Access Denied by policy", 403));
+                    return;
+                }
+                if let Some(ref src) = copy_src {
+                    let src_clean = src.trim_start_matches('/');
+                    let src_decision = crate::policy::PolicyStore::evaluate_cached(
+                        cfg_path.as_path(),
+                        &caller,
+                        src_clean,
+                        crate::policy::Perm::Read,
+                    );
+                    if src_decision == crate::policy::PolicyDecision::Deny {
+                        let _ = req.respond(s3_error_xml(
+                            "AccessDenied",
+                            "Access Denied on copy source by policy",
+                            403,
+                        ));
+                        return;
+                    }
+                }
             }
             let range_hdr = req
                 .headers()
                 .iter()
                 .find(|h| h.field.equiv("Range"))
                 .map(|h| h.value.as_str().to_string());
-            let copy_src = req
+            let content_len = req
                 .headers()
                 .iter()
-                .find(|h| h.field.equiv("x-amz-copy-source"))
-                .map(|h| percent_decode(h.value.as_str()));
+                .find(|h| h.field.equiv("Content-Length"))
+                .and_then(|h| h.value.as_str().trim().parse::<u64>().ok())
+                .or_else(|| req.body_length().map(|n| n as u64));
 
             if path.is_empty() {
                 let resp = match method {
@@ -213,6 +331,7 @@ pub fn serve_master(
                             &vpath,
                             query,
                             copy_src.as_deref(),
+                            content_len,
                             req.as_reader(),
                             &cfg_path,
                             &mpu,
@@ -480,26 +599,25 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                     }
                 }
             }
-            (Method::Get, "/cluster/status") => match ZilogFs::open_readonly(cfg_path.as_path()) {
-                Ok(zfs) => {
-                    let expected = &zfs.config().cluster_token;
-                    if !remote_ip.is_empty() && zfs.config().is_host_revoked(&remote_ip) {
-                        Response::from_data(
-                            format!("Forbidden: host '{remote_ip}' was removed from the cluster")
-                                .into_bytes(),
-                        )
-                        .with_status_code(StatusCode(403))
-                    } else if !expected.is_empty()
-                        && (!query.is_empty() || req_token.is_some())
-                        && req_token.as_deref() != Some(expected.as_str())
-                    {
-                        Response::from_data(b"Unauthorized".to_vec())
-                            .with_status_code(StatusCode(401))
-                    } else if query.is_empty() {
-                        let st = zfs.status();
-                        let msg = format!(
-                            "active_disks={} total_files={} under_replicated={} missing={}\n",
-                            st.active_disks.len(),
+            (Method::Get, "/cluster/status") => match ZilogFs::with_cached_readonly(cfg_path.as_path(), |zfs| {
+                let expected = &zfs.config().cluster_token;
+                let resp = if !remote_ip.is_empty() && zfs.config().is_host_revoked(&remote_ip) {
+                    Response::from_data(
+                        format!("Forbidden: host '{remote_ip}' was removed from the cluster")
+                            .into_bytes(),
+                    )
+                    .with_status_code(StatusCode(403))
+                } else if !expected.is_empty()
+                    && (!query.is_empty() || req_token.is_some())
+                    && req_token.as_deref() != Some(expected.as_str())
+                {
+                    Response::from_data(b"Unauthorized".to_vec())
+                        .with_status_code(StatusCode(401))
+                } else if query.is_empty() {
+                    let st = zfs.status();
+                    let msg = format!(
+                        "active_disks={} total_files={} under_replicated={} missing={}\n",
+                        st.active_disks.len(),
                             st.total_files,
                             st.under_replicated_files,
                             st.missing_files
@@ -548,8 +666,10 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                             out.push_str(&format_disk_usage_table(&zfs.disk_usage()));
                         }
                         Response::from_data(out.into_bytes()).with_status_code(StatusCode(200))
-                    }
-                }
+                    };
+                Ok(resp)
+            }) {
+                Ok(r) => r,
                 Err(e) => Response::from_data(e.to_string().into_bytes())
                     .with_status_code(StatusCode(500)),
             },
@@ -609,50 +729,52 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                     Err(_) => Response::from_data(b"OK".to_vec()).with_status_code(StatusCode(200)),
                 }
             }
-            (Method::Get, "/cluster/df") => match ZilogFs::open_readonly(cfg_path.as_path()) {
-                Ok(zfs) => {
-                    let expected = &zfs.config().cluster_token;
-                    if !remote_ip.is_empty() && zfs.config().is_host_revoked(&remote_ip) {
-                        Response::from_data(
-                            format!("Forbidden: host '{remote_ip}' was removed from the cluster")
-                                .into_bytes(),
-                        )
-                        .with_status_code(StatusCode(403))
-                    } else if !expected.is_empty()
-                        && req_token.as_deref() != Some(expected.as_str())
-                    {
-                        Response::from_data(b"Unauthorized".to_vec())
-                            .with_status_code(StatusCode(401))
-                    } else {
-                        let table = format_disk_usage_table(&zfs.disk_usage());
-                        Response::from_data(table.into_bytes()).with_status_code(StatusCode(200))
-                    }
-                }
+            (Method::Get, "/cluster/df") => match ZilogFs::with_cached_readonly(cfg_path.as_path(), |zfs| {
+                let expected = &zfs.config().cluster_token;
+                let resp = if !remote_ip.is_empty() && zfs.config().is_host_revoked(&remote_ip) {
+                    Response::from_data(
+                        format!("Forbidden: host '{remote_ip}' was removed from the cluster")
+                            .into_bytes(),
+                    )
+                    .with_status_code(StatusCode(403))
+                } else if !expected.is_empty()
+                    && req_token.as_deref() != Some(expected.as_str())
+                {
+                    Response::from_data(b"Unauthorized".to_vec())
+                        .with_status_code(StatusCode(401))
+                } else {
+                    let table = format_disk_usage_table(&zfs.disk_usage());
+                    Response::from_data(table.into_bytes()).with_status_code(StatusCode(200))
+                };
+                Ok(resp)
+            }) {
+                Ok(r) => r,
                 Err(e) => Response::from_data(e.to_string().into_bytes())
                     .with_status_code(StatusCode(500)),
             },
-            (Method::Get, "/cluster/ls") => match ZilogFs::open_readonly(cfg_path.as_path()) {
-                Ok(zfs) => {
-                    let expected = &zfs.config().cluster_token;
-                    if !remote_ip.is_empty() && zfs.config().is_host_revoked(&remote_ip) {
-                        Response::from_data(
-                            format!("Forbidden: host '{remote_ip}' was removed from the cluster")
-                                .into_bytes(),
-                        )
-                        .with_status_code(StatusCode(403))
-                    } else if !expected.is_empty()
-                        && req_token.as_deref() != Some(expected.as_str())
-                    {
-                        Response::from_data(b"Unauthorized".to_vec())
-                            .with_status_code(StatusCode(401))
-                    } else {
-                        let path = query_param(query, "path").unwrap_or_else(|| "/".to_string());
-                        let long = query_param(query, "long").as_deref() == Some("1");
-                        let desc = query_param(query, "desc").as_deref() == Some("1");
-                        let out = format_ls_output(&zfs, &path, long, desc);
-                        Response::from_data(out.into_bytes()).with_status_code(StatusCode(200))
-                    }
-                }
+            (Method::Get, "/cluster/ls") => match ZilogFs::with_cached_readonly(cfg_path.as_path(), |zfs| {
+                let expected = &zfs.config().cluster_token;
+                let resp = if !remote_ip.is_empty() && zfs.config().is_host_revoked(&remote_ip) {
+                    Response::from_data(
+                        format!("Forbidden: host '{remote_ip}' was removed from the cluster")
+                            .into_bytes(),
+                    )
+                    .with_status_code(StatusCode(403))
+                } else if !expected.is_empty()
+                    && req_token.as_deref() != Some(expected.as_str())
+                {
+                    Response::from_data(b"Unauthorized".to_vec())
+                        .with_status_code(StatusCode(401))
+                } else {
+                    let path = query_param(query, "path").unwrap_or_else(|| "/".to_string());
+                    let long = query_param(query, "long").as_deref() == Some("1");
+                    let desc = query_param(query, "desc").as_deref() == Some("1");
+                    let out = format_ls_output(&zfs, &path, long, desc);
+                    Response::from_data(out.into_bytes()).with_status_code(StatusCode(200))
+                };
+                Ok(resp)
+            }) {
+                Ok(r) => r,
                 Err(e) => Response::from_data(e.to_string().into_bytes())
                     .with_status_code(StatusCode(500)),
             },
@@ -855,6 +977,86 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                     }
                 }
             }
+            (Method::Get, "/cluster/tls") => match ZilogFs::open_readonly(cfg_path.as_path()) {
+                Ok(zfs) => {
+                    let expected = &zfs.config().cluster_token;
+                    if !remote_ip.is_empty() && zfs.config().is_host_revoked(&remote_ip) {
+                        Response::from_data(
+                            format!("Forbidden: host '{remote_ip}' was removed from the cluster")
+                                .into_bytes(),
+                        )
+                        .with_status_code(StatusCode(403))
+                    } else if !expected.is_empty()
+                        && req_token.as_deref() != Some(expected.as_str())
+                    {
+                        Response::from_data(b"Unauthorized".to_vec())
+                            .with_status_code(StatusCode(401))
+                    } else if let (Some(cp), Some(kp)) =
+                        (zfs.config().tls_cert.as_deref(), zfs.config().tls_key.as_deref())
+                        && cp.exists()
+                        && kp.exists()
+                    {
+                        match crate::tls::load_tls_bundle(cp, kp) {
+                            Ok(bundle) => {
+                                let json = serde_json::to_vec(&bundle).unwrap_or_default();
+                                Response::from_data(json)
+                                    .with_status_code(StatusCode(200))
+                                    .with_header(
+                                        Header::from_bytes("Content-Type", "application/json")
+                                            .unwrap(),
+                                    )
+                            }
+                            Err(e) => Response::from_data(e.to_string().into_bytes())
+                                .with_status_code(StatusCode(500)),
+                        }
+                    } else {
+                        Response::from_data(b"TLS not configured".to_vec())
+                            .with_status_code(StatusCode(404))
+                    }
+                }
+                Err(e) => Response::from_data(e.to_string().into_bytes())
+                    .with_status_code(StatusCode(500)),
+            },
+            (Method::Post, "/cluster/tls/push") => match ZilogFs::open_readonly(cfg_path.as_path()) {
+                Ok(zfs) => {
+                    let expected = &zfs.config().cluster_token;
+                    if !expected.is_empty() && req_token.as_deref() != Some(expected.as_str()) {
+                        Response::from_data(b"Unauthorized".to_vec())
+                            .with_status_code(StatusCode(401))
+                    } else if let (Some(cp), Some(kp)) =
+                        (zfs.config().tls_cert.as_deref(), zfs.config().tls_key.as_deref())
+                        && cp.exists()
+                        && kp.exists()
+                    {
+                        match crate::tls::load_tls_bundle(cp, kp) {
+                            Ok(bundle) => {
+                                let res = crate::tls::distribute_tls_to_workers(zfs.config(), &bundle);
+                                let report: Vec<serde_json::Value> = res
+                                    .into_iter()
+                                    .map(|(w, r)| match r {
+                                        Ok(msg) => serde_json::json!({ "worker": w, "ok": true, "msg": msg }),
+                                        Err(e) => serde_json::json!({ "worker": w, "ok": false, "error": e }),
+                                    })
+                                    .collect();
+                                let json = serde_json::to_vec(&report).unwrap_or_default();
+                                Response::from_data(json)
+                                    .with_status_code(StatusCode(200))
+                                    .with_header(
+                                        Header::from_bytes("Content-Type", "application/json")
+                                            .unwrap(),
+                                    )
+                            }
+                            Err(e) => Response::from_data(e.to_string().into_bytes())
+                                .with_status_code(StatusCode(500)),
+                        }
+                    } else {
+                        Response::from_data(b"TLS not configured".to_vec())
+                            .with_status_code(StatusCode(404))
+                    }
+                }
+                Err(e) => Response::from_data(e.to_string().into_bytes())
+                    .with_status_code(StatusCode(500)),
+            },
             (Method::Get, "/cluster/binary") => match ZilogFs::open_readonly(cfg_path.as_path()) {
                 Ok(zfs) => {
                     let expected = &zfs.config().cluster_token;
@@ -1224,6 +1426,7 @@ fn handle_object_op(
     vpath: &str,
     query: &str,
     copy_src: Option<&str>,
+    content_len: Option<u64>,
     reader: &mut dyn Read,
     cfg_path: &Path,
     mpu: &Arc<MultipartState>,
@@ -1275,20 +1478,34 @@ fn handle_object_op(
             }
         };
         let mut buf = [0u8; 64 * 1024];
+        let mut received = 0u64;
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     if let Err(e) = f.write_all(&buf[..n]) {
+                        let _ = fs::remove_file(&part_path);
                         return Response::from_data(e.to_string().into_bytes())
                             .with_status_code(StatusCode(500));
                     }
+                    received += n as u64;
                 }
                 Err(e) => {
+                    let _ = fs::remove_file(&part_path);
                     return Response::from_data(e.to_string().into_bytes())
                         .with_status_code(StatusCode(400));
                 }
             }
+        }
+        if let Some(expected) = content_len
+            && received != expected
+        {
+            let _ = fs::remove_file(&part_path);
+            return s3_error_xml(
+                "IncompleteBody",
+                &format!("Expected {expected} bytes, received {received} bytes"),
+                400,
+            );
         }
         let etag = format!("\"{upload_id}-{part_num}\"");
         return Response::from_data(Vec::new())
@@ -1332,15 +1549,7 @@ fn handle_object_op(
                 }
             }
         }
-        let mut zfs = match ZilogFs::open(cfg_path) {
-            Ok(z) => z,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&stage_dir);
-                return Response::from_data(e.to_string().into_bytes())
-                    .with_status_code(StatusCode(500));
-            }
-        };
-        let res = zfs.put_file(vpath, &assembled);
+        let res = ZilogFs::put_file_shared(cfg_path, vpath, &assembled, 0, 0, 0o644);
         let _ = fs::remove_dir_all(&stage_dir);
         return match res {
             Ok(entry) => {
@@ -1373,14 +1582,12 @@ fn handle_object_op(
             // S3A CopyObject (`x-amz-copy-source`) used for rename()
             if let Some(src_raw) = copy_src {
                 let src_vpath = src_raw.trim_start_matches('/').to_string();
-                let mut zfs = match ZilogFs::open(cfg_path) {
-                    Ok(z) => z,
-                    Err(e) => {
-                        return Response::from_data(e.to_string().into_bytes())
-                            .with_status_code(StatusCode(500));
-                    }
-                };
-                return match zfs.get(&src_vpath).and_then(|bytes| zfs.put(vpath, &bytes)) {
+                let res = ZilogFs::lock_cluster(cfg_path).and_then(|_lock| {
+                    ZilogFs::with_cached_mut(cfg_path, |zfs| {
+                        zfs.get(&src_vpath).and_then(|bytes| zfs.put(vpath, &bytes))
+                    })
+                });
+                return match res {
                     Ok(entry) => {
                         let xml = format!(
                             r#"<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult><LastModified>2026-12-17T00:00:00.000Z</LastModified><ETag>"{}"</ETag></CopyObjectResult>"#,
@@ -1400,8 +1607,11 @@ fn handle_object_op(
             if key.ends_with('/') {
                 let mut drain = Vec::new();
                 let _ = reader.read_to_end(&mut drain);
-                if let Ok(mut zfs) = ZilogFs::open(cfg_path) {
-                    let _ = zfs.mkdir(vpath);
+                if let Ok(_lock) = ZilogFs::lock_cluster(cfg_path) {
+                    let _ = ZilogFs::with_cached_mut(cfg_path, |zfs| {
+                        let _ = zfs.mkdir(vpath);
+                        Ok(())
+                    });
                 }
                 return Response::from_data(Vec::new())
                     .with_status_code(StatusCode(200))
@@ -1413,14 +1623,18 @@ fn handle_object_op(
                 return Response::from_data(format!("Read error: {e}").into_bytes())
                     .with_status_code(StatusCode(400));
             }
-            let mut zfs = match ZilogFs::open(cfg_path) {
-                Ok(z) => z,
-                Err(e) => {
-                    return Response::from_data(e.to_string().into_bytes())
-                        .with_status_code(StatusCode(500));
-                }
-            };
-            match zfs.put(vpath, &data) {
+            if let Some(expected) = content_len
+                && data.len() as u64 != expected
+            {
+                return s3_error_xml(
+                    "IncompleteBody",
+                    &format!("Expected {expected} bytes, received {} bytes", data.len()),
+                    400,
+                );
+            }
+            let res = ZilogFs::lock_cluster(cfg_path)
+                .and_then(|_lock| ZilogFs::with_cached_mut(cfg_path, |zfs| zfs.put(vpath, &data)));
+            match res {
                 Ok(entry) => Response::from_data(Vec::new())
                     .with_status_code(StatusCode(200))
                     .with_header(
@@ -1466,14 +1680,9 @@ fn handle_object_op(
             }
         }
         Method::Delete => {
-            let mut zfs = match ZilogFs::open(cfg_path) {
-                Ok(z) => z,
-                Err(e) => {
-                    return Response::from_data(e.to_string().into_bytes())
-                        .with_status_code(StatusCode(500));
-                }
-            };
-            match zfs.delete(vpath) {
+            let res = ZilogFs::lock_cluster(cfg_path)
+                .and_then(|_lock| ZilogFs::with_cached_mut(cfg_path, |zfs| zfs.delete(vpath)));
+            match res {
                 Ok(_) | Err(ZilogError::FileNotFound(_)) => {
                     Response::from_data(Vec::new()).with_status_code(StatusCode(204))
                 }
@@ -1834,6 +2043,32 @@ fn verify_s3_presigned(
 
 fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn extract_s3_access_key(headers: &[Header], query: &str) -> Option<String> {
+    if let Some(cred) = query_param(query, "X-Amz-Credential") {
+        let decoded = percent_decode(&cred);
+        if let Some(ak) = decoded.split('/').next()
+            && !ak.is_empty()
+        {
+            return Some(ak.to_string());
+        }
+    }
+    let auth_hdr = headers
+        .iter()
+        .find(|h| h.field.equiv("Authorization"))
+        .map(|h| h.value.as_str().trim())?;
+    let rest = auth_hdr.strip_prefix("AWS4-HMAC-SHA256 ")?;
+    for part in rest.split(',') {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix("Credential=")
+            && let Some(ak) = v.trim().split('/').next()
+            && !ak.is_empty()
+        {
+            return Some(ak.to_string());
+        }
+    }
+    None
 }
 
 fn verify_s3_auth(

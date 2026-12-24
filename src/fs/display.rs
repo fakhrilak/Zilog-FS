@@ -254,19 +254,45 @@ pub fn format_stat_output(zfs: &ZilogFs, path: &str) -> Result<String> {
         if !entry.chunks.is_empty() {
             let _ = writeln!(&mut out, "Chunks:   {}", entry.chunks.len());
             for c in &entry.chunks {
-                let creps: Vec<String> = c
-                    .replica_blocks
-                    .keys()
-                    .map(|id| desc_map.get(id).cloned().unwrap_or_else(|| id.clone()))
-                    .collect();
-                let _ = writeln!(
-                    &mut out,
-                    "  - chunk[{}]: {} B  sha256={}  replicas=[{}]",
-                    c.index,
-                    c.size,
-                    &c.sha256[..12],
-                    creps.join(", ")
-                );
+                let sha_short = &c.sha256[..c.sha256.len().min(12)];
+                if let Some(ec) = &c.ec {
+                    let mut shards: Vec<(usize, String)> = c
+                        .replica_blocks
+                        .keys()
+                        .map(|id| {
+                            let idx = c.ec_shard_index.get(id).copied().unwrap_or(usize::MAX);
+                            let label = desc_map.get(id).cloned().unwrap_or_else(|| id.clone());
+                            (idx, format!("{label}[s{idx}]"))
+                        })
+                        .collect();
+                    shards.sort_by_key(|(idx, _)| *idx);
+                    let slist: Vec<String> = shards.into_iter().map(|(_, s)| s).collect();
+                    let _ = writeln!(
+                        &mut out,
+                        "  - chunk[{}]: {} B  sha256={}  EC {}+{} (shard={} B)  shards=[{}]",
+                        c.index,
+                        c.size,
+                        sha_short,
+                        ec.data_shards,
+                        ec.parity_shards,
+                        ec.shard_size,
+                        slist.join(", ")
+                    );
+                } else {
+                    let creps: Vec<String> = c
+                        .replica_blocks
+                        .keys()
+                        .map(|id| desc_map.get(id).cloned().unwrap_or_else(|| id.clone()))
+                        .collect();
+                    let _ = writeln!(
+                        &mut out,
+                        "  - chunk[{}]: {} B  sha256={}  replicas=[{}]",
+                        c.index,
+                        c.size,
+                        sha_short,
+                        creps.join(", ")
+                    );
+                }
             }
         }
         return Ok(out);
@@ -543,7 +569,7 @@ pub fn format_disk_usage_table(usages: &[DiskUsage]) -> String {
         rows.push(Row {
             id: u.id.clone(),
             state: state.into(),
-            blk: format_bytes(u.blk_bytes),
+            blk: format_bytes(u.blk_allocated_bytes.unwrap_or(u.blk_bytes)),
             fs_total,
             fs_avail,
             use_pct,

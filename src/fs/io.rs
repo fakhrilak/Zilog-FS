@@ -66,7 +66,8 @@ impl ZilogFs {
             });
         }
 
-        // Enforce write permission if overwriting an existing file.
+        // Enforce parent traversal and write permission if overwriting an existing file.
+        self.check_parent_dirs_exec(&vpath)?;
         if let Some(old_entry) = self.metadata.files.get(&vpath) {
             check_posix_perm(old_entry.uid, old_entry.gid, old_entry.mode, true, &vpath)?;
         }
@@ -83,6 +84,111 @@ impl ZilogFs {
         let sha256 = compute_sha256(data);
         let size = data.len() as u64;
         let block_size = self.config.block_size;
+
+        // Hybrid Erasure Coding (e.g. EC 2+1 on >= 3 active disks for large single-PUT files).
+        if self.ec_enabled_for_chunk(size, active_len) {
+            let k = self.config.ec_data_shards;
+            let m = self.config.ec_parity_shards;
+            let total_shards = k + m;
+            if let Ok((stripe, shards)) = crate::ec::encode_stripe(data, k, m, block_size) {
+                let chosen_ids = self.select_target_disks(&[], total_shards);
+                if chosen_ids.len() == total_shards {
+                    let shard_blocks = stripe.shard_size.div_ceil(block_size);
+                    let mut planned: Vec<(usize, String, DiskConfig, Vec<u64>)> =
+                        Vec::with_capacity(total_shards);
+                    for (s_idx, disk_id) in chosen_ids.into_iter().enumerate() {
+                        let disk = self
+                            .config
+                            .disk_by_id(&disk_id)
+                            .ok_or_else(|| ZilogError::DiskNotFound(disk_id.clone()))?
+                            .clone();
+                        let ids = self
+                            .metadata
+                            .allocators
+                            .entry(disk_id.clone())
+                            .or_default()
+                            .allocate(shard_blocks);
+                        planned.push((s_idx, disk_id, disk, ids));
+                    }
+                    let ec_res: Vec<(usize, String, Vec<u64>, bool)> = std::thread::scope(|s| {
+                        let hs: Vec<_> = planned
+                            .into_iter()
+                            .map(|(s_idx, disk_id, disk, ids)| {
+                                let shard_ref = &shards[s_idx];
+                                s.spawn(move || {
+                                    let ok = if let Some(ep) = disk.endpoint() {
+                                        crate::worker::remote_write_blocks(
+                                            ep,
+                                            &ids,
+                                            shard_ref,
+                                            block_size,
+                                        )
+                                        .is_ok()
+                                    } else {
+                                        write_blocks_to_disk(
+                                            &disk.path,
+                                            &ids,
+                                            shard_ref,
+                                            block_size,
+                                        )
+                                        .is_ok()
+                                    };
+                                    (s_idx, disk_id, ids, ok)
+                                })
+                            })
+                            .collect();
+                        hs.into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+                    if ec_res.iter().all(|(_, _, _, ok)| *ok) {
+                        let mut rb = BTreeMap::new();
+                        let mut idx_map = BTreeMap::new();
+                        for (s_idx, disk_id, ids, _) in ec_res {
+                            rb.insert(disk_id.clone(), BlockExtents::from(ids));
+                            idx_map.insert(disk_id, s_idx);
+                        }
+                        let next_version = self
+                            .metadata
+                            .files
+                            .get(&vpath)
+                            .map(|e| e.version + 1)
+                            .unwrap_or(1);
+                        let entry = FileEntry {
+                            virtual_path: vpath.clone(),
+                            size,
+                            sha256: sha256.clone(),
+                            version: next_version,
+                            uid: 0,
+                            gid: 0,
+                            mode: 0o644,
+                            replica_blocks: BTreeMap::new(),
+                            chunks: vec![FileChunk {
+                                index: 0,
+                                size,
+                                sha256,
+                                replica_blocks: rb,
+                                ec: Some(stripe),
+                                ec_shard_index: idx_map,
+                            }],
+                        };
+                        self.metadata.files.insert(vpath.clone(), entry.clone());
+                        self.ensure_parent_dirs(&vpath);
+                        if had_old_entry {
+                            self.compact_all_active_disks();
+                        }
+                        self.save_file_and_sync_peers(&vpath, false)?;
+                        return Ok(entry);
+                    }
+                    // Roll back failed EC shard allocations and fall through to replication.
+                    for (_, disk_id, ids, _) in ec_res {
+                        self.metadata
+                            .allocators
+                            .entry(disk_id)
+                            .or_default()
+                            .free(&ids);
+                    }
+                }
+            }
+        }
 
         let chosen_ids = self.select_target_disks(&[], target_count);
         let mut replica_blocks = BTreeMap::new();
@@ -160,6 +266,7 @@ impl ZilogFs {
         }
 
         let mut src = File::open(local_path)?;
+        self.check_parent_dirs_exec(&vpath)?;
         if let Some(old_entry) = self.metadata.files.get(&vpath) {
             check_posix_perm(old_entry.uid, old_entry.gid, old_entry.mode, true, &vpath)?;
         }
@@ -257,6 +364,100 @@ impl ZilogFs {
                 .collect();
             if eligible.is_empty() {
                 eligible = disk_avail.keys().cloned().collect();
+            }
+
+            // Hybrid Erasure Coding (e.g. EC 2+1 on >= 3 active disks for large chunks).
+            if self.ec_enabled_for_chunk(filled as u64, eligible.len()) {
+                let k = self.config.ec_data_shards;
+                let m = self.config.ec_parity_shards;
+                let total_shards = k + m;
+                if let Ok((stripe, shards)) =
+                    crate::ec::encode_stripe(&batch_buf[..filled], k, m, block_size)
+                {
+                    let shard_blocks = stripe.shard_size.div_ceil(block_size);
+                    let shard_bytes = (shard_blocks * block_size) as u64;
+                    let ec_disks = self.select_target_disks_with_load(
+                        &eligible,
+                        &[],
+                        total_shards,
+                        &extra_load,
+                    );
+                    if ec_disks.len() == total_shards {
+                        let mut planned_ec: Vec<(usize, String, DiskConfig, Vec<u64>)> =
+                            Vec::with_capacity(total_shards);
+                        for (s_idx, disk_id) in ec_disks.into_iter().enumerate() {
+                            let disk = self.config.disk_by_id(&disk_id).unwrap().clone();
+                            let block_ids = self
+                                .metadata
+                                .allocators
+                                .entry(disk_id.clone())
+                                .or_default()
+                                .allocate(shard_blocks);
+                            planned_ec.push((s_idx, disk_id, disk, block_ids));
+                        }
+                        let ec_res: Vec<(usize, String, Vec<u64>, bool)> =
+                            std::thread::scope(|s| {
+                                let hs: Vec<_> = planned_ec
+                                    .into_iter()
+                                    .map(|(s_idx, disk_id, disk, block_ids)| {
+                                        let shard_ref = &shards[s_idx];
+                                        s.spawn(move || {
+                                            let ok = if let Some(ep) = disk.endpoint() {
+                                                crate::worker::remote_write_blocks(
+                                                    ep,
+                                                    &block_ids,
+                                                    shard_ref,
+                                                    block_size,
+                                                )
+                                                .is_ok()
+                                            } else {
+                                                write_blocks_to_disk(
+                                                    &disk.path,
+                                                    &block_ids,
+                                                    shard_ref,
+                                                    block_size,
+                                                )
+                                                .is_ok()
+                                            };
+                                            (s_idx, disk_id, block_ids, ok)
+                                        })
+                                    })
+                                    .collect();
+                                hs.into_iter().map(|h| h.join().unwrap()).collect()
+                            });
+                        if ec_res.iter().all(|(_, _, _, ok)| *ok) {
+                            let mut rb = BTreeMap::new();
+                            let mut idx_map = BTreeMap::new();
+                            for (s_idx, disk_id, block_ids, _) in ec_res {
+                                *extra_load.entry(disk_id.clone()).or_insert(0) += shard_blocks;
+                                if let Some(Some(avail)) = disk_avail.get_mut(&disk_id) {
+                                    *avail = avail.saturating_sub(shard_bytes);
+                                }
+                                rb.insert(disk_id.clone(), BlockExtents::from(block_ids));
+                                idx_map.insert(disk_id, s_idx);
+                            }
+                            chunks.push(FileChunk {
+                                index: chunk_idx,
+                                size: filled as u64,
+                                sha256: chunk_sha,
+                                replica_blocks: rb,
+                                ec: Some(stripe),
+                                ec_shard_index: idx_map,
+                            });
+                            chunk_idx += 1;
+                            blocks_written += actual_blocks;
+                            continue;
+                        }
+                        // Roll back failed EC shard allocations and fall through to replication.
+                        for (_, disk_id, block_ids, _) in ec_res {
+                            self.metadata
+                                .allocators
+                                .entry(disk_id)
+                                .or_default()
+                                .free(&block_ids);
+                        }
+                    }
+                }
             }
 
             let chosen =
@@ -426,6 +627,8 @@ impl ZilogFs {
                     .into_iter()
                     .map(|(k, v)| (k, BlockExtents::from(v)))
                     .collect(),
+                ec: None,
+                ec_shard_index: BTreeMap::new(),
             });
             chunk_idx += 1;
             blocks_written += actual_blocks;
@@ -492,27 +695,38 @@ impl ZilogFs {
         let vpath = normalize_virtual_path(virtual_path)?;
 
         // Step 0 (shared read lock only): validate and snapshot settings.
-        let (active_disks, block_size, min_replication, replication_factor, batch_mb) =
-            Self::with_cached_readonly(cfg, |zfs| {
-                let active: Vec<DiskConfig> =
-                    zfs.config.active_disks().into_iter().cloned().collect();
-                if active.len() < zfs.config.min_replication {
-                    return Err(ZilogError::InvalidReplication {
-                        requested: active.len(),
-                        min: zfs.config.min_replication,
-                    });
-                }
-                if let Some(old) = zfs.metadata.files.get(&vpath) {
-                    check_posix_perm(old.uid, old.gid, old.mode, true, &vpath)?;
-                }
-                Ok((
-                    active,
-                    zfs.config.block_size,
-                    zfs.config.min_replication,
-                    zfs.config.replication_factor,
-                    zfs.config.batch_size_mb,
-                ))
-            })?;
+        let (
+            active_disks,
+            block_size,
+            min_replication,
+            replication_factor,
+            batch_mb,
+            ec_data_shards,
+            ec_parity_shards,
+            ec_min_size_mb,
+        ) = Self::with_cached_readonly(cfg, |zfs| {
+            let active: Vec<DiskConfig> =
+                zfs.config.active_disks().into_iter().cloned().collect();
+            if active.len() < zfs.config.min_replication {
+                return Err(ZilogError::InvalidReplication {
+                    requested: active.len(),
+                    min: zfs.config.min_replication,
+                });
+            }
+            if let Some(old) = zfs.metadata.files.get(&vpath) {
+                check_posix_perm(old.uid, old.gid, old.mode, true, &vpath)?;
+            }
+            Ok((
+                active,
+                zfs.config.block_size,
+                zfs.config.min_replication,
+                zfs.config.replication_factor,
+                zfs.config.batch_size_mb,
+                zfs.config.ec_data_shards,
+                zfs.config.ec_parity_shards,
+                zfs.config.ec_min_size_mb,
+            ))
+        })?;
         let target_count = replication_factor.min(active_disks.len());
 
         let mut src = File::open(local_path)?;
@@ -642,6 +856,102 @@ impl ZilogFs {
                 .collect();
             if eligible.is_empty() {
                 eligible = disk_avail.keys().cloned().collect();
+            }
+
+            // Hybrid Erasure Coding (e.g. EC 2+1 on >= 3 active disks for large chunks).
+            if ec_data_shards > 0
+                && ec_parity_shards > 0
+                && (filled as u64) >= (ec_min_size_mb as u64).saturating_mul(1024 * 1024)
+                && eligible.len() >= ec_data_shards + ec_parity_shards
+            {
+                let total_shards = ec_data_shards + ec_parity_shards;
+                if let Ok((stripe, shards)) = crate::ec::encode_stripe(
+                    &batch_buf[..filled],
+                    ec_data_shards,
+                    ec_parity_shards,
+                    block_size,
+                ) {
+                    let shard_blocks = stripe.shard_size.div_ceil(block_size);
+                    let shard_bytes = (shard_blocks * block_size) as u64;
+                    let planned_ec: Vec<(usize, String, DiskConfig, Vec<u64>)> = {
+                        let _lock = Self::lock_cluster(cfg)?;
+                        Self::with_cached_mut(cfg, |zfs| {
+                            let chosen = zfs.select_target_disks_with_load(
+                                &eligible,
+                                &[],
+                                total_shards,
+                                &extra_load,
+                            );
+                            if chosen.len() < total_shards {
+                                return Ok(Vec::new());
+                            }
+                            let mut out = Vec::with_capacity(total_shards);
+                            for (s_idx, disk_id) in chosen.into_iter().enumerate() {
+                                let disk = zfs.config.disk_by_id(&disk_id).unwrap().clone();
+                                let ids = zfs
+                                    .metadata
+                                    .allocators
+                                    .entry(disk_id.clone())
+                                    .or_default()
+                                    .allocate(shard_blocks);
+                                out.push((s_idx, disk_id, disk, ids));
+                            }
+                            Ok(out)
+                        })?
+                    };
+                    if planned_ec.len() == total_shards {
+                        let ec_res: Vec<(usize, String, Vec<u64>, bool)> =
+                            std::thread::scope(|s| {
+                                let w = &write_one;
+                                let hs: Vec<_> = planned_ec
+                                    .into_iter()
+                                    .map(|(s_idx, disk_id, disk, ids)| {
+                                        let shard_ref = &shards[s_idx];
+                                        s.spawn(move || {
+                                            let ok = w(&disk, &ids, shard_ref);
+                                            (s_idx, disk_id, ids, ok)
+                                        })
+                                    })
+                                    .collect();
+                                hs.into_iter().map(|h| h.join().unwrap()).collect()
+                            });
+                        if ec_res.iter().all(|(_, _, _, ok)| *ok) {
+                            let mut rb = BTreeMap::new();
+                            let mut idx_map = BTreeMap::new();
+                            for (s_idx, disk_id, ids, _) in ec_res {
+                                *extra_load.entry(disk_id.clone()).or_insert(0) += shard_blocks;
+                                if let Some(Some(avail)) = disk_avail.get_mut(&disk_id) {
+                                    *avail = avail.saturating_sub(shard_bytes);
+                                }
+                                rb.insert(disk_id.clone(), BlockExtents::from(ids));
+                                idx_map.insert(disk_id, s_idx);
+                            }
+                            chunks.push(FileChunk {
+                                index: chunk_idx,
+                                size: filled as u64,
+                                sha256: chunk_sha,
+                                replica_blocks: rb,
+                                ec: Some(stripe),
+                                ec_shard_index: idx_map,
+                            });
+                            chunk_idx += 1;
+                            blocks_written += actual_blocks;
+                            continue;
+                        }
+                        // Roll back failed EC shard allocations and fall through to replication.
+                        let _lock = Self::lock_cluster(cfg)?;
+                        Self::with_cached_mut(cfg, |zfs| {
+                            for (_, did, ids, _) in &ec_res {
+                                zfs.metadata
+                                    .allocators
+                                    .entry(did.clone())
+                                    .or_default()
+                                    .free(ids);
+                            }
+                            Ok(())
+                        })?;
+                    }
+                }
             }
 
             // Short cluster + write-lock: pick disks + allocate block ids.
@@ -789,6 +1099,8 @@ impl ZilogFs {
                     .into_iter()
                     .map(|(k, v)| (k, BlockExtents::from(v)))
                     .collect(),
+                ec: None,
+                ec_shard_index: BTreeMap::new(),
             });
             chunk_idx += 1;
             blocks_written += actual_blocks;
@@ -832,6 +1144,7 @@ impl ZilogFs {
     /// Reads and checksum-verifies a file by reassembling its blocks from any healthy active replica.
     pub fn get(&self, virtual_path: &str) -> Result<Vec<u8>> {
         let vpath = normalize_virtual_path(virtual_path)?;
+        self.check_parent_dirs_exec(&vpath)?;
         let entry = self
             .metadata
             .files
@@ -848,6 +1161,7 @@ impl ZilogFs {
     /// Streams a checksum-verified file to `writer` in `block_size` chunks (O(block_size) RAM).
     pub fn get_to_writer(&self, virtual_path: &str, writer: &mut dyn Write) -> Result<u64> {
         let vpath = normalize_virtual_path(virtual_path)?;
+        self.check_parent_dirs_exec(&vpath)?;
         let entry = self
             .metadata
             .files
@@ -869,21 +1183,96 @@ impl ZilogFs {
         }
 
         for chunk in &entry.chunks {
-            self.stream_replica_map_to_writer(
-                &entry.virtual_path,
+            if chunk.ec.is_some() {
+                let data = self.read_ec_chunk(&entry.virtual_path, chunk)?;
+                writer.write_all(&data)?;
+            } else {
+                self.stream_replica_map_to_writer(
+                    &entry.virtual_path,
+                    &chunk.replica_blocks,
+                    chunk.size,
+                    &chunk.sha256,
+                    writer,
+                )?;
+            }
+        }
+        Ok(entry.size)
+    }
+
+    pub(super) fn ec_enabled_for_chunk(&self, chunk_size: u64, eligible_disks: usize) -> bool {
+        let k = self.config.ec_data_shards;
+        let m = self.config.ec_parity_shards;
+        k >= 1
+            && m >= 1
+            && eligible_disks >= k + m
+            && chunk_size >= (self.config.ec_min_size_mb as u64) * 1024 * 1024
+    }
+
+    /// Reads and reconstructs an erasure-coded chunk (tolerating up to `m` missing/corrupt shards).
+    fn read_ec_chunk(&self, vpath: &str, chunk: &FileChunk) -> Result<Vec<u8>> {
+        let Some(stripe) = chunk.ec.as_ref() else {
+            return self.read_verified_from_map(
+                vpath,
                 &chunk.replica_blocks,
                 chunk.size,
                 &chunk.sha256,
-                writer,
-            )?;
+                None,
+            );
+        };
+        let total = stripe.data_shards + stripe.parity_shards;
+        let block_size = self.config.block_size;
+        let mut shards: Vec<Option<Vec<u8>>> = vec![None; total];
+        for (disk_id, &s_idx) in &chunk.ec_shard_index {
+            if s_idx >= total {
+                continue;
+            }
+            let Some(blocks) = chunk.replica_blocks.get(disk_id) else {
+                continue;
+            };
+            let Some(disk) = self.config.disk_by_id(disk_id) else {
+                continue;
+            };
+            if disk.state != DiskState::Active {
+                continue;
+            }
+            let expanded = blocks.to_ids();
+            let read_res = if let Some(ep) = disk.endpoint() {
+                crate::worker::remote_read_blocks(
+                    ep,
+                    &expanded,
+                    stripe.shard_size as u64,
+                    block_size,
+                )
+            } else {
+                read_blocks_from_disk(
+                    &disk.path,
+                    &expanded,
+                    stripe.shard_size as u64,
+                    block_size,
+                )
+                .map_err(ZilogError::Io)
+            };
+            if let Ok(bytes) = read_res && bytes.len() == stripe.shard_size {
+                shards[s_idx] = Some(bytes);
+            }
         }
-        Ok(entry.size)
+        let data = crate::ec::decode_stripe(stripe, shards)?;
+        if !chunk.sha256.is_empty() && compute_sha256(&data) != chunk.sha256 {
+            return Err(ZilogError::ChecksumMismatch {
+                path: vpath.to_string(),
+                disk_id: "ec-stripe".to_string(),
+                expected: chunk.sha256.clone(),
+                actual: compute_sha256(&data),
+            });
+        }
+        Ok(data)
     }
 
     /// Reads a byte range `[offset, offset + len)` from a virtual file by fetching only the
     /// overlapping blocks (instead of loading entire 128 MiB chunks).
     pub fn read_range(&self, virtual_path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
         let vpath = normalize_virtual_path(virtual_path)?;
+        self.check_parent_dirs_exec(&vpath)?;
         let entry = self
             .metadata
             .files
@@ -913,13 +1302,18 @@ impl ZilogFs {
             if chunk_end > offset && cursor < target_end {
                 let rel_start = offset.saturating_sub(cursor);
                 let rel_end = target_end.min(chunk_end) - cursor;
-                let part = self.read_range_from_map(
-                    &vpath,
-                    &chunk.replica_blocks,
-                    chunk.size,
-                    rel_start,
-                    rel_end,
-                )?;
+                let part = if chunk.ec.is_some() {
+                    let full = self.read_ec_chunk(&vpath, chunk)?;
+                    full[rel_start as usize..rel_end as usize].to_vec()
+                } else {
+                    self.read_range_from_map(
+                        &vpath,
+                        &chunk.replica_blocks,
+                        chunk.size,
+                        rel_start,
+                        rel_end,
+                    )?
+                };
                 out.extend_from_slice(&part);
             }
             cursor = chunk_end;
@@ -1223,24 +1617,41 @@ impl ZilogFs {
             return;
         }
         let mut used_per_disk: HashMap<String, HashSet<u64>> = HashMap::new();
+        let mut max_used_per_disk: HashMap<String, u64> = HashMap::new();
         for entry in self.metadata.files.values() {
             for (disk_id, blocks) in &entry.replica_blocks {
-                used_per_disk
-                    .entry(disk_id.clone())
-                    .or_default()
-                    .extend(blocks.iter());
+                let set = used_per_disk.entry(disk_id.clone()).or_default();
+                let mx = max_used_per_disk.entry(disk_id.clone()).or_insert(0);
+                for b in blocks.iter() {
+                    set.insert(b);
+                    if b + 1 > *mx {
+                        *mx = b + 1;
+                    }
+                }
             }
             for chunk in &entry.chunks {
                 for (disk_id, blocks) in &chunk.replica_blocks {
-                    used_per_disk
-                        .entry(disk_id.clone())
-                        .or_default()
-                        .extend(blocks.iter());
+                    let set = used_per_disk.entry(disk_id.clone()).or_default();
+                    let mx = max_used_per_disk.entry(disk_id.clone()).or_insert(0);
+                    for b in blocks.iter() {
+                        set.insert(b);
+                        if b + 1 > *mx {
+                            *mx = b + 1;
+                        }
+                    }
                 }
             }
         }
         for (disk_id, alloc) in &mut self.metadata.allocators {
             let used = used_per_disk.get(disk_id);
+            let min_next = max_used_per_disk.get(disk_id).copied().unwrap_or(0);
+            if alloc.next_block < min_next {
+                alloc.next_block = min_next;
+            }
+            // Never allow live referenced blocks to remain in free_blocks.
+            if let Some(u) = used {
+                alloc.free_blocks.retain(|b| !u.contains(b));
+            }
             let free_set: HashSet<u64> = alloc.free_blocks.iter().copied().collect();
             for blk in 0..alloc.next_block {
                 let is_used = used.is_some_and(|u| u.contains(&blk));
@@ -1357,14 +1768,25 @@ pub(crate) fn read_blocks_from_disk(
 ) -> std::io::Result<Vec<u8>> {
     let blk_path = disk_path.join(BLOCK_FILE);
     let mut file = OpenOptions::new().read(true).open(&blk_path)?;
-    let mut out = Vec::with_capacity(total_size as usize);
-    let mut buf = vec![0u8; block_size];
+    let total_bytes = block_ids.len().saturating_mul(block_size);
+    let mut out = vec![0u8; total_bytes];
+    let mut i = 0usize;
 
-    for &block_id in block_ids {
-        let offset = block_id * block_size as u64;
+    // Coalesce contiguous block runs into large sequential reads instead of 4 KiB per-block syscalls.
+    while i < block_ids.len() {
+        let start_blk = block_ids[i];
+        let mut run_len = 1usize;
+        while i + run_len < block_ids.len()
+            && block_ids[i + run_len] == start_blk + run_len as u64
+        {
+            run_len += 1;
+        }
+        let offset = start_blk * block_size as u64;
+        let byte_start = i * block_size;
+        let byte_end = byte_start + run_len * block_size;
         file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(&mut buf)?;
-        out.extend_from_slice(&buf);
+        file.read_exact(&mut out[byte_start..byte_end])?;
+        i += run_len;
     }
 
     out.truncate(total_size as usize);

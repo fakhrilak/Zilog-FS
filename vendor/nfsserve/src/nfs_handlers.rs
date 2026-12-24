@@ -268,6 +268,18 @@ pub async fn nfsproc3_lookup(
         Ok(v) => nfs::post_op_attr::attributes(v),
         Err(_) => nfs::post_op_attr::Void,
     };
+    let name_bytes: &[u8] = dirops.name.as_ref();
+    if name_bytes != b"." && name_bytes != b".." {
+        if let nfs::post_op_attr::attributes(ref a) = dir_attr {
+            if !check_access_with_policy(context, dirid, a, ACCESS3_LOOKUP).await {
+                debug!("lookup permission denied {:?}({:?}) uid={}", xid, dirops.name, context.auth.uid);
+                make_success_reply(xid).serialize(output)?;
+                nfs::nfsstat3::NFS3ERR_ACCES.serialize(output)?;
+                dir_attr.serialize(output)?;
+                return Ok(());
+            }
+        }
+    }
     match context.vfs.lookup(dirid, &dirops.name).await {
         Ok(fid) => {
             let obj_attr = match context.vfs.getattr(fid).await {
@@ -360,6 +372,15 @@ pub async fn nfsproc3_read(
         Ok(v) => nfs::post_op_attr::attributes(v),
         Err(_) => nfs::post_op_attr::Void,
     };
+    if let nfs::post_op_attr::attributes(ref a) = obj_attr {
+        if !check_access_with_policy(context, id, a, ACCESS3_READ).await {
+            debug!("read permission denied {:?} uid={}", xid, context.auth.uid);
+            make_success_reply(xid).serialize(output)?;
+            nfs::nfsstat3::NFS3ERR_ACCES.serialize(output)?;
+            obj_attr.serialize(output)?;
+            return Ok(());
+        }
+    }
     match context.vfs.read(id, args.offset, args.count).await {
         Ok((bytes, eof)) => {
             let res = READ3resok {
@@ -490,6 +511,77 @@ const ACCESS3_EXECUTE: u32 = 0x0020;
  };
 */
 
+fn compute_mode_bits(attr: &nfs::fattr3, auth: &auth_unix) -> u32 {
+    if auth.uid == 0 {
+        return 0o7;
+    }
+    if auth.uid == attr.uid {
+        (attr.mode >> 6) & 0o7
+    } else if auth.gid == attr.gid || auth.gids.contains(&attr.gid) {
+        (attr.mode >> 3) & 0o7
+    } else {
+        attr.mode & 0o7
+    }
+}
+
+fn compute_allowed_access(attr: &nfs::fattr3, auth: &auth_unix, is_rw: bool) -> u32 {
+    let bits = compute_mode_bits(attr, auth);
+    let r = (bits & 0o4) != 0;
+    let w = (bits & 0o2) != 0;
+    let x = (bits & 0o1) != 0;
+    let mut mask = 0u32;
+    match attr.ftype {
+        nfs::ftype3::NF3DIR => {
+            if r {
+                mask |= ACCESS3_READ;
+            }
+            if x {
+                mask |= ACCESS3_LOOKUP | ACCESS3_EXECUTE;
+            }
+            if is_rw && w {
+                mask |= ACCESS3_MODIFY | ACCESS3_EXTEND | ACCESS3_DELETE;
+            }
+        },
+        _ => {
+            if r {
+                mask |= ACCESS3_READ;
+            }
+            if is_rw && w {
+                mask |= ACCESS3_MODIFY | ACCESS3_EXTEND;
+            }
+            if x {
+                mask |= ACCESS3_EXECUTE;
+            }
+            if is_rw && (w || auth.uid == 0) {
+                mask |= ACCESS3_DELETE;
+            }
+        },
+    }
+    if !is_rw {
+        mask &= ACCESS3_READ | ACCESS3_LOOKUP;
+    }
+    mask
+}
+
+fn has_access(attr: &nfs::fattr3, auth: &auth_unix, needed: u32) -> bool {
+    (compute_allowed_access(attr, auth, true) & needed) == needed
+}
+
+async fn check_access_with_policy(
+    context: &RPCContext,
+    id: nfs::fileid3,
+    attr: &nfs::fattr3,
+    needed: u32,
+) -> bool {
+    if context.auth.uid == 0 {
+        return true;
+    }
+    if let Some(allowed) = context.vfs.check_policy(id, &context.auth, needed).await {
+        return allowed;
+    }
+    has_access(attr, &context.auth, needed)
+}
+
 pub async fn nfsproc3_access(
     xid: u32,
     input: &mut impl Read,
@@ -516,8 +608,35 @@ pub async fn nfsproc3_access(
         Ok(v) => nfs::post_op_attr::attributes(v),
         Err(_) => nfs::post_op_attr::Void,
     };
-    // TODO better checks here
-    if !matches!(context.vfs.capabilities(), VFSCapabilities::ReadWrite) {
+    let is_rw = matches!(context.vfs.capabilities(), VFSCapabilities::ReadWrite);
+    if let nfs::post_op_attr::attributes(ref a) = obj_attr {
+        if context.auth.uid == 0 {
+            if !is_rw {
+                access &= ACCESS3_READ | ACCESS3_LOOKUP;
+            }
+        } else {
+            let mut allowed = 0u32;
+            let checks: &[(u32, u32)] = &[
+                (ACCESS3_READ, ACCESS3_READ),
+                (ACCESS3_LOOKUP, ACCESS3_LOOKUP),
+                (ACCESS3_EXECUTE, ACCESS3_EXECUTE),
+                (ACCESS3_MODIFY, ACCESS3_MODIFY),
+                (ACCESS3_EXTEND, ACCESS3_EXTEND),
+                (ACCESS3_DELETE, ACCESS3_DELETE),
+            ];
+            for &(bit, req_bit) in checks {
+                if (access & bit) != 0 {
+                    if !is_rw && bit != ACCESS3_READ && bit != ACCESS3_LOOKUP {
+                        continue;
+                    }
+                    if check_access_with_policy(context, id, a, req_bit).await {
+                        allowed |= bit;
+                    }
+                }
+            }
+            access = allowed;
+        }
+    } else if !is_rw {
         access &= ACCESS3_READ | ACCESS3_LOOKUP;
     }
     debug!(" {:?} ---> {:?}", xid, access);
@@ -795,6 +914,15 @@ pub async fn nfsproc3_readdirplus(
         Ok(v) => nfs::post_op_attr::attributes(v),
         Err(_) => nfs::post_op_attr::Void,
     };
+    if let Ok(ref a) = dir_attr_maybe {
+        if !check_access_with_policy(context, dirid, a, ACCESS3_READ).await {
+            debug!("readdirplus permission denied {:?} uid={}", xid, context.auth.uid);
+            make_success_reply(xid).serialize(output)?;
+            nfs::nfsstat3::NFS3ERR_ACCES.serialize(output)?;
+            dir_attr.serialize(output)?;
+            return Ok(());
+        }
+    }
 
     let dirversion = if let Ok(ref dir_attr) = dir_attr_maybe {
         let cvf_version = (dir_attr.mtime.seconds as u64) << 32 | (dir_attr.mtime.nseconds as u64);
@@ -980,6 +1108,15 @@ pub async fn nfsproc3_readdir(
         Ok(v) => nfs::post_op_attr::attributes(v),
         Err(_) => nfs::post_op_attr::Void,
     };
+    if let Ok(ref a) = dir_attr_maybe {
+        if !check_access_with_policy(context, dirid, a, ACCESS3_READ).await {
+            debug!("readdir permission denied {:?} uid={}", xid, context.auth.uid);
+            make_success_reply(xid).serialize(output)?;
+            nfs::nfsstat3::NFS3ERR_ACCES.serialize(output)?;
+            dir_attr.serialize(output)?;
+            return Ok(());
+        }
+    }
 
     let dirversion = if let Ok(ref dir_attr) = dir_attr_maybe {
         let cvf_version = (dir_attr.mtime.seconds as u64) << 32 | (dir_attr.mtime.nseconds as u64);
@@ -1173,8 +1310,9 @@ pub async fn nfsproc3_write(
     let id = id.unwrap();
 
     // get the object attributes before the write
-    let pre_obj_attr = match context.vfs.getattr(id).await {
-        Ok(v) => {
+    let pre_obj_attr_val = context.vfs.getattr(id).await.ok();
+    let pre_obj_attr = match pre_obj_attr_val {
+        Some(ref v) => {
             let wccattr = nfs::wcc_attr {
                 size: v.size,
                 mtime: v.mtime,
@@ -1182,8 +1320,21 @@ pub async fn nfsproc3_write(
             };
             nfs::pre_op_attr::attributes(wccattr)
         },
-        Err(_) => nfs::pre_op_attr::Void,
+        None => nfs::pre_op_attr::Void,
     };
+    if let Some(ref v) = pre_obj_attr_val {
+        if !check_access_with_policy(context, id, v, ACCESS3_MODIFY).await {
+            debug!("write permission denied {:?} uid={}", xid, context.auth.uid);
+            let wcc = nfs::wcc_data {
+                before: pre_obj_attr,
+                after: nfs::post_op_attr::attributes(v.clone()),
+            };
+            make_success_reply(xid).serialize(output)?;
+            nfs::nfsstat3::NFS3ERR_ACCES.serialize(output)?;
+            wcc.serialize(output)?;
+            return Ok(());
+        }
+    }
 
     match context.vfs.write(id, args.offset, &args.data).await {
         Ok(fattr) => {
@@ -1298,15 +1449,8 @@ pub async fn nfsproc3_create(
     let dirid = dirid.unwrap();
 
     // get the object attributes before the write
-    let pre_dir_attr = match context.vfs.getattr(dirid).await {
-        Ok(v) => {
-            let wccattr = nfs::wcc_attr {
-                size: v.size,
-                mtime: v.mtime,
-                ctime: v.ctime,
-            };
-            nfs::pre_op_attr::attributes(wccattr)
-        },
+    let pre_dir_attr_val = match context.vfs.getattr(dirid).await {
+        Ok(v) => v,
         Err(stat) => {
             error!("Cannot stat directory");
             make_success_reply(xid).serialize(output)?;
@@ -1315,6 +1459,22 @@ pub async fn nfsproc3_create(
             return Ok(());
         },
     };
+    let pre_dir_attr = nfs::pre_op_attr::attributes(nfs::wcc_attr {
+        size: pre_dir_attr_val.size,
+        mtime: pre_dir_attr_val.mtime,
+        ctime: pre_dir_attr_val.ctime,
+    });
+    if !check_access_with_policy(context, dirid, &pre_dir_attr_val, ACCESS3_MODIFY | ACCESS3_LOOKUP).await {
+        debug!("create permission denied {:?} uid={}", xid, context.auth.uid);
+        let wcc = nfs::wcc_data {
+            before: pre_dir_attr,
+            after: nfs::post_op_attr::attributes(pre_dir_attr_val),
+        };
+        make_success_reply(xid).serialize(output)?;
+        nfs::nfsstat3::NFS3ERR_ACCES.serialize(output)?;
+        wcc.serialize(output)?;
+        return Ok(());
+    }
     let mut target_attributes = nfs::sattr3::default();
 
     match createhow {
@@ -1347,6 +1507,13 @@ pub async fn nfsproc3_create(
         createmode3::EXCLUSIVE => {
             debug!("create exclusive");
         },
+    }
+
+    if matches!(target_attributes.uid, nfs::set_uid3::Void) {
+        target_attributes.uid = nfs::set_uid3::uid(context.auth.uid);
+    }
+    if matches!(target_attributes.gid, nfs::set_gid3::Void) {
+        target_attributes.gid = nfs::set_gid3::gid(context.auth.gid);
     }
 
     let fid: Result<nfs::fileid3, nfs::nfsstat3>;
@@ -1479,16 +1646,8 @@ pub async fn nfsproc3_setattr(
 
     let ctime;
 
-    let pre_op_attr = match context.vfs.getattr(id).await {
-        Ok(v) => {
-            let wccattr = nfs::wcc_attr {
-                size: v.size,
-                mtime: v.mtime,
-                ctime: v.ctime,
-            };
-            ctime = v.ctime;
-            nfs::pre_op_attr::attributes(wccattr)
-        },
+    let pre_op_attr_val = match context.vfs.getattr(id).await {
+        Ok(v) => v,
         Err(stat) => {
             make_success_reply(xid).serialize(output)?;
             stat.serialize(output)?;
@@ -1496,6 +1655,38 @@ pub async fn nfsproc3_setattr(
             return Ok(());
         },
     };
+    ctime = pre_op_attr_val.ctime;
+    let pre_op_attr = nfs::pre_op_attr::attributes(nfs::wcc_attr {
+        size: pre_op_attr_val.size,
+        mtime: pre_op_attr_val.mtime,
+        ctime: pre_op_attr_val.ctime,
+    });
+    if context.auth.uid != 0 {
+        let changing_owner = !matches!(args.new_attribute.uid, nfs::set_uid3::Void)
+            || !matches!(args.new_attribute.gid, nfs::set_gid3::Void);
+        let changing_mode = !matches!(args.new_attribute.mode, nfs::set_mode3::Void);
+        let changing_size = !matches!(args.new_attribute.size, nfs::set_size3::Void);
+        if changing_owner || (changing_mode && context.auth.uid != pre_op_attr_val.uid) {
+            let wcc = nfs::wcc_data {
+                before: pre_op_attr,
+                after: nfs::post_op_attr::attributes(pre_op_attr_val),
+            };
+            make_success_reply(xid).serialize(output)?;
+            nfs::nfsstat3::NFS3ERR_PERM.serialize(output)?;
+            wcc.serialize(output)?;
+            return Ok(());
+        }
+        if changing_size && !check_access_with_policy(context, id, &pre_op_attr_val, ACCESS3_MODIFY).await {
+            let wcc = nfs::wcc_data {
+                before: pre_op_attr,
+                after: nfs::post_op_attr::attributes(pre_op_attr_val),
+            };
+            make_success_reply(xid).serialize(output)?;
+            nfs::nfsstat3::NFS3ERR_ACCES.serialize(output)?;
+            wcc.serialize(output)?;
+            return Ok(());
+        }
+    }
     // handle the guard
     match args.guard {
         sattrguard3::Void => {},
@@ -1587,15 +1778,8 @@ pub async fn nfsproc3_remove(
     let dirid = dirid.unwrap();
 
     // get the object attributes before the write
-    let pre_dir_attr = match context.vfs.getattr(dirid).await {
-        Ok(v) => {
-            let wccattr = nfs::wcc_attr {
-                size: v.size,
-                mtime: v.mtime,
-                ctime: v.ctime,
-            };
-            nfs::pre_op_attr::attributes(wccattr)
-        },
+    let pre_dir_attr_val = match context.vfs.getattr(dirid).await {
+        Ok(v) => v,
         Err(stat) => {
             error!("Cannot stat directory");
             make_success_reply(xid).serialize(output)?;
@@ -1604,6 +1788,22 @@ pub async fn nfsproc3_remove(
             return Ok(());
         },
     };
+    let pre_dir_attr = nfs::pre_op_attr::attributes(nfs::wcc_attr {
+        size: pre_dir_attr_val.size,
+        mtime: pre_dir_attr_val.mtime,
+        ctime: pre_dir_attr_val.ctime,
+    });
+    if !check_access_with_policy(context, dirid, &pre_dir_attr_val, ACCESS3_MODIFY | ACCESS3_LOOKUP).await {
+        debug!("remove permission denied {:?} uid={}", xid, context.auth.uid);
+        let wcc = nfs::wcc_data {
+            before: pre_dir_attr,
+            after: nfs::post_op_attr::attributes(pre_dir_attr_val),
+        };
+        make_success_reply(xid).serialize(output)?;
+        nfs::nfsstat3::NFS3ERR_ACCES.serialize(output)?;
+        wcc.serialize(output)?;
+        return Ok(());
+    }
 
     // delete!
     let res = context.vfs.remove(dirid, &dirops.name).await;
@@ -1712,15 +1912,8 @@ pub async fn nfsproc3_rename(
     let to_dirid = to_dirid.unwrap();
 
     // get the object attributes before the write
-    let pre_from_dir_attr = match context.vfs.getattr(from_dirid).await {
-        Ok(v) => {
-            let wccattr = nfs::wcc_attr {
-                size: v.size,
-                mtime: v.mtime,
-                ctime: v.ctime,
-            };
-            nfs::pre_op_attr::attributes(wccattr)
-        },
+    let pre_from_dir_attr_val = match context.vfs.getattr(from_dirid).await {
+        Ok(v) => v,
         Err(stat) => {
             error!("Cannot stat directory");
             make_success_reply(xid).serialize(output)?;
@@ -1729,17 +1922,15 @@ pub async fn nfsproc3_rename(
             return Ok(());
         },
     };
+    let pre_from_dir_attr = nfs::pre_op_attr::attributes(nfs::wcc_attr {
+        size: pre_from_dir_attr_val.size,
+        mtime: pre_from_dir_attr_val.mtime,
+        ctime: pre_from_dir_attr_val.ctime,
+    });
 
     // get the object attributes before the write
-    let pre_to_dir_attr = match context.vfs.getattr(to_dirid).await {
-        Ok(v) => {
-            let wccattr = nfs::wcc_attr {
-                size: v.size,
-                mtime: v.mtime,
-                ctime: v.ctime,
-            };
-            nfs::pre_op_attr::attributes(wccattr)
-        },
+    let pre_to_dir_attr_val = match context.vfs.getattr(to_dirid).await {
+        Ok(v) => v,
         Err(stat) => {
             error!("Cannot stat directory");
             make_success_reply(xid).serialize(output)?;
@@ -1748,6 +1939,29 @@ pub async fn nfsproc3_rename(
             return Ok(());
         },
     };
+    let pre_to_dir_attr = nfs::pre_op_attr::attributes(nfs::wcc_attr {
+        size: pre_to_dir_attr_val.size,
+        mtime: pre_to_dir_attr_val.mtime,
+        ctime: pre_to_dir_attr_val.ctime,
+    });
+    if !check_access_with_policy(context, from_dirid, &pre_from_dir_attr_val, ACCESS3_MODIFY | ACCESS3_LOOKUP).await
+        || !check_access_with_policy(context, to_dirid, &pre_to_dir_attr_val, ACCESS3_MODIFY | ACCESS3_LOOKUP).await
+    {
+        debug!("rename permission denied {:?} uid={}", xid, context.auth.uid);
+        let from_wcc_res = nfs::wcc_data {
+            before: pre_from_dir_attr,
+            after: nfs::post_op_attr::attributes(pre_from_dir_attr_val),
+        };
+        let to_wcc_res = nfs::wcc_data {
+            before: pre_to_dir_attr,
+            after: nfs::post_op_attr::attributes(pre_to_dir_attr_val),
+        };
+        make_success_reply(xid).serialize(output)?;
+        nfs::nfsstat3::NFS3ERR_ACCES.serialize(output)?;
+        from_wcc_res.serialize(output)?;
+        to_wcc_res.serialize(output)?;
+        return Ok(());
+    }
 
     // rename!
     let res = context.vfs.rename(from_dirid, &fromdirops.name, to_dirid, &todirops.name).await;
@@ -1861,15 +2075,8 @@ pub async fn nfsproc3_mkdir(
     let dirid = dirid.unwrap();
 
     // get the object attributes before the write
-    let pre_dir_attr = match context.vfs.getattr(dirid).await {
-        Ok(v) => {
-            let wccattr = nfs::wcc_attr {
-                size: v.size,
-                mtime: v.mtime,
-                ctime: v.ctime,
-            };
-            nfs::pre_op_attr::attributes(wccattr)
-        },
+    let pre_dir_attr_val = match context.vfs.getattr(dirid).await {
+        Ok(v) => v,
         Err(stat) => {
             error!("Cannot stat directory");
             make_success_reply(xid).serialize(output)?;
@@ -1878,6 +2085,22 @@ pub async fn nfsproc3_mkdir(
             return Ok(());
         },
     };
+    let pre_dir_attr = nfs::pre_op_attr::attributes(nfs::wcc_attr {
+        size: pre_dir_attr_val.size,
+        mtime: pre_dir_attr_val.mtime,
+        ctime: pre_dir_attr_val.ctime,
+    });
+    if !check_access_with_policy(context, dirid, &pre_dir_attr_val, ACCESS3_MODIFY | ACCESS3_LOOKUP).await {
+        debug!("mkdir permission denied {:?} uid={}", xid, context.auth.uid);
+        let wcc = nfs::wcc_data {
+            before: pre_dir_attr,
+            after: nfs::post_op_attr::attributes(pre_dir_attr_val),
+        };
+        make_success_reply(xid).serialize(output)?;
+        nfs::nfsstat3::NFS3ERR_ACCES.serialize(output)?;
+        wcc.serialize(output)?;
+        return Ok(());
+    }
 
     let res = context.vfs.mkdir(dirid, &args.dirops.name).await;
 

@@ -79,6 +79,7 @@ pub struct DiskUsage {
     pub description: Option<String>,
     pub exists: bool,
     pub blk_bytes: u64,
+    pub blk_allocated_bytes: Option<u64>,
     pub meta_bytes: u64,
     pub fs_total_bytes: Option<u64>,
     pub fs_avail_bytes: Option<u64>,
@@ -148,6 +149,7 @@ impl ZilogFs {
             Some(acquire_cluster_lock(&config_path, false)?)
         };
         let config = ZilogConfig::load(&config_path)?;
+        crate::worker::set_client_token(&config.cluster_token);
         let active = config.active_disks();
         if !readonly {
             for disk in &active {
@@ -158,7 +160,10 @@ impl ZilogFs {
                 }
             }
         }
-        let metadata = ClusterMetadata::load_for_master(&config_path, &active)?;
+        let mut metadata = ClusterMetadata::load_for_master(&config_path, &active)?;
+        if !readonly {
+            apply_allocator_high_water(&config_path, &mut metadata.allocators);
+        }
         Ok(Self {
             config_path,
             config,
@@ -226,16 +231,30 @@ impl ZilogFs {
         ensure_shared_state(&mut guard, cfg, cur_stamp)?;
         let state = guard.get_mut(cfg).expect("cached state initialized");
         let res = f(&mut state.zfs);
+        // Always record the highest `next_block` handed out per disk so a subsequent cache
+        // reload (e.g. after a checkpoint or error) can NEVER roll `next_block` backwards
+        // and collide with an in-flight upload's blocks.
+        record_allocator_high_water(cfg, &state.zfs.metadata.allocators);
         if res.is_ok() {
             let new_stamp = shared_cluster_stamp(cfg);
             state.edits_offset = new_stamp.2.1;
             state.stamp = new_stamp;
         } else {
-            // Invalidate on error so next op reloads clean state.
-            if let Err(e) = &res {
-                eprintln!("zilog: with_cached_mut error -> cache invalidated: {e}");
+            // Only invalidate cache on I/O or DB errors; application errors (e.g. FileNotFound,
+            // PermissionDenied) do not corrupt in-memory metadata or in-flight allocations.
+            let should_invalidate = matches!(
+                &res,
+                Err(crate::error::ZilogError::Io(_))
+                    | Err(crate::error::ZilogError::Sqlite(_))
+                    | Err(crate::error::ZilogError::MetadataDb(_))
+                    | Err(crate::error::ZilogError::MetadataJson(_))
+            );
+            if should_invalidate {
+                if let Err(e) = &res {
+                    eprintln!("zilog: with_cached_mut error -> cache invalidated: {e}");
+                }
+                guard.remove(cfg);
             }
-            guard.remove(cfg);
         }
         res
     }
@@ -387,7 +406,8 @@ impl ZilogFs {
 }
 
 type SharedFileStamp = (Option<std::time::SystemTime>, u64);
-type SharedClusterStamp = (SharedFileStamp, SharedFileStamp, SharedFileStamp);
+type SharedMetaStamp = (u64, u64);
+type SharedClusterStamp = (SharedFileStamp, SharedMetaStamp, SharedFileStamp);
 
 struct SharedCachedState {
     stamp: SharedClusterStamp,
@@ -402,10 +422,28 @@ fn shared_stamp_of(p: &Path) -> SharedFileStamp {
     }
 }
 
+/// Uses `(inode, len)` for `zilog-fs.meta` because `redb::Database::open()` updates the file's
+/// `mtime` even on read-only opens; `save_for_master()` always replaces via atomic rename (new inode).
+fn shared_meta_stamp_of(p: &Path) -> SharedMetaStamp {
+    match fs::metadata(p) {
+        Ok(m) => {
+            #[cfg(unix)]
+            let ino = {
+                use std::os::unix::fs::MetadataExt;
+                m.ino()
+            };
+            #[cfg(not(unix))]
+            let ino = 0u64;
+            (ino, m.len())
+        }
+        Err(_) => (0, 0),
+    }
+}
+
 fn shared_cluster_stamp(cfg: &Path) -> SharedClusterStamp {
     (
         shared_stamp_of(cfg),
-        shared_stamp_of(&ClusterMetadata::master_meta_path(cfg)),
+        shared_meta_stamp_of(&ClusterMetadata::master_meta_path(cfg)),
         shared_stamp_of(&ClusterMetadata::edits_path(cfg)),
     )
 }
@@ -416,6 +454,58 @@ fn shared_state_cache(
         std::sync::RwLock<std::collections::HashMap<PathBuf, SharedCachedState>>,
     > = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+fn allocator_high_water(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(PathBuf, String), u64>> {
+    static HW: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(PathBuf, String), u64>>,
+    > = std::sync::OnceLock::new();
+    HW.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn record_allocator_high_water(
+    cfg: &Path,
+    allocators: &std::collections::BTreeMap<String, crate::metadata::DiskAllocator>,
+) {
+    let mut hw = allocator_high_water().lock().unwrap_or_else(|e| e.into_inner());
+    for (disk_id, alloc) in allocators {
+        let entry = hw
+            .entry((cfg.to_path_buf(), disk_id.clone()))
+            .or_insert(0);
+        if alloc.next_block > *entry {
+            *entry = alloc.next_block;
+        }
+    }
+}
+
+fn reset_allocator_high_water(
+    cfg: &Path,
+    allocators: &std::collections::BTreeMap<String, crate::metadata::DiskAllocator>,
+) {
+    let mut hw = allocator_high_water().lock().unwrap_or_else(|e| e.into_inner());
+    hw.retain(|(c, _), _| c != cfg);
+    for (disk_id, alloc) in allocators {
+        hw.insert((cfg.to_path_buf(), disk_id.clone()), alloc.next_block);
+    }
+}
+
+fn apply_allocator_high_water(
+    cfg: &Path,
+    allocators: &mut std::collections::BTreeMap<String, crate::metadata::DiskAllocator>,
+) {
+    if io::IN_FLIGHT_UPLOADS.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let hw = allocator_high_water().lock().unwrap_or_else(|e| e.into_inner());
+    for ((c, disk_id), &nb) in hw.iter() {
+        if c == cfg {
+            let alloc = allocators.entry(disk_id.clone()).or_default();
+            if nb > alloc.next_block {
+                alloc.next_block = nb;
+            }
+        }
+    }
 }
 
 fn ensure_shared_state(
@@ -433,24 +523,41 @@ fn ensure_shared_state(
             && cur_stamp.2.1 < state.edits_offset => false,
         Some(state) if state.stamp.1 == cur_stamp.1 && cur_stamp.2.1 >= state.edits_offset => {
             let reload_cfg = state.stamp.0 != cur_stamp.0;
-            match state.zfs.catch_up_edits(state.edits_offset, reload_cfg) {
-                Ok(new_off) => {
-                    state.edits_offset = new_off;
-                    state.stamp = cur_stamp;
-                    false
+            if !reload_cfg && cur_stamp.2.1 == state.edits_offset {
+                state.stamp = cur_stamp;
+                false
+            } else {
+                match state.zfs.catch_up_edits(state.edits_offset, reload_cfg) {
+                    Ok(new_off) => {
+                        apply_allocator_high_water(cfg, &mut state.zfs.metadata.allocators);
+                        record_allocator_high_water(cfg, &state.zfs.metadata.allocators);
+                        state.edits_offset = new_off;
+                        state.stamp = cur_stamp;
+                        false
+                    }
+                    Err(_) => true,
                 }
-                Err(_) => true,
             }
         }
         _ => true,
     };
     if need_reload {
-        let zfs = ZilogFs::open_readonly(cfg)?;
-        let edits_offset = cur_stamp.2.1;
+        let mut zfs = ZilogFs::open_readonly(cfg)?;
+        if io::IN_FLIGHT_UPLOADS.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            // Full metadata reload with no in-flight uploads (e.g. after rebalance/compaction):
+            // reset the high-water mark so future allocations start from the compacted tail
+            // instead of jumping back to the pre-compaction offset (which would create sparse holes).
+            reset_allocator_high_water(cfg, &zfs.metadata.allocators);
+        } else {
+            apply_allocator_high_water(cfg, &mut zfs.metadata.allocators);
+            record_allocator_high_water(cfg, &zfs.metadata.allocators);
+        }
+        let fresh_stamp = shared_cluster_stamp(cfg);
+        let edits_offset = fresh_stamp.2.1;
         guard.insert(
             cfg.to_path_buf(),
             SharedCachedState {
-                stamp: cur_stamp,
+                stamp: fresh_stamp,
                 edits_offset,
                 zfs,
             },
