@@ -45,6 +45,7 @@ SCRIPTS=(
   "test_22_mid_upload_abort_no_leak.sh"
   "test_23_user_permissions.sh"
   "test_24_ranger_policies.sh"
+  "test_25_ec_range_latency.sh"
   "monkey_test.sh"
 )
 

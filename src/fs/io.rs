@@ -1254,6 +1254,13 @@ impl ZilogFs {
             };
             if let Ok(bytes) = read_res && bytes.len() == stripe.shard_size {
                 shards[s_idx] = Some(bytes);
+                let have = shards.iter().filter(|s| s.is_some()).count();
+                // Fast path: once all `data_shards` are available we don't need to read parity.
+                if have >= stripe.data_shards
+                    && shards[..stripe.data_shards].iter().all(|s| s.is_some())
+                {
+                    break;
+                }
             }
         }
         let data = crate::ec::decode_stripe(stripe, shards)?;
@@ -1266,6 +1273,90 @@ impl ZilogFs {
             });
         }
         Ok(data)
+    }
+
+    /// Fast block-level range read for erasure-coded chunks.
+    /// Reads ONLY the overlapping 4 KiB blocks directly from the owning data shard(s),
+    /// falling back to full Reed-Solomon reconstruction (`read_ec_chunk`) only if a shard fails.
+    fn read_ec_range(
+        &self,
+        vpath: &str,
+        chunk: &FileChunk,
+        rel_start: u64,
+        rel_end: u64,
+    ) -> Result<Vec<u8>> {
+        let Some(stripe) = chunk.ec.as_ref() else {
+            return self.read_range_from_map(
+                vpath,
+                &chunk.replica_blocks,
+                chunk.size,
+                rel_start,
+                rel_end,
+            );
+        };
+        let shard_sz = stripe.shard_size as u64;
+        if shard_sz == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut out = Vec::with_capacity((rel_end - rel_start) as usize);
+        let mut pos = rel_start;
+        let mut fast_ok = true;
+
+        while pos < rel_end {
+            let shard_idx = (pos / shard_sz) as usize;
+            if shard_idx >= stripe.data_shards {
+                fast_ok = false;
+                break;
+            }
+            let shard_offset = pos % shard_sz;
+            let take_end = rel_end.min(((shard_idx + 1) as u64) * shard_sz);
+            let shard_end = shard_offset + (take_end - pos);
+
+            let owner_disk = chunk
+                .ec_shard_index
+                .iter()
+                .find(|&(_, idx)| *idx == shard_idx)
+                .map(|(disk_id, _)| disk_id.as_str());
+
+            let Some(disk_id) = owner_disk else {
+                fast_ok = false;
+                break;
+            };
+            let Some(blocks) = chunk.replica_blocks.get(disk_id) else {
+                fast_ok = false;
+                break;
+            };
+            let Some(disk) = self.config.disk_by_id(disk_id) else {
+                fast_ok = false;
+                break;
+            };
+            if disk.state != DiskState::Active {
+                fast_ok = false;
+                break;
+            }
+
+            let mut single_map = BTreeMap::new();
+            single_map.insert(disk_id.to_string(), blocks.clone());
+            match self.read_range_from_map(vpath, &single_map, shard_sz, shard_offset, shard_end) {
+                Ok(part) if part.len() == (shard_end - shard_offset) as usize => {
+                    out.extend_from_slice(&part);
+                    pos = take_end;
+                }
+                _ => {
+                    fast_ok = false;
+                    break;
+                }
+            }
+        }
+
+        if fast_ok {
+            return Ok(out);
+        }
+
+        // Fallback: full EC reconstruction from surviving data+parity shards.
+        let full = self.read_ec_chunk(vpath, chunk)?;
+        Ok(full[rel_start as usize..rel_end as usize].to_vec())
     }
 
     /// Reads a byte range `[offset, offset + len)` from a virtual file by fetching only the
@@ -1303,8 +1394,7 @@ impl ZilogFs {
                 let rel_start = offset.saturating_sub(cursor);
                 let rel_end = target_end.min(chunk_end) - cursor;
                 let part = if chunk.ec.is_some() {
-                    let full = self.read_ec_chunk(&vpath, chunk)?;
-                    full[rel_start as usize..rel_end as usize].to_vec()
+                    self.read_ec_range(&vpath, chunk, rel_start, rel_end)?
                 } else {
                     self.read_range_from_map(
                         &vpath,

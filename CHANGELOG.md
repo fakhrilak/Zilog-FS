@@ -3,6 +3,16 @@
 All notable changes to Zilog-FS are documented in this file.
 Convention: bump the version in `Cargo.toml` (e.g. `0.1.1` → `0.1.2`) on every build/release and add an entry here.
 
+## [0.2.11] - 2026-12-24
+### Performance
+- **Tingkatkan NFSv3 `rtpref` dari `124 KiB` ke `1 MiB`** (`vendor/nfsserve/src/vfs.rs`): menghilangkan ratusan RPC baca kecil saat streaming video melalui `/mnt/zilog-fs` sehingga throughput sekuensial NFS setara S3A.
+
+## [0.2.10] - 2026-12-24
+### Performance
+- **Fast block-level `read_range()` untuk objek EC (`src/fs/io.rs`)**:
+  - Menambahkan `read_ec_range()` yang membaca **hanya blok `4 KiB` yang diminta** langsung dari data shard pemiliknya (fallback otomatis ke `read_ec_chunk()` penuh jika shard offline/gagal), sehingga probe `Range` video `EC 2+1` (`> 4 MB`) di NFS & S3A tidak lagi men-decode seluruh objek.
+  - Pada `read_ec_chunk()`, langsung berhenti membaca parity shard begitu seluruh `data_shards` sudah terkumpul.
+
 ## [0.2.9] - 2026-12-24
 ### Added
 - **Apache Ranger-style Policy Engine (`src/policy.rs`, `policies.toml`)**:
