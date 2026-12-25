@@ -3,6 +3,28 @@
 All notable changes to Zilog-FS are documented in this file.
 Convention: bump the version in `Cargo.toml` (e.g. `0.1.1` → `0.1.2`) on every build/release and add an entry here.
 
+## [0.2.16] - 2026-12-25
+### Performance
+- **Zero-clone fast path pada `read_ec_range()` (`src/fs/io.rs`)**:
+  - Menambahkan `read_range_from_single_disk()` sehingga setiap pembacaan range / NFS `READ` pada chunk EC 2+1 tidak lagi membuat `BTreeMap`, meng-clone `disk_id`, atau meng-clone seluruh `BlockExtents` chunk.
+- Integration test baru `test_ec_range_read_across_shards` di `tests/integration.rs` (verifikasi baca range di shard 0, shard 1, dan lintas batas shard).
+
+## [0.2.15] - 2026-12-25
+### Fixed
+- **`find_lost_files()` / `zilog-fs sync --list-lost --include-corrupt` kini ikut memeriksa chunk EC (erasure-coded)** (`src/fs/cluster.rs`, `src/fs/io.rs`):
+  - Sebelumnya `--list-lost --include-corrupt` hanya memverifikasi SHA-256 pada file non-EC sehingga file EC 2+1 yang shard-nya rusak/gagal reconstruct tidak terdeteksi (muncul `0 unrecoverable` padahal `sync --fast` melaporkannya unrecoverable).
+  - Sekarang `find_lost_files(true)` memanggil `read_ec_chunk()` untuk setiap chunk EC yang memiliki `>= data_shards` dan menandainya `"corrupt"` bila rekonstruksi atau validasi SHA-256 gagal.
+- Integration test baru `find_lost_files_detects_corrupt_ec_chunks` di `tests/integration.rs`.
+
+## [0.2.14] - 2026-12-25
+### Performance / Concurrency
+- **Incremental / batched hole compaction (`src/fs/cluster.rs`)**:
+  - Menambahkan `compact_disk_holes_batch()` dan `compact_all_active_disk_holes_cooperative()` yang mengunci cluster hanya per batch kecil (`<= 16.384` blok / ~64 MiB pada `block_size=4096`), langsung menyimpan metadata + sync peers, melepas lock, dan memberi jeda `50ms` antar batch supaya operasi tulis/hapus (`rm`, `put`, `mv`, NFS, S3) tetap responsif selama compaction.
+  - **Hemat RAM signifikan**: merencanakan pasangan `(src_blk, dst_blk)` per batch dari state allocator terlebih dahulu lalu memperbarui pointer file hanya dengan `HashMap<u64, u64>` berukuran `<= 16.384` entri (menghapus `owner_map` seluruh disk dan clone `String` per blok).
+  - Menambahkan flag CLI `--no-compact` pada `zilog-fs rebalance` (diteruskan ke background job) untuk melewati fase hole compaction saat jam sibuk.
+  - Menambahkan pengecekan pembatalan job (`is_cancel_requested()`) antar batch compaction.
+- Integration test baru `incremental_compaction_preserves_data_and_reclaims_holes` di `tests/integration.rs`.
+
 ## [0.2.13] - 2026-12-25
 ### Safety / Fixed
 - **Worker mount guard — cegah tulis ke OS root disk saat `/data/*` copot (`src/worker.rs`)**:

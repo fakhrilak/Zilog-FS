@@ -432,6 +432,9 @@ enum Commands {
         /// Run in foreground and wait until finished
         #[arg(long)]
         wait: bool,
+        /// Skip the final internal hole compaction phase
+        #[arg(long)]
+        no_compact: bool,
         #[arg(long, hide = true)]
         job_id: Option<String>,
     },
@@ -1364,18 +1367,26 @@ fn run(cli: Cli) -> Result<()> {
         Commands::SyncStatus { lines } => {
             print_sync_log(&cli.config, lines)?;
         }
-        Commands::Rebalance { wait, job_id } => {
+        Commands::Rebalance {
+            wait,
+            no_compact,
+            job_id,
+        } => {
             require_active_master(&cli.config)?;
             if !wait && job_id.is_none() {
+                let mut args = vec!["rebalance".to_string()];
+                if no_compact {
+                    args.push("--no-compact".to_string());
+                }
                 let rec = zilog_fs::jobs::spawn_detached_job(
                     &cli.config,
                     "rebalance",
                     "reb",
-                    &["rebalance".to_string()],
+                    &args,
                 )?;
                 zilog_fs::jobs::print_started(&rec);
             } else {
-                match ZilogFs::rebalance_cooperative(&cli.config) {
+                match ZilogFs::rebalance_cooperative_with_options(&cli.config, no_compact) {
                     Ok(report) => {
                         let msg = format!(
                             "Rebalance complete (replicas_moved={}, bytes_moved={}, blocks_compacted={})",

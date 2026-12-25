@@ -1171,3 +1171,177 @@ fn test_s3_sigv4_auth_and_presigned_url() {
         .unwrap();
     assert_eq!(link_resp.status(), 200);
 }
+
+#[test]
+fn incremental_compaction_preserves_data_and_reclaims_holes() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("zilog-fs.toml");
+    let d1 = tmp.path().join("disk1");
+    let d2 = tmp.path().join("disk2");
+    fs::create_dir_all(&d1).unwrap();
+    fs::create_dir_all(&d2).unwrap();
+
+    // Multiple 4 KiB blocks per file so deleting the middle file leaves internal holes.
+    let block_size = 4096usize;
+    let payload_a: Vec<u8> = (0..(block_size * 12)).map(|i| (i % 251) as u8).collect();
+    let payload_b: Vec<u8> = (0..(block_size * 10)).map(|i| ((i * 7) % 241) as u8).collect();
+    let payload_c: Vec<u8> = (0..(block_size * 14)).map(|i| ((i * 13) % 239) as u8).collect();
+
+    {
+        let mut zfs = ZilogFs::init(
+            &cfg,
+            2,
+            1,
+            vec![("disk1".into(), d1.clone()), ("disk2".into(), d2.clone())],
+        )
+        .unwrap();
+        zfs.put("/a.bin", &payload_a).unwrap();
+        zfs.put("/b.bin", &payload_b).unwrap();
+        zfs.put("/c.bin", &payload_c).unwrap();
+        // Delete middle file permanently to create internal holes in zilog.blk.
+        zfs.delete_permanent("/b.bin").unwrap();
+    }
+
+    let size_before = fs::metadata(d1.join("zilog.blk")).unwrap().len();
+    assert!(
+        size_before >= ((payload_a.len() + payload_b.len() + payload_c.len()) as u64),
+        "expected holes to keep zilog.blk expanded before compaction"
+    );
+
+    // First verify --no-compact skips hole compaction.
+    let rep_no_compact = ZilogFs::rebalance_cooperative_with_options(&cfg, true).unwrap();
+    assert_eq!(rep_no_compact.blocks_compacted, 0);
+
+    // Now run cooperative incremental hole compaction.
+    let moved = ZilogFs::compact_all_active_disk_holes_cooperative(&cfg).unwrap();
+    assert!(moved > 0, "expected compaction to relocate tail blocks into holes");
+
+    let size_after_d1 = fs::metadata(d1.join("zilog.blk")).unwrap().len();
+    let size_after_d2 = fs::metadata(d2.join("zilog.blk")).unwrap().len();
+    let expected_len = (payload_a.len() + payload_c.len()) as u64;
+    assert_eq!(size_after_d1, expected_len);
+    assert_eq!(size_after_d2, expected_len);
+
+    // Surviving files must read back byte-for-byte identically.
+    let zfs = ZilogFs::open_readonly(&cfg).unwrap();
+    assert_eq!(zfs.get("/a.bin").unwrap(), payload_a);
+    assert_eq!(zfs.get("/c.bin").unwrap(), payload_c);
+    assert!(zfs.get("/b.bin").is_err());
+}
+
+#[test]
+fn find_lost_files_detects_corrupt_ec_chunks() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("zilog-fs.toml");
+    let d1 = tmp.path().join("d1");
+    let d2 = tmp.path().join("d2");
+    let d3 = tmp.path().join("d3");
+    fs::create_dir_all(&d1).unwrap();
+    fs::create_dir_all(&d2).unwrap();
+    fs::create_dir_all(&d3).unwrap();
+
+    // Init 3-disk cluster, then enable EC 2+1 with 0 MiB threshold.
+    {
+        let _zfs = ZilogFs::init(
+            &cfg,
+            2,
+            1,
+            vec![
+                ("d1".into(), d1.clone()),
+                ("d2".into(), d2.clone()),
+                ("d3".into(), d3.clone()),
+            ],
+        )
+        .unwrap();
+    }
+    let mut c = ZilogConfig::load(&cfg).unwrap();
+    c.ec_data_shards = 2;
+    c.ec_parity_shards = 1;
+    c.ec_min_size_mb = 0;
+    c.save(&cfg).unwrap();
+
+    let payload: Vec<u8> = (0..(64 * 1024)).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+    {
+        let mut zfs = ZilogFs::open(&cfg).unwrap();
+        let entry = zfs.put("/ec_video.bin", &payload).unwrap();
+        assert!(
+            !entry.chunks.is_empty() && entry.chunks[0].ec.is_some(),
+            "expected file to be stored with EC 2+1"
+        );
+        // Healthy EC file must not be flagged.
+        assert!(zfs.find_lost_files(true).is_empty());
+    }
+
+    // Corrupt 2 of the 3 shard files so Reed-Solomon cannot reconstruct (needs >= 2 healthy).
+    for d in [&d1, &d2] {
+        let p = d.join("zilog.blk");
+        let mut bytes = fs::read(&p).unwrap();
+        for b in bytes.iter_mut().take(4096) {
+            *b ^= 0xFF;
+        }
+        fs::write(&p, &bytes).unwrap();
+    }
+
+    let zfs = ZilogFs::open_readonly(&cfg).unwrap();
+    // Without --include-corrupt, all 3 shard extents still appear in-bounds.
+    assert!(zfs.find_lost_files(false).is_empty());
+    // With --include-corrupt, EC chunk verification must detect it as "corrupt".
+    let lost = zfs.find_lost_files(true);
+    assert_eq!(lost.len(), 1);
+    assert_eq!(lost[0].0, "ec_video.bin");
+    assert_eq!(lost[0].2, "corrupt");
+}
+
+#[test]
+fn test_ec_range_read_across_shards() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("zilog-fs.toml");
+    let d1 = tmp.path().join("d1");
+    let d2 = tmp.path().join("d2");
+    let d3 = tmp.path().join("d3");
+    fs::create_dir_all(&d1).unwrap();
+    fs::create_dir_all(&d2).unwrap();
+    fs::create_dir_all(&d3).unwrap();
+
+    {
+        let _zfs = ZilogFs::init(
+            &cfg,
+            2,
+            1,
+            vec![
+                ("d1".into(), d1.clone()),
+                ("d2".into(), d2.clone()),
+                ("d3".into(), d3.clone()),
+            ],
+        )
+        .unwrap();
+    }
+    let mut c = ZilogConfig::load(&cfg).unwrap();
+    c.ec_data_shards = 2;
+    c.ec_parity_shards = 1;
+    c.ec_min_size_mb = 0;
+    c.save(&cfg).unwrap();
+
+    let payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 17 + 3) % 253) as u8).collect();
+    let shard_sz = {
+        let mut zfs = ZilogFs::open(&cfg).unwrap();
+        let entry = zfs.put("/ec_range.bin", &payload).unwrap();
+        entry.chunks[0].ec.as_ref().unwrap().shard_size
+    };
+
+    let zfs = ZilogFs::open_readonly(&cfg).unwrap();
+    // Inside shard 0
+    assert_eq!(zfs.read_range("/ec_range.bin", 123, 5000).unwrap(), &payload[123..5123]);
+    // Inside shard 1
+    let s1_off = (shard_sz + 777) as u64;
+    assert_eq!(
+        zfs.read_range("/ec_range.bin", s1_off, 4096).unwrap(),
+        &payload[s1_off as usize..(s1_off as usize + 4096)]
+    );
+    // Crossing shard 0 -> shard 1 boundary
+    let cross_off = (shard_sz - 2048) as u64;
+    assert_eq!(
+        zfs.read_range("/ec_range.bin", cross_off, 4096).unwrap(),
+        &payload[cross_off as usize..(cross_off as usize + 4096)]
+    );
+}

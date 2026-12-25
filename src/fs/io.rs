@@ -1209,7 +1209,7 @@ impl ZilogFs {
     }
 
     /// Reads and reconstructs an erasure-coded chunk (tolerating up to `m` missing/corrupt shards).
-    fn read_ec_chunk(&self, vpath: &str, chunk: &FileChunk) -> Result<Vec<u8>> {
+    pub(super) fn read_ec_chunk(&self, vpath: &str, chunk: &FileChunk) -> Result<Vec<u8>> {
         let Some(stripe) = chunk.ec.as_ref() else {
             return self.read_verified_from_map(
                 vpath,
@@ -1336,9 +1336,14 @@ impl ZilogFs {
                 break;
             }
 
-            let mut single_map = BTreeMap::new();
-            single_map.insert(disk_id.to_string(), blocks.clone());
-            match self.read_range_from_map(vpath, &single_map, shard_sz, shard_offset, shard_end) {
+            match self.read_range_from_single_disk(
+                vpath,
+                disk_id,
+                blocks,
+                shard_sz,
+                shard_offset,
+                shard_end,
+            ) {
                 Ok(part) if part.len() == (shard_end - shard_offset) as usize => {
                     out.extend_from_slice(&part);
                     pos = take_end;
@@ -1411,6 +1416,75 @@ impl ZilogFs {
                 break;
             }
         }
+        Ok(out)
+    }
+
+    /// Zero-clone fast path for reading a byte range directly from one known disk/shard.
+    fn read_range_from_single_disk(
+        &self,
+        vpath: &str,
+        disk_id: &str,
+        block_ids: &BlockExtents,
+        object_size: u64,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>> {
+        const MAX_BLOCKS_PER_REQ: usize = 256; // 1 MiB at 4 KiB blocks (keeps HTTP query URL small)
+        let clamped_end = end.min(object_size);
+        if start >= clamped_end {
+            return Ok(Vec::new());
+        }
+        let Some(disk) = self.config.disk_by_id(disk_id) else {
+            return Err(ZilogError::NoHealthyReplica(vpath.to_string()));
+        };
+        if disk.state != DiskState::Active {
+            return Err(ZilogError::NoHealthyReplica(vpath.to_string()));
+        }
+
+        let block_size = self.config.block_size;
+        let block_size_u64 = block_size as u64;
+        let first_block = (start / block_size_u64) as usize;
+        let last_block_excl = (clamped_end.div_ceil(block_size_u64)) as usize;
+        let mut out = Vec::with_capacity((clamped_end - start) as usize);
+
+        let mut b_cur = first_block;
+        while b_cur < last_block_excl {
+            let b_end = (b_cur + MAX_BLOCKS_PER_REQ).min(last_block_excl);
+            if b_end > block_ids.len() {
+                return Err(ZilogError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "block map truncated for '{vpath}' on disk '{disk_id}' ({} < {b_end})",
+                        block_ids.len()
+                    ),
+                )));
+            }
+            let win_start_byte = b_cur as u64 * block_size_u64;
+            let win_end_byte = (b_end as u64 * block_size_u64).min(clamped_end);
+            let slice_read_len = win_end_byte - win_start_byte;
+            let trim_start = start.saturating_sub(win_start_byte) as usize;
+            let trim_end = slice_read_len as usize;
+
+            let slice_ids = block_ids.slice_ids(b_cur, b_end);
+            let bytes = if let Some(ep) = disk.endpoint() {
+                crate::worker::remote_read_blocks(ep, &slice_ids, slice_read_len, block_size)?
+            } else {
+                read_blocks_from_disk(&disk.path, &slice_ids, slice_read_len, block_size)
+                    .map_err(ZilogError::Io)?
+            };
+            if bytes.len() < trim_end {
+                return Err(ZilogError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "short range read for '{vpath}' on disk '{disk_id}' ({} < {trim_end})",
+                        bytes.len()
+                    ),
+                )));
+            }
+            out.extend_from_slice(&bytes[trim_start..trim_end]);
+            b_cur = b_end;
+        }
+
         Ok(out)
     }
 
