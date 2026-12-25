@@ -554,7 +554,7 @@ fn ensure_shared_state(
         }
         let fresh_stamp = shared_cluster_stamp(cfg);
         let edits_offset = fresh_stamp.2.1;
-        guard.insert(
+        let prev = guard.insert(
             cfg.to_path_buf(),
             SharedCachedState {
                 stamp: fresh_stamp,
@@ -562,6 +562,18 @@ fn ensure_shared_state(
                 zfs,
             },
         );
+        drop(prev);
+        trim_heap();
     }
     Ok(())
+}
+
+/// Returns freed heap pages from `glibc malloc` back to the OS on Linux.
+/// Prevents retained arena fragmentation after full metadata reloads, scrubs, or large EC batches.
+#[inline]
+pub(crate) fn trim_heap() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }

@@ -3,6 +3,25 @@
 All notable changes to Zilog-FS are documented in this file.
 Convention: bump the version in `Cargo.toml` (e.g. `0.1.1` → `0.1.2`) on every build/release and add an entry here.
 
+## [0.2.13] - 2026-12-25
+### Safety / Fixed
+- **Worker mount guard — cegah tulis ke OS root disk saat `/data/*` copot (`src/worker.rs`)**:
+  - Otomatis mendeteksi path `/data/*`, `/mnt/*`, `/media/*` (atau override `require_mount = true/false` per disk di `worker.toml`).
+  - Saat startup maupun setiap request (`health`, `meta`, `blocks/write`, `blocks/truncate`, `blocks/relocate`), jika `st_dev` disk sama dengan `/` atau berubah dari device awal saat mount, worker menolak akses dengan HTTP `503` (tidak membuat folder & tidak menulis ke `/`).
+  - Ditambahkan opsi `stop_on_unmount = true` di `worker.toml` agar proses worker langsung berhenti saat ada disk yang copot di runtime.
+  - **Self-healing mount & pembersih otomatis terintegrasi di worker**: saat disk `/data/*` copot (`st_dev == st_dev("/")`), `try_self_heal_mount()` membaca UUID dari `/etc/fstab`. Jika UUID masih ada di `/dev/disk/by-uuid/<uuid>`, worker otomatis membersihkan file nyasar di mount point yang copot lalu menjalankan `mount <mount_point>` dan memverifikasi `st_dev != root_dev`. Jika UUID tidak ada (disk benar-benar hilang), worker menolak menulis (`503`) dan berhenti.
+- **Script pembersih local disk aman (`scripts/cleanup_local_disk.sh`)**:
+  - Mendeteksi folder `/data/*` yang tidak ter-mount (`st_dev == st_dev("/")`), menampilkan ukuran, menghentikan `zilog-fs-worker`, lalu membersihkan isinya tanpa pernah menyentuh disk yang sedang ter-mount. Mendukung `--dry-run`, `--os-cache`, dan `--yes`.
+- Unit test baru `mount_guard_tests` di `src/worker.rs`.
+
+## [0.2.12] - 2026-12-25
+### Memory Optimization
+- **Kembalikan heap bebas ke OS lewat `libc::malloc_trim(0)`** (`src/fs/mod.rs`, `src/s3.rs`):
+  - Ditambahkan `trim_heap()` yang dipanggil setelah `refresh_shared_state()` mengganti cache `ZilogFs`, setelah background `sync_cooperative()`, dan di akhir siklus `run_scrub_daemon()` agar halaman arena `glibc malloc` yang sudah bebas langsung dikembalikan ke kernel Linux.
+- **Hindari reload duplikat `ZilogFs` saat startup** (`src/s3.rs`): membaca config `vip`/`vip_interface` lewat `with_cached_readonly()` alih-alih `ZilogFs::open_readonly()` terpisah.
+- **Batasi `ZilogNfs::dir_cache`** (`src/nfs.rs`): maksimal 256 direktori agar penjelajahan pohon folder besar tidak menumbuhkan RSS tanpa batas.
+- **`shrink_to_fit()` pada `DiskAllocator::free_blocks`** (`src/metadata.rs`) setelah `compact_tail()`.
+
 ## [0.2.11] - 2026-12-24
 ### Performance
 - **Tingkatkan NFSv3 `rtpref` dari `124 KiB` ke `1 MiB`** (`vendor/nfsserve/src/vfs.rs`): menghilangkan ratusan RPC baca kecil saat streaming video melalui `/mnt/zilog-fs` sehingga throughput sekuensial NFS setara S3A.

@@ -28,6 +28,10 @@ const META_FILE: &str = "zilog.meta";
 pub struct WorkerDiskConfig {
     pub id: String,
     pub path: PathBuf,
+    /// When `Some(true)`, refuse startup/writes if this path shares the OS root filesystem device.
+    /// When `None`, auto-enabled for paths under `/data/`, `/mnt/`, or `/media/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_mount: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,11 +45,184 @@ pub struct WorkerConfig {
     pub token: Option<String>,
     #[serde(default)]
     pub clean_on_join: bool,
+    /// When `true`, exit the worker immediately if any guarded disk unmounts at runtime.
+    #[serde(default)]
+    pub stop_on_unmount: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_cert: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_key: Option<PathBuf>,
     pub disks: Vec<WorkerDiskConfig>,
+}
+
+/// Returns the Unix `st_dev` for `path` (or its nearest existing ancestor).
+fn device_id_of(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mut cur = Some(path);
+        while let Some(p) = cur {
+            if let Ok(meta) = fs::metadata(p) {
+                return Some(meta.dev());
+            }
+            cur = p.parent();
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn is_protected_mount_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with("/data/") || s.starts_with("/mnt/") || s.starts_with("/media/")
+}
+
+fn effective_require_mount(d: &WorkerDiskConfig) -> bool {
+    d.require_mount.unwrap_or_else(|| is_protected_mount_path(&d.path))
+}
+
+fn check_disk_mount(
+    path: &Path,
+    expected_dev: Option<u64>,
+    require_mount: bool,
+) -> std::result::Result<(), String> {
+    let cur_dev = device_id_of(path);
+    if require_mount {
+        let root_dev = device_id_of(Path::new("/"));
+        if let (Some(cd), Some(rd)) = (cur_dev, root_dev)
+            && cd == rd
+        {
+            return Err(format!(
+                "Disk '{}' is NOT mounted (shares OS root filesystem dev={rd}); refusing access to protect OS disk",
+                path.display()
+            ));
+        }
+    }
+    if let (Some(ed), Some(cd)) = (expected_dev, cur_dev)
+        && cd != ed
+    {
+        return Err(format!(
+            "Disk '{}' changed backing device (expected dev={ed}, got dev={cd}); disk likely unmounted",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Finds the longest matching `/etc/fstab` mount point for `disk_path`, returning `(mount_point, optional_uuid)`.
+fn find_fstab_mount_entry(fstab_content: &str, disk_path: &Path) -> Option<(PathBuf, Option<String>)> {
+    let mut best: Option<(PathBuf, Option<String>)> = None;
+    for line in fstab_content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut cols = trimmed.split_whitespace();
+        let spec = cols.next()?;
+        let mnt_str = cols.next()?;
+        if mnt_str == "/" || mnt_str == "none" || mnt_str == "swap" {
+            continue;
+        }
+        let mnt = PathBuf::from(mnt_str);
+        if disk_path.starts_with(&mnt) {
+            let uuid = spec
+                .strip_prefix("UUID=")
+                .map(|s| s.trim_matches('"').to_string());
+            let is_longer = best
+                .as_ref()
+                .map(|(b, _)| mnt.as_os_str().len() > b.as_os_str().len())
+                .unwrap_or(true);
+            if is_longer {
+                best = Some((mnt, uuid));
+            }
+        }
+    }
+    best
+}
+
+/// Self-heals an unmounted `/data/*` disk if its UUID still exists in `/dev/disk/by-uuid`:
+/// 1. Verifies the disk's `/etc/fstab` UUID is currently present on the system.
+/// 2. Double-checks `st_dev(mount_point) == st_dev("/")` so mounted disks are NEVER touched.
+/// 3. Removes stray files accidentally written under the unmounted mount point on `/`.
+/// 4. Runs `mount <mount_point>` and verifies `st_dev(mount_point) != st_dev("/")`.
+fn try_self_heal_mount(disk_path: &Path) -> std::result::Result<(), String> {
+    let fstab = fs::read_to_string("/etc/fstab")
+        .map_err(|e| format!("Cannot read /etc/fstab for self-heal: {e}"))?;
+    let (mnt, opt_uuid) = find_fstab_mount_entry(&fstab, disk_path).ok_or_else(|| {
+        format!(
+            "No /etc/fstab mount entry found for '{}'; refusing to write to OS root disk",
+            disk_path.display()
+        )
+    })?;
+
+    if let Some(ref uuid) = opt_uuid {
+        let by_uuid = Path::new("/dev/disk/by-uuid").join(uuid);
+        if !by_uuid.exists() {
+            return Err(format!(
+                "Disk UUID '{uuid}' for '{}' is missing (/dev/disk/by-uuid/{uuid} not found); stopping to protect OS root disk",
+                mnt.display()
+            ));
+        }
+    }
+
+    let root_dev = device_id_of(Path::new("/"));
+    let cur_dev = device_id_of(&mnt);
+    if let (Some(cd), Some(rd)) = (cur_dev, root_dev)
+        && cd == rd
+    {
+        // Safe to clean stray files written directly onto the OS root disk under `mnt`
+        if let Ok(entries) = fs::read_dir(&mnt) {
+            for entry in entries.flatten() {
+                let ep = entry.path();
+                // Double-check mount state before deleting each entry
+                if device_id_of(&mnt) != root_dev {
+                    break;
+                }
+                if ep.is_dir() {
+                    let _ = fs::remove_dir_all(&ep);
+                } else {
+                    let _ = fs::remove_file(&ep);
+                }
+            }
+        }
+        eprintln!(
+            "INFO: Self-healing mount '{}' (UUID {:?} present); running mount ...",
+            mnt.display(),
+            opt_uuid
+        );
+        let status = std::process::Command::new("mount")
+            .arg(&mnt)
+            .status()
+            .map_err(|e| format!("Failed to execute mount '{}': {e}", mnt.display()))?;
+        if !status.success() {
+            return Err(format!(
+                "Self-heal mount '{}' failed (exit {:?})",
+                mnt.display(),
+                status.code()
+            ));
+        }
+    }
+
+    let after_dev = device_id_of(&mnt);
+    if let (Some(ad), Some(rd)) = (after_dev, root_dev)
+        && ad == rd
+    {
+        return Err(format!(
+            "Mount '{}' still shares OS root filesystem dev={rd} after remount attempt",
+            mnt.display()
+        ));
+    }
+    eprintln!(
+        "INFO: Self-heal mount '{}' succeeded (dev={:?} != root dev={:?})",
+        mnt.display(),
+        after_dev,
+        root_dev
+    );
+    Ok(())
 }
 
 impl WorkerConfig {
@@ -121,8 +298,21 @@ pub fn serve_worker_config_with_path(cfg: WorkerConfig, config_path: Option<Path
         return Err(ZilogError::NoActiveDisks);
     }
 
-    let mut disk_map: HashMap<String, (PathBuf, Arc<Mutex<()>>)> = HashMap::new();
+    let mut disk_map: HashMap<String, (PathBuf, Arc<Mutex<()>>, Option<u64>, bool)> = HashMap::new();
     for d in &cfg.disks {
+        let req_mnt = effective_require_mount(d);
+        if let Err(msg) = check_disk_mount(&d.path, None, req_mnt) {
+            eprintln!("WARN: {msg}");
+            if req_mnt {
+                if let Err(heal_err) = try_self_heal_mount(&d.path) {
+                    eprintln!("ERROR: {heal_err}");
+                    return Err(ZilogError::RemoteError(heal_err));
+                }
+            } else {
+                return Err(ZilogError::RemoteError(msg));
+            }
+        }
+        let expected_dev = device_id_of(&d.path);
         if cfg.clean_on_join && d.path.exists() {
             let _ = fs::remove_file(d.path.join(BLOCK_FILE));
             let _ = fs::remove_file(d.path.join(META_FILE));
@@ -133,13 +323,24 @@ pub fn serve_worker_config_with_path(cfg: WorkerConfig, config_path: Option<Path
         if !blk_path.exists() {
             OpenOptions::new().create(true).write(true).open(&blk_path)?;
         }
-        disk_map.insert(d.id.clone(), (d.path.clone(), Arc::new(Mutex::new(()))));
+        disk_map.insert(
+            d.id.clone(),
+            (d.path.clone(), Arc::new(Mutex::new(())), expected_dev, req_mnt),
+        );
     }
 
+    let stop_on_unmount = cfg.stop_on_unmount;
     let default_disk = disk_map
         .get(&cfg.disks[0].id)
         .cloned()
-        .unwrap_or_else(|| (cfg.disks[0].path.clone(), Arc::new(Mutex::new(()))));
+        .unwrap_or_else(|| {
+            (
+                cfg.disks[0].path.clone(),
+                Arc::new(Mutex::new(())),
+                device_id_of(&cfg.disks[0].path),
+                effective_require_mount(&cfg.disks[0]),
+            )
+        });
     let worker_disk_paths: Arc<Vec<PathBuf>> =
         Arc::new(cfg.disks.iter().map(|d| d.path.clone()).collect());
     let disk_map = Arc::new(disk_map);
@@ -375,7 +576,7 @@ pub fn serve_worker_config_with_path(cfg: WorkerConfig, config_path: Option<Path
             }
 
             // Route either `/disks/<id>/<subpath>` or legacy `/<subpath>` (using first disk).
-            let (target, subpath): (Option<(PathBuf, Arc<Mutex<()>>)>, &str) =
+            let (target, subpath): (Option<(PathBuf, Arc<Mutex<()>>, Option<u64>, bool)>, &str) =
                 if let Some(rest) = raw_path.strip_prefix("/disks/") {
                     if let Some((disk_id, sub)) = rest.split_once('/') {
                         (disk_map.get(disk_id).cloned(), sub)
@@ -389,7 +590,7 @@ pub fn serve_worker_config_with_path(cfg: WorkerConfig, config_path: Option<Path
             let resp = match target {
                 None => Response::from_data(b"Unknown disk id".to_vec())
                     .with_status_code(StatusCode(404)),
-                Some((data_dir, lock)) => {
+                Some((data_dir, lock, expected_dev, req_mnt)) => {
                     let needs_auth = subpath != "health";
                     let unauthorized = needs_auth
                         && worker_token
@@ -406,6 +607,44 @@ pub fn serve_worker_config_with_path(cfg: WorkerConfig, config_path: Option<Path
                     if unauthorized {
                         Response::from_data(b"Unauthorized".to_vec())
                             .with_status_code(StatusCode(401))
+                    } else if let Err(msg) = check_disk_mount(&data_dir, expected_dev, req_mnt) {
+                        let healed = req_mnt && try_self_heal_mount(&data_dir).is_ok()
+                            && check_disk_mount(&data_dir, None, req_mnt).is_ok();
+                        if !healed {
+                            eprintln!("ERROR: {msg}");
+                            if stop_on_unmount {
+                                eprintln!("ERROR: stop_on_unmount=true — stopping worker to prevent writes to OS disk!");
+                                std::thread::spawn(|| {
+                                    std::thread::sleep(std::time::Duration::from_millis(150));
+                                    std::process::exit(1);
+                                });
+                            }
+                            Response::from_data(msg.into_bytes()).with_status_code(StatusCode(503))
+                        } else {
+                            match (method, subpath) {
+                                (Method::Get, "health") => handle_health(&data_dir),
+                                (Method::Get, "meta") => handle_get_meta(&data_dir),
+                                (Method::Put, "meta") => {
+                                    let _g = lock.lock().unwrap();
+                                    handle_put_meta(&data_dir, req.as_reader())
+                                }
+                                (Method::Post, "blocks/write") => {
+                                    let _g = lock.lock().unwrap();
+                                    handle_write_blocks(&data_dir, query, req.as_reader())
+                                }
+                                (Method::Get, "blocks/read") => handle_read_blocks(&data_dir, query),
+                                (Method::Post, "blocks/truncate") => {
+                                    let _g = lock.lock().unwrap();
+                                    handle_truncate(&data_dir, query)
+                                }
+                                (Method::Post, "blocks/relocate") => {
+                                    let _g = lock.lock().unwrap();
+                                    handle_relocate(&data_dir, req.as_reader())
+                                }
+                                _ => Response::from_data(b"Not Found".to_vec())
+                                    .with_status_code(StatusCode(404)),
+                            }
+                        }
                     } else {
                         match (method, subpath) {
                             (Method::Get, "health") => handle_health(&data_dir),
@@ -448,11 +687,13 @@ pub fn serve_worker(listen: &str, data_dir: &Path) -> Result<()> {
         master: None,
         token: None,
         clean_on_join: false,
+        stop_on_unmount: false,
         tls_cert: None,
         tls_key: None,
         disks: vec![WorkerDiskConfig {
             id: "default".to_string(),
             path: data_dir.to_path_buf(),
+            require_mount: Some(false),
         }],
     })
 }
@@ -1040,4 +1281,52 @@ pub fn remote_relocate_blocks(
             .map_err(|e| ZilogError::RemoteError(format!("{url}: {e}")))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod mount_guard_tests {
+    use super::*;
+
+    #[test]
+    fn test_protected_mount_path_detection() {
+        assert!(is_protected_mount_path(Path::new("/data/02/zilog_fs")));
+        assert!(is_protected_mount_path(Path::new("/mnt/disk1")));
+        assert!(is_protected_mount_path(Path::new("/media/usb")));
+        assert!(!is_protected_mount_path(Path::new("/tmp/zilog-test-dir")));
+    }
+
+    #[test]
+    fn test_check_disk_mount_blocks_root_and_device_change() {
+        let root_dev = device_id_of(Path::new("/"));
+        // When require_mount is true on "/", it must reject access.
+        let res = check_disk_mount(Path::new("/"), None, true);
+        assert!(res.is_err());
+
+        // When backing device changes from expected_dev, it must reject access.
+        if let Some(rd) = root_dev {
+            let changed = check_disk_mount(Path::new("/"), Some(rd.wrapping_add(1)), false);
+            assert!(changed.is_err());
+            let same = check_disk_mount(Path::new("/"), Some(rd), false);
+            assert!(same.is_ok());
+        }
+    }
+
+    #[test]
+    fn test_find_fstab_mount_entry() {
+        let fstab = r#"
+# comment
+UUID=aaaa-bbbb / ext4 defaults 0 1
+UUID=01a18008-0f26-4a35-9caf-96db362128d2 /data/01 ext4 defaults,noatime,nofail 0 2
+UUID=74aee455-aac2-4852-8cff-e355d4ac9ebe /data/02 ext4 defaults,noatime,nofail 0 2
+"#;
+        let hit = find_fstab_mount_entry(fstab, Path::new("/data/02/zilog_fs"));
+        assert_eq!(
+            hit,
+            Some((
+                PathBuf::from("/data/02"),
+                Some("74aee455-aac2-4852-8cff-e355d4ac9ebe".to_string())
+            ))
+        );
+        assert_eq!(find_fstab_mount_entry(fstab, Path::new("/tmp/foo")), None);
+    }
 }

@@ -112,6 +112,7 @@ pub fn serve_master(
                     let _ = zfs.pull_from_peers();
                 }
                 let _ = ZilogFs::sync_cooperative(bg_cfg.as_path(), true);
+                crate::fs::trim_heap();
             }
         });
     }
@@ -128,14 +129,14 @@ pub fn serve_master(
 
     crate::link::spawn_link_thread(Arc::clone(&cfg_path));
 
-    if let Ok(zfs) = ZilogFs::open_readonly(config_path)
-        && let (Some(vip), Some(iface)) = (
-            zfs.config().vip.clone(),
-            zfs.config().vip_interface.clone(),
-        )
+    if let Ok(Some((vip, iface, priority, peers))) =
+        ZilogFs::with_cached_readonly(config_path, |zfs| {
+            Ok(match (zfs.config().vip.clone(), zfs.config().vip_interface.clone()) {
+                (Some(v), Some(i)) => Some((v, i, zfs.config().vip_priority, zfs.config().peers.clone())),
+                _ => None,
+            })
+        })
     {
-        let priority = zfs.config().vip_priority;
-        let peers = zfs.config().peers.clone();
         thread::spawn(move || run_vip_ha_loop(&vip, &iface, priority, &peers));
     }
 
@@ -1118,6 +1119,7 @@ pub fn run_scrub_daemon(config_path: &Path, interval_secs: u64) -> Result<()> {
             }
             Err(e) => eprintln!("scrub error: {e}"),
         }
+        crate::fs::trim_heap();
         thread::sleep(Duration::from_secs(interval_secs.max(1)));
     }
 }

@@ -1734,7 +1734,11 @@ fn run(cli: Cli) -> Result<()> {
                 for spec in disks {
                     let (id, path) = parse_disk_spec(&spec)
                         .map_err(zilog_fs::ZilogError::InvalidPath)?;
-                    parsed_disks.push(zilog_fs::worker::WorkerDiskConfig { id, path });
+                    parsed_disks.push(zilog_fs::worker::WorkerDiskConfig {
+                        id,
+                        path,
+                        require_mount: None,
+                    });
                 }
                 zilog_fs::worker::WorkerConfig {
                     listen,
@@ -1742,6 +1746,7 @@ fn run(cli: Cli) -> Result<()> {
                     master,
                     token,
                     clean_on_join: clean,
+                    stop_on_unmount: false,
                     tls_cert: None,
                     tls_key: None,
                     disks: parsed_disks,
@@ -1764,11 +1769,16 @@ fn run(cli: Cli) -> Result<()> {
                 master,
                 token,
                 clean_on_join: clean,
+                stop_on_unmount: false,
                 tls_cert: None,
                 tls_key: None,
                 disks: disks
                     .into_iter()
-                    .map(|(id, path)| zilog_fs::worker::WorkerDiskConfig { id, path })
+                    .map(|(id, path)| zilog_fs::worker::WorkerDiskConfig {
+                        id,
+                        path,
+                        require_mount: None,
+                    })
                     .collect(),
             };
             cfg.save(&worker_config)?;

@@ -428,6 +428,7 @@ impl DiskAllocator {
         }
         self.free_blocks.extend(free_set);
         self.free_blocks.sort_unstable();
+        self.free_blocks.shrink_to_fit();
         self.next_block
     }
 }

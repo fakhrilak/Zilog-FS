@@ -1198,6 +1198,9 @@ impl NFSFileSystem for ZilogNfs {
                 if guard.0 != cur_ver {
                     guard.0 = cur_ver;
                     guard.1.clear();
+                } else if guard.1.len() >= 256 {
+                    // Bound directory listing cache so browsing large trees cannot grow RSS unbounded.
+                    guard.1.clear();
                 }
                 guard.1.insert(dir_path.clone(), Arc::clone(&arc_entries));
             }

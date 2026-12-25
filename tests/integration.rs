@@ -588,16 +588,19 @@ fn test_multi_disk_worker_auto_join_and_clean() {
             master: Some(format!("http://127.0.0.1:{ctrl_port}")),
             token: Some(w_token),
             clean_on_join: true,
+            stop_on_unmount: false,
             tls_cert: None,
             tls_key: None,
             disks: vec![
                 zilog_fs::worker::WorkerDiskConfig {
                     id: "w1".into(),
                     path: w1_dir,
+                    require_mount: None,
                 },
                 zilog_fs::worker::WorkerDiskConfig {
                     id: "w2".into(),
                     path: w2_dir,
+                    require_mount: None,
                 },
             ],
         });
