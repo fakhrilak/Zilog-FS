@@ -92,7 +92,9 @@ pub fn serve_master(
         let bg_cfg = Arc::clone(&cfg_path);
         thread::spawn(move || loop {
             thread::sleep(Duration::from_secs(scrub_interval_secs));
-            if crate::jobs::has_running_job_of_kind(bg_cfg.as_path(), "rebalance") {
+            if crate::jobs::has_running_job_of_kind(bg_cfg.as_path(), "rebalance")
+                || crate::jobs::has_running_job_of_kind(bg_cfg.as_path(), "sync")
+            {
                 continue;
             }
             let needs_sync = match ZilogFs::with_cached_readonly(bg_cfg.as_path(), |zfs| {

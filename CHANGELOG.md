@@ -3,6 +3,11 @@
 All notable changes to Zilog-FS are documented in this file.
 Convention: bump the version in `Cargo.toml` (e.g. `0.1.1` → `0.1.2`) on every build/release and add an entry here.
 
+## [0.2.17] - 2026-12-26
+### Fixed
+- **Skip background scrub when a `sync` job is running** (`src/s3.rs`):
+  - Previously the background scrub loop only skipped when a `rebalance` job was active; now it also skips while a `sync` job is running to prevent concurrent load and races.
+
 ## [0.2.16] - 2026-12-25
 ### Performance
 - **Zero-clone fast path pada `read_ec_range()` (`src/fs/io.rs`)**:

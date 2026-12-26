@@ -1,6 +1,6 @@
 [package]
 name = "zilog-fs"
-version = "0.2.16"
+version = "0.2.17"
 edition = "2024"
 description = "Replicated virtual filesystem with configurable disks, safe decommissioning, and auto-sync recommissioning"
 
