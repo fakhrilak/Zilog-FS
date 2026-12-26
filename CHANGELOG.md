@@ -3,6 +3,75 @@
 All notable changes to Zilog-FS are documented in this file.
 Convention: bump the version in `Cargo.toml` (e.g. `0.1.1` → `0.1.2`) on every build/release and add an entry here.
 
+## [0.2.23] - 2026-12-26
+### Fixed
+- **Deteksi retransmit RPC `WRITE` identik di NFSv3 agar tidak memicu `spill_stream_to_local` multi-GB dan timeout `close failed: Input/output error (5)`** (`src/nfs.rs`):
+  - Saat client NFSv3 melakukan retransmisi `WRITE` dengan offset `< queued_bytes` pada upload file besar (mis. `4.34 GB` via `rsync`), sebelumnya kode langsung menjalankan `spill_stream_to_local` yang menarik balik seluruh data ter-stream ke disk lokal `/var/zilog-fs/tmp/stage-*.bin` (>10 detik → timeout NFSv3 → `EIO` saat `close()`).
+  - Menambahkan `is_identical_stream_retransmit()` untuk memverifikasi isi byte pada offset tersebut; jika identik dengan data yang sudah masuk di stream/chunk, RPC langsung dikembalikan `Ok` (~1 ms) tanpa spill ke disk lokal. Hanya overwrite yang benar-benar berbeda yang melakukan spill.
+- Menambahkan test `duplicate_retransmitted_write_below_queued_offset_does_not_spill` di `tests/nfs_direct_streaming.rs`.
+
+## [0.2.22] - 2026-12-26
+### Fixed
+- **Hard RAM cap + `NFS3ERR_JUKEBOX` backpressure + batas blocking thread pool untuk mencegah OOM & freeze OS saat burst NFS** (`src/nfs.rs`):
+  - Sebelumnya batas `nfs_max_stream_ram_mb` hanya memberi jeda `50ms` lalu tetap mengalokasikan `st.buf` / `pending_chunks`, sehingga burst write paralel (mis. `rsync` + `ffmpeg`) dapat menumpuk hingga >11 GB RAM dan ratusan thread blocking (load average >100).
+  - Sekarang `write()` menegakkan **hard cap**: total RAM global `<= nfs_max_stream_ram_mb`, antrean `pending_chunks <= 2` per file, dan jendela `st.buf <= 2 * chunk_bytes`. Jika penuh, menunggu maksimal `250ms` lalu mengembalikan `NFS3ERR_JUKEBOX` (RFC 1813) agar client NFS Linux melakukan retry otomatis tanpa `EIO`, tanpa timeout, dan tanpa kebocoran RAM.
+  - Membatasi `max_blocking_threads(32)` pada runtime Tokio di `serve_nfs()` (sebelumnya default 512) agar burst I/O tidak pernah memicu lonjakan thread OS.
+- Menambahkan test `wide_out_of_order_jump_returns_jukebox_instead_of_growing_ram` di `tests/nfs_direct_streaming.rs`.
+
+## [0.2.21] - 2026-12-26
+### Fixed
+- **Non-blocking async chunk uploader pada NFSv3 `WRITE` untuk mencegah timeout `nfs: server 127.0.0.1 not responding, timed out`** (`src/nfs.rs`):
+  - Sebelumnya `write()` menunggu `writer.write_chunk()` secara sinkron di dalam RPC `WRITE` sambil memegang mutex per-file, sehingga burst write paralel (`rsync` file besar ~273 MB+) dapat memicu timeout NFSv3 `soft,timeo=100,retrans=2` dan error `close failed: Input/output error (5)`.
+  - Sekarang `write()` hanya mengantrekan chunk penuh ke `pending_chunks` dan langsung mengembalikan RPC dalam `< 1 ms`, sementara task background `spawn_chunk_uploader()` mengirim chunk secara berurutan ke worker melalui `flush_sem`. `read()` juga mendukung pembacaan lintas 3 region (sudah di-upload, in-flight/pending di RAM, dan tail buffer).
+
+### Added
+- **Pengaturan buffer & konkurensi NFS langsung di `zilog-fs.toml`** (`src/config.rs`, `src/nfs.rs`):
+  - Menambahkan opsi `nfs_max_stream_ram_mb` (default `512` MiB; dapat di-override env `ZILOG_NFS_MAX_STREAM_RAM_MB`) dan `nfs_max_concurrent_flushes` (default `3`; dapat di-override env `ZILOG_NFS_MAX_CONCURRENT_FLUSHES`).
+
+## [0.2.20] - 2026-12-26
+### Added
+- **Direct chunked streaming NFSv3 writes ke cluster disk/worker tanpa staging full-file di disk lokal** (`src/fs/io.rs`, `src/nfs.rs`):
+  - Menambahkan `SharedStreamWriter` di `src/fs/io.rs` untuk meng-upload file secara streaming per chunk (`batch_size_mb`, mendukung EC maupun replikasi) tanpa menahan metadata write lock saat I/O disk/network berjalan, lengkap dengan `read_uploaded_range()`, `spill_to_writer()`, `commit()`, dan auto-rollback blok pada `Drop` jika stream dibatalkan.
+  - Mengubah `ZilogNfs` (`src/nfs.rs`) agar `create()`, `write()` file baru/kosong, dan `setattr(size = 0)` menampung data di buffer RAM dinamis (tumbuh sesuai ukuran data, maksimal 1 chunk) dengan `IntervalSet` untuk menggabungkan RPC `WRITE` paralel/out-of-order dari client NFS Linux, lalu langsung men-stream setiap chunk penuh ke worker melalui `flush_sem` tanpa membuat file `stage-*.bin` di `/var/zilog-fs/tmp`.
+  - Menambahkan batas total RAM buffer streaming global (`DEFAULT_MAX_STREAM_RAM_MB = 256`, bisa diatur via env `ZILOG_NFS_MAX_STREAM_RAM_MB`) dengan backpressure ringan & early chunk flush (4 MiB) saat tekanan memori agar burst ribuan file tidak memicu OOM atau freeze OS.
+  - Fallback otomatis ke file lokal sementara hanya dipakai saat memodifikasi file lama non-kosong di tempat atau *random-offset overwrite* / *shrink truncate* di bawah offset yang sudah ter-stream, dan langsung dibersihkan setelah flush selesai.
+- Integration test baru di `tests/nfs_direct_streaming.rs`:
+  - `direct_streaming_multi_chunk_uses_zero_local_stage_files` (upload 3.5 MiB multi-chunk dengan RPC out-of-order, baca lintas batas chunk+RAM sebelum commit, rename non-blocking, dan 0 file di `tmp_dir`).
+  - `random_overwrite_below_streamed_offset_spills_safely_and_cleans_up`.
+  - `truncate_existing_to_zero_then_write_streams_without_local_stage`.
+  - `removed_in_flight_stream_reclaims_cluster_blocks_and_leaves_zero_stage_files`.
+  - `read_latency_stays_fast_during_concurrent_multi_chunk_streaming`.
+
+### Fixed
+- **Perbaikan kebocoran file `stage-*.bin` di `/var/zilog-fs/tmp` pada path fallback staging** (`src/nfs.rs`):
+  - Memperbaiki race condition di `write()` (menghapus file duplikat yang kalah race `staged.entry(...)` dan menghapus `.create(true)` agar write telat tidak membuat ulang file yang sudah di-flush).
+  - Menghapus `old.temp_path` saat `create()` menimpa entry yang masih staged.
+  - Menambahkan logging error dan retry exponential backoff (maks 5 kali) di `schedule_flush_with_delay()` agar kegagalan flush sementara tidak meninggalkan file staged secara diam-diam.
+  - Mempercepat delay flush pasca-`rename()` dari `2000ms` menjadi `100ms` (tetap non-blocking & dibatasi `flush_sem`).
+- Test regresi `concurrent_writes_and_recreate_leave_no_orphan_stage_files` di `tests/nfs_flush_concurrency.rs`.
+
+## [0.2.19] - 2026-12-26
+### Fixed
+- **Non-blocking instant staged `rename()` di NFSv3 untuk mencegah `Input/output error (5)` timeout** (`src/nfs.rs`):
+  - Sebelumnya `rename()` menunggu `flush_sem` dan `ZilogFs::put_file_shared()` secara sinkron sehingga file besar (mis. `4.33 GB` saat `rsync`) memicu timeout NFSv3 `soft,timeo=100,retrans=2` (~30 detik) dan ikut memblokir `rename()` file kecil di belakangnya.
+  - Sekarang jika `src` masih ada di `self.staged`, `rename()` langsung memindahkan entri `src -> dst` di memori (< 1 ms), memperbarui inode table, lalu menjadwalkan flush background melalui `schedule_flush()` (tetap dibatasi oleh `flush_sem`).
+- Memperbarui test `concurrent_rename_flushes_and_reads_stay_consistent` di `tests/nfs_flush_concurrency.rs` untuk memverifikasi pembacaan instan pasca-rename dan persistensi background flush.
+
+## [0.2.18] - 2026-12-26
+### Added
+- **Optional `balance_by_free_space` disk placement mode** (`src/config.rs`, `src/fs/cluster.rs`, `src/fs/io.rs`):
+  - Menambahkan flag config `balance_by_free_space: bool` (default `false` agar perilaku lama tetap terjaga).
+  - Saat diaktifkan (`balance_by_free_space = true`), `select_target_disks_with_load()` mengurutkan kandidat disk berdasarkan host berbeda → sisa ruang kosong terbesar (dikurangi `extra_load * block_size` untuk upload multi-chunk) → fallback ke jumlah block terendah bila free space belum diketahui.
+  - Menggunakan ulang cache `peek_cached_remote_health()` untuk disk remote dan `stat_fs_bytes()` untuk disk lokal tanpa request HTTP tambahan.
+- Integration test baru di `tests/balance_by_free_space.rs` (`config_defaults_false_and_round_trips_true`, `free_space_mode_prefers_larger_free_disks_for_mixed_sizes`, `free_space_mode_falls_back_when_some_disks_are_unknown`, `free_space_mode_converges_mixed_disks_together`).
+
+### Fixed
+- **Batasi konkurensi flush upload NFS untuk mencegah OOM saat burst write (`rsync`)** (`src/nfs.rs`):
+  - Menambahkan `tokio::sync::Semaphore` dengan default `DEFAULT_MAX_CONCURRENT_FLUSHES = 3` (bisa diatur via env `ZILOG_NFS_MAX_CONCURRENT_FLUSHES`, minimal `1`) pada `schedule_flush()` dan `rename()` sebelum memanggil `ZilogFs::put_file_shared()`.
+  - Melakukan re-check `seq` setelah permit diperoleh agar file yang sudah di-overwrite/rename tidak ter-flush ganda.
+  - Operasi `read()`, `lookup()`, `getattr()`, dan `readdir()` tidak menggunakan semaphore ini sehingga streaming video (`immich-rust` / `ffmpeg`) tetap responsif.
+- Integration test baru di `tests/nfs_flush_concurrency.rs` (`default_and_clamped_flush_permits`, `concurrent_rename_flushes_and_reads_stay_consistent`, `debounced_write_flushes_cleanly_and_returns_permit`).
+
 ## [0.2.17] - 2026-12-26
 ### Fixed
 - **Skip background scrub when a `sync` job is running** (`src/s3.rs`):

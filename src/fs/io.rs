@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,7 @@ const WORKER_HEALTH_TTL: Duration = Duration::from_secs(5);
 static WORKER_HEALTH_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Option<u64>)>>> =
     OnceLock::new();
 
-fn peek_cached_remote_health(ep: &str) -> Option<Option<u64>> {
+pub(super) fn peek_cached_remote_health(ep: &str) -> Option<Option<u64>> {
     let cache = WORKER_HEALTH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let now = Instant::now();
     let guard = cache.lock().unwrap();
@@ -1391,18 +1391,38 @@ impl ZilogFs {
             );
         }
 
+        self.read_range_from_chunks(&vpath, &entry.chunks, offset, (target_end - offset) as usize)
+    }
+
+    /// Reads a byte range `[offset, offset + len)` from an explicit slice of `FileChunk`s
+    /// (used by both `read_range` and in-flight `SharedStreamWriter` reads).
+    pub(crate) fn read_range_from_chunks(
+        &self,
+        vpath: &str,
+        chunks: &[FileChunk],
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let total: u64 = chunks.iter().map(|c| c.size).sum();
+        if offset >= total {
+            return Ok(Vec::new());
+        }
+        let target_end = offset.saturating_add(len as u64).min(total);
         let mut out = Vec::with_capacity((target_end - offset) as usize);
         let mut cursor = 0u64;
-        for chunk in &entry.chunks {
+        for chunk in chunks {
             let chunk_end = cursor + chunk.size;
             if chunk_end > offset && cursor < target_end {
                 let rel_start = offset.saturating_sub(cursor);
                 let rel_end = target_end.min(chunk_end) - cursor;
                 let part = if chunk.ec.is_some() {
-                    self.read_ec_range(&vpath, chunk, rel_start, rel_end)?
+                    self.read_ec_range(vpath, chunk, rel_start, rel_end)?
                 } else {
                     self.read_range_from_map(
-                        &vpath,
+                        vpath,
                         &chunk.replica_blocks,
                         chunk.size,
                         rel_start,
@@ -2034,4 +2054,535 @@ pub(crate) fn compute_sha256(data: &[u8]) -> String {
         let _ = write!(&mut hex, "{:02x}", byte);
     }
     hex
+}
+
+/// Lock-free chunk-by-chunk streaming writer directly to ZilogFs disks/workers without
+/// staging the full file on local disk.
+///
+/// Each `write_chunk` call encodes (EC or replication) and transfers blocks to disks/workers
+/// without holding the cluster metadata lock, so concurrent reads (`ls`, `stat`, `read`)
+/// remain fast. Uncommitted chunks are automatically rolled back on `Drop`.
+pub struct SharedStreamWriter {
+    cfg: PathBuf,
+    vpath: String,
+    block_size: usize,
+    batch_bytes: usize,
+    min_replication: usize,
+    target_count: usize,
+    ec_data_shards: usize,
+    ec_parity_shards: usize,
+    ec_min_size_mb: usize,
+    disk_avail: HashMap<String, Option<u64>>,
+    extra_load: HashMap<String, usize>,
+    whole_hasher: Sha256,
+    chunks: Vec<FileChunk>,
+    total_written: u64,
+    committed: bool,
+}
+
+impl SharedStreamWriter {
+    pub fn begin(cfg: &Path, virtual_path: &str) -> Result<Self> {
+        let vpath = normalize_virtual_path(virtual_path)?;
+        let (
+            active_disks,
+            block_size,
+            min_replication,
+            replication_factor,
+            batch_mb,
+            ec_data_shards,
+            ec_parity_shards,
+            ec_min_size_mb,
+        ) = ZilogFs::with_cached_readonly(cfg, |zfs| {
+            let active: Vec<DiskConfig> =
+                zfs.config.active_disks().into_iter().cloned().collect();
+            if active.len() < zfs.config.min_replication {
+                return Err(ZilogError::InvalidReplication {
+                    requested: active.len(),
+                    min: zfs.config.min_replication,
+                });
+            }
+            if let Some(old) = zfs.metadata.files.get(&vpath) {
+                check_posix_perm(old.uid, old.gid, old.mode, true, &vpath)?;
+            }
+            Ok((
+                active,
+                zfs.config.block_size,
+                zfs.config.min_replication,
+                zfs.config.replication_factor,
+                zfs.config.batch_size_mb,
+                zfs.config.ec_data_shards,
+                zfs.config.ec_parity_shards,
+                zfs.config.ec_min_size_mb,
+            ))
+        })?;
+
+        let target_count = replication_factor.min(active_disks.len());
+        let mut disk_avail: HashMap<String, Option<u64>> = HashMap::with_capacity(active_disks.len());
+        let mut uncached: Vec<DiskConfig> = Vec::new();
+        for d in &active_disks {
+            if let Some(ep) = d.endpoint() {
+                if let Some(avail) = peek_cached_remote_health(ep) {
+                    disk_avail.insert(d.id.clone(), avail);
+                } else {
+                    uncached.push(d.clone());
+                }
+            } else if ensure_disk_layout(&d.path).is_ok() {
+                let (_, avail) = stat_fs_bytes(&d.path);
+                disk_avail.insert(d.id.clone(), avail);
+            }
+        }
+        if !uncached.is_empty() {
+            let probed: HashMap<String, Option<u64>> = std::thread::scope(|s| {
+                let handles: Vec<_> = uncached
+                    .into_iter()
+                    .map(|d| {
+                        s.spawn(move || {
+                            d.endpoint()
+                                .and_then(cached_remote_health)
+                                .map(|avail| (d.id, avail))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok().flatten())
+                    .collect()
+            });
+            disk_avail.extend(probed);
+        }
+        if disk_avail.len() < min_replication {
+            return Err(ZilogError::InvalidReplication {
+                requested: disk_avail.len(),
+                min: min_replication,
+            });
+        }
+
+        let batch_blocks = ((batch_mb.max(1) * 1024 * 1024) / block_size).max(1);
+        let batch_bytes = batch_blocks * block_size;
+
+        IN_FLIGHT_UPLOADS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+
+        Ok(Self {
+            cfg: cfg.to_path_buf(),
+            vpath,
+            block_size,
+            batch_bytes,
+            min_replication,
+            target_count,
+            ec_data_shards,
+            ec_parity_shards,
+            ec_min_size_mb,
+            disk_avail,
+            extra_load: HashMap::new(),
+            whole_hasher: Sha256::new(),
+            chunks: Vec::new(),
+            total_written: 0,
+            committed: false,
+        })
+    }
+
+    pub fn chunk_bytes(&self) -> usize {
+        self.batch_bytes
+    }
+
+    pub fn total_written(&self) -> u64 {
+        self.total_written
+    }
+
+    pub fn write_chunk(&mut self, payload: &[u8]) -> Result<()> {
+        if payload.is_empty() {
+            return Ok(());
+        }
+        let filled = payload.len();
+        let block_size = self.block_size;
+        let actual_blocks = filled.div_ceil(block_size);
+        let padded_bytes = (actual_blocks * block_size) as u64;
+        let chunk_idx = self.chunks.len();
+
+        let write_one = |disk: &DiskConfig, block_ids: &[u64], data: &[u8]| -> bool {
+            if let Some(ep) = disk.endpoint() {
+                crate::worker::remote_write_blocks(ep, block_ids, data, block_size).is_ok()
+            } else {
+                write_blocks_to_disk(&disk.path, block_ids, data, block_size).is_ok()
+            }
+        };
+
+        let chunk_sha = compute_sha256(payload);
+
+        let mut eligible: Vec<String> = self
+            .disk_avail
+            .iter()
+            .filter(|(_, a)| a.map(|a| a >= padded_bytes + 65536).unwrap_or(true))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if eligible.is_empty() {
+            eligible = self.disk_avail.keys().cloned().collect();
+        }
+
+        // Hybrid Erasure Coding for large chunks (>= ec_min_size_mb).
+        if self.ec_data_shards > 0
+            && self.ec_parity_shards > 0
+            && (filled as u64) >= (self.ec_min_size_mb as u64).saturating_mul(1024 * 1024)
+            && eligible.len() >= self.ec_data_shards + self.ec_parity_shards
+        {
+            let total_shards = self.ec_data_shards + self.ec_parity_shards;
+            if let Ok((stripe, shards)) = crate::ec::encode_stripe(
+                payload,
+                self.ec_data_shards,
+                self.ec_parity_shards,
+                block_size,
+            ) {
+                let shard_blocks = stripe.shard_size.div_ceil(block_size);
+                let shard_bytes = (shard_blocks * block_size) as u64;
+                let planned_ec: Vec<(usize, String, DiskConfig, Vec<u64>)> = {
+                    let _lock = ZilogFs::lock_cluster(&self.cfg)?;
+                    ZilogFs::with_cached_mut(&self.cfg, |zfs| {
+                        let chosen = zfs.select_target_disks_with_load(
+                            &eligible,
+                            &[],
+                            total_shards,
+                            &self.extra_load,
+                        );
+                        if chosen.len() < total_shards {
+                            return Ok(Vec::new());
+                        }
+                        let mut out = Vec::with_capacity(total_shards);
+                        for (s_idx, disk_id) in chosen.into_iter().enumerate() {
+                            let disk = zfs.config.disk_by_id(&disk_id).unwrap().clone();
+                            let ids = zfs
+                                .metadata
+                                .allocators
+                                .entry(disk_id.clone())
+                                .or_default()
+                                .allocate(shard_blocks);
+                            out.push((s_idx, disk_id, disk, ids));
+                        }
+                        Ok(out)
+                    })?
+                };
+                if planned_ec.len() == total_shards {
+                    let ec_res: Vec<(usize, String, Vec<u64>, bool)> =
+                        std::thread::scope(|s| {
+                            let w = &write_one;
+                            let hs: Vec<_> = planned_ec
+                                .into_iter()
+                                .map(|(s_idx, disk_id, disk, ids)| {
+                                    let shard_ref = &shards[s_idx];
+                                    s.spawn(move || {
+                                        let ok = w(&disk, &ids, shard_ref);
+                                        (s_idx, disk_id, ids, ok)
+                                    })
+                                })
+                                .collect();
+                            hs.into_iter().map(|h| h.join().unwrap()).collect()
+                        });
+                    if ec_res.iter().all(|(_, _, _, ok)| *ok) {
+                        let mut rb = BTreeMap::new();
+                        let mut idx_map = BTreeMap::new();
+                        for (s_idx, disk_id, ids, _) in ec_res {
+                            *self.extra_load.entry(disk_id.clone()).or_insert(0) += shard_blocks;
+                            if let Some(Some(avail)) = self.disk_avail.get_mut(&disk_id) {
+                                *avail = avail.saturating_sub(shard_bytes);
+                            }
+                            rb.insert(disk_id.clone(), BlockExtents::from(ids));
+                            idx_map.insert(disk_id, s_idx);
+                        }
+                        self.whole_hasher.update(payload);
+                        self.chunks.push(FileChunk {
+                            index: chunk_idx,
+                            size: filled as u64,
+                            sha256: chunk_sha,
+                            replica_blocks: rb,
+                            ec: Some(stripe),
+                            ec_shard_index: idx_map,
+                        });
+                        self.total_written += filled as u64;
+                        return Ok(());
+                    }
+                    // Roll back failed EC shard allocations and fall through to replication.
+                    let _lock = ZilogFs::lock_cluster(&self.cfg)?;
+                    ZilogFs::with_cached_mut(&self.cfg, |zfs| {
+                        for (_, did, ids, _) in &ec_res {
+                            zfs.metadata
+                                .allocators
+                                .entry(did.clone())
+                                .or_default()
+                                .free(ids);
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+        }
+
+        // Replication path: short cluster lock to allocate block IDs, then lock-free I/O.
+        let planned: Vec<(String, DiskConfig, Vec<u64>)> = {
+            let _lock = ZilogFs::lock_cluster(&self.cfg)?;
+            ZilogFs::with_cached_mut(&self.cfg, |zfs| {
+                let chosen = zfs.select_target_disks_with_load(
+                    &eligible,
+                    &[],
+                    self.target_count,
+                    &self.extra_load,
+                );
+                let mut planned = Vec::with_capacity(chosen.len());
+                for disk_id in chosen {
+                    let disk = zfs.config.disk_by_id(&disk_id).unwrap().clone();
+                    let ids = zfs
+                        .metadata
+                        .allocators
+                        .entry(disk_id.clone())
+                        .or_default()
+                        .allocate(actual_blocks);
+                    planned.push((disk_id, disk, ids));
+                }
+                Ok(planned)
+            })?
+        };
+
+        let write_results: Vec<(String, Vec<u64>, bool)> = if planned.len() <= 1 {
+            planned
+                .into_iter()
+                .map(|(id, d, b)| {
+                    let ok = write_one(&d, &b, payload);
+                    (id, b, ok)
+                })
+                .collect()
+        } else {
+            std::thread::scope(|s| {
+                let w = &write_one;
+                let hs: Vec<_> = planned
+                    .into_iter()
+                    .map(|(id, d, b)| {
+                        s.spawn(move || {
+                            let ok = w(&d, &b, payload);
+                            (id, b, ok)
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            })
+        };
+
+        let mut chunk_reps = BTreeMap::new();
+        let mut failed: Vec<(String, Vec<u64>)> = Vec::new();
+        for (disk_id, block_ids, ok) in write_results {
+            if ok {
+                *self.extra_load.entry(disk_id.clone()).or_insert(0) += actual_blocks;
+                if let Some(Some(avail)) = self.disk_avail.get_mut(&disk_id) {
+                    *avail = avail.saturating_sub(padded_bytes);
+                }
+                chunk_reps.insert(disk_id, block_ids);
+            } else {
+                self.disk_avail.remove(&disk_id);
+                failed.push((disk_id, block_ids));
+            }
+        }
+        if !failed.is_empty() {
+            let _lock = ZilogFs::lock_cluster(&self.cfg)?;
+            ZilogFs::with_cached_mut(&self.cfg, |zfs| {
+                for (did, ids) in &failed {
+                    zfs.metadata
+                        .allocators
+                        .entry(did.clone())
+                        .or_default()
+                        .free(ids);
+                }
+                Ok(())
+            })?;
+        }
+
+        while chunk_reps.len() < self.target_count {
+            let already: Vec<String> = chunk_reps.keys().cloned().collect();
+            let pool: Vec<String> = self
+                .disk_avail
+                .iter()
+                .filter(|(id, a)| {
+                    !already.contains(id)
+                        && a.map(|a| a >= padded_bytes + 65536).unwrap_or(true)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            if pool.is_empty() {
+                break;
+            }
+            let picked: Option<(String, DiskConfig, Vec<u64>)> = {
+                let _lock = ZilogFs::lock_cluster(&self.cfg)?;
+                ZilogFs::with_cached_mut(&self.cfg, |zfs| {
+                    let Some(rep) = zfs
+                        .select_target_disks_with_load(&pool, &already, 1, &self.extra_load)
+                        .into_iter()
+                        .next()
+                    else {
+                        return Ok(None);
+                    };
+                    let disk = zfs.config.disk_by_id(&rep).unwrap().clone();
+                    let ids = zfs
+                        .metadata
+                        .allocators
+                        .entry(rep.clone())
+                        .or_default()
+                        .allocate(actual_blocks);
+                    Ok(Some((rep, disk, ids)))
+                })?
+            };
+            let Some((rep_id, disk, ids)) = picked else {
+                break;
+            };
+            if write_one(&disk, &ids, payload) {
+                *self.extra_load.entry(rep_id.clone()).or_insert(0) += actual_blocks;
+                if let Some(Some(avail)) = self.disk_avail.get_mut(&rep_id) {
+                    *avail = avail.saturating_sub(padded_bytes);
+                }
+                chunk_reps.insert(rep_id, ids);
+            } else {
+                self.disk_avail.remove(&rep_id);
+                let _lock = ZilogFs::lock_cluster(&self.cfg)?;
+                ZilogFs::with_cached_mut(&self.cfg, |zfs| {
+                    zfs.metadata
+                        .allocators
+                        .entry(rep_id.clone())
+                        .or_default()
+                        .free(&ids);
+                    Ok(())
+                })?;
+            }
+        }
+
+        if chunk_reps.len() < self.min_replication {
+            let extra: Vec<(String, Vec<u64>)> = chunk_reps.into_iter().collect();
+            let _lock = ZilogFs::lock_cluster(&self.cfg)?;
+            let _ = ZilogFs::with_cached_mut(&self.cfg, |zfs| {
+                for (did, ids) in &extra {
+                    zfs.metadata
+                        .allocators
+                        .entry(did.clone())
+                        .or_default()
+                        .free(ids);
+                }
+                Ok(())
+            });
+            return Err(ZilogError::InvalidReplication {
+                requested: extra.len(),
+                min: self.min_replication,
+            });
+        }
+
+        self.whole_hasher.update(payload);
+        self.chunks.push(FileChunk {
+            index: chunk_idx,
+            size: filled as u64,
+            sha256: chunk_sha,
+            replica_blocks: chunk_reps
+                .into_iter()
+                .map(|(k, v)| (k, BlockExtents::from(v)))
+                .collect(),
+            ec: None,
+            ec_shard_index: BTreeMap::new(),
+        });
+        self.total_written += filled as u64;
+        Ok(())
+    }
+
+    pub fn read_uploaded_range(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        if self.chunks.is_empty() || len == 0 || offset >= self.total_written {
+            return Ok(Vec::new());
+        }
+        ZilogFs::with_cached_readonly(&self.cfg, |zfs| {
+            zfs.read_range_from_chunks(&self.vpath, &self.chunks, offset, len)
+        })
+    }
+
+    pub fn spill_to_writer(&self, writer: &mut dyn Write) -> Result<u64> {
+        if self.chunks.is_empty() {
+            return Ok(0);
+        }
+        ZilogFs::with_cached_readonly(&self.cfg, |zfs| {
+            for chunk in &self.chunks {
+                if chunk.ec.is_some() {
+                    let data = zfs.read_ec_chunk(&self.vpath, chunk)?;
+                    writer.write_all(&data)?;
+                } else {
+                    zfs.stream_replica_map_to_writer(
+                        &self.vpath,
+                        &chunk.replica_blocks,
+                        chunk.size,
+                        &chunk.sha256,
+                        writer,
+                    )?;
+                }
+            }
+            Ok(self.total_written)
+        })
+    }
+
+    pub fn commit(
+        mut self,
+        final_virtual_path: &str,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    ) -> Result<FileEntry> {
+        let vpath = normalize_virtual_path(final_virtual_path)?;
+        let digest = self.whole_hasher.clone().finalize();
+        let mut sha256 = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut sha256, "{:02x}", byte);
+        }
+
+        let file_size = self.total_written;
+        let _lock = ZilogFs::lock_cluster(&self.cfg)?;
+        let entry = ZilogFs::with_cached_mut(&self.cfg, |zfs| {
+            let old = zfs.metadata.files.get(&vpath).cloned();
+            if let Some(o) = &old {
+                check_posix_perm(o.uid, o.gid, o.mode, true, &vpath)?;
+                zfs.free_entry_blocks(o);
+            }
+            let chunks = std::mem::take(&mut self.chunks);
+            let entry = FileEntry {
+                virtual_path: vpath.clone(),
+                size: file_size,
+                sha256,
+                version: old.as_ref().map(|e| e.version + 1).unwrap_or(1),
+                uid,
+                gid,
+                mode,
+                replica_blocks: BTreeMap::new(),
+                chunks,
+            };
+            zfs.metadata.files.insert(vpath.clone(), entry.clone());
+            zfs.ensure_parent_dirs(&vpath);
+            if old.is_some() {
+                zfs.compact_all_active_disks();
+            }
+            zfs.save_file_and_sync_peers(&vpath, true)?;
+            Ok(entry)
+        })?;
+        self.committed = true;
+        Ok(entry)
+    }
+}
+
+impl Drop for SharedStreamWriter {
+    fn drop(&mut self) {
+        IN_FLIGHT_UPLOADS.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        if !self.committed && !self.chunks.is_empty() {
+            let chunks = std::mem::take(&mut self.chunks);
+            if let Ok(_lock) = ZilogFs::lock_cluster(&self.cfg) {
+                let _ = ZilogFs::with_cached_mut(&self.cfg, |zfs| {
+                    for c in &chunks {
+                        for (did, blks) in &c.replica_blocks {
+                            zfs.metadata
+                                .allocators
+                                .entry(did.clone())
+                                .or_default()
+                                .free_extents(blks);
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
 }

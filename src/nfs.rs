@@ -1,4 +1,5 @@
 use crate::error::{Result, ZilogError};
+use crate::fs::io::SharedStreamWriter;
 use crate::fs::ZilogFs;
 use crate::metadata::ClusterMetadata;
 use async_trait::async_trait;
@@ -8,17 +9,41 @@ use nfsserve::nfs::{
 };
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use nfsserve::vfs::{DirEntry as NfsDirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::RwLock as AsyncRwLock;
+use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
 use std::time::{Duration, SystemTime};
 
 static STAGE_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 static FS_CHANGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Default limit for concurrent background/rename `ZilogFs::put_file_shared` flushes.
+/// Prevents burst writes (e.g. `rsync`) from allocating dozens of `batch_size_mb` + EC buffers
+/// simultaneously and triggering OOM-kill on the master/worker.
+pub const DEFAULT_MAX_CONCURRENT_FLUSHES: usize = 3;
+
+/// Default total RAM cap (in MiB) across all active in-flight NFS stream buffers.
+/// Prevents thousands of concurrent small/medium NFS uploads from exhausting host RAM.
+/// Can be configured via `nfs_max_stream_ram_mb` in `zilog-fs.toml` or env `ZILOG_NFS_MAX_STREAM_RAM_MB`.
+pub const DEFAULT_MAX_STREAM_RAM_MB: usize = 512;
+
+fn env_max_concurrent_flushes_override() -> Option<usize> {
+    std::env::var("ZILOG_NFS_MAX_CONCURRENT_FLUSHES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+}
+
+fn env_max_stream_ram_mb_override() -> Option<usize> {
+    std::env::var("ZILOG_NFS_MAX_STREAM_RAM_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 16)
+}
 
 fn bump_fs_change_seq() {
     FS_CHANGE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -120,15 +145,173 @@ impl InodeTable {
     }
 }
 
+/// Tracks written byte intervals `[start, end)` so parallel/out-of-order NFSv3 WRITE RPCs
+/// can be safely coalesced before streaming contiguous full chunks straight to workers.
+#[derive(Default)]
+struct IntervalSet {
+    ranges: BTreeMap<u64, u64>,
+}
+
+impl IntervalSet {
+    fn insert(&mut self, mut start: u64, mut end: u64) {
+        if start >= end {
+            return;
+        }
+        let to_merge: Vec<(u64, u64)> = self
+            .ranges
+            .range(..=end)
+            .rev()
+            .take_while(|&(_, &e)| e >= start)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        for (s, e) in to_merge {
+            self.ranges.remove(&s);
+            start = start.min(s);
+            end = end.max(e);
+        }
+        self.ranges.insert(start, end);
+    }
+
+    fn contiguous_len_from(&self, base: u64) -> u64 {
+        if let Some((&s, &e)) = self.ranges.range(..=base).next_back()
+            && s <= base
+            && e > base
+        {
+            e - base
+        } else {
+            0
+        }
+    }
+
+    fn advance_to(&mut self, new_base: u64) {
+        let drop_keys: Vec<(u64, u64)> = self
+            .ranges
+            .range(..new_base)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        for (s, e) in drop_keys {
+            self.ranges.remove(&s);
+            if e > new_base {
+                self.ranges.insert(new_base, e);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.ranges.clear();
+    }
+}
+
+struct StreamState {
+    /// Bytes already persisted to cluster disks via `writer`.
+    uploaded_bytes: u64,
+    /// Bytes already uploaded OR queued in `in_flight_chunk` + `pending_chunks`.
+    /// `buf[0]` corresponds to logical file offset `queued_bytes`.
+    queued_bytes: u64,
+    /// Full chunks waiting for background upload (strict FIFO order).
+    pending_chunks: VecDeque<Vec<u8>>,
+    /// Chunk currently being transferred by the background uploader task.
+    in_flight_chunk: Option<Arc<Vec<u8>>>,
+    /// True while a background chunk uploader task is active for this file.
+    uploader_active: bool,
+    /// Signaled whenever the background uploader completes a chunk or exits.
+    uploader_done: Arc<tokio::sync::Notify>,
+    buf: Vec<u8>,
+    written: IntervalSet,
+    writer: Option<SharedStreamWriter>,
+    chunk_bytes: usize,
+    spilled_path: Option<PathBuf>,
+    ram_counter: Arc<AtomicU64>,
+    tracked_buf_bytes: usize,
+}
+
+impl StreamState {
+    fn new(chunk_bytes: usize, ram_counter: Arc<AtomicU64>) -> Self {
+        Self {
+            uploaded_bytes: 0,
+            queued_bytes: 0,
+            pending_chunks: VecDeque::new(),
+            in_flight_chunk: None,
+            uploader_active: false,
+            uploader_done: Arc::new(tokio::sync::Notify::new()),
+            buf: Vec::new(),
+            written: IntervalSet::default(),
+            writer: None,
+            chunk_bytes: chunk_bytes.max(4096),
+            spilled_path: None,
+            ram_counter,
+            tracked_buf_bytes: 0,
+        }
+    }
+
+    fn current_ram_bytes(&self) -> usize {
+        let pending: usize = self.pending_chunks.iter().map(|c| c.len()).sum();
+        let inflight = self.in_flight_chunk.as_ref().map(|c| c.len()).unwrap_or(0);
+        self.buf.len() + pending + inflight
+    }
+
+    fn sync_ram(&mut self) {
+        let cur = self.current_ram_bytes();
+        if cur > self.tracked_buf_bytes {
+            self.ram_counter
+                .fetch_add((cur - self.tracked_buf_bytes) as u64, Ordering::Relaxed);
+        } else if self.tracked_buf_bytes > cur {
+            self.ram_counter
+                .fetch_sub((self.tracked_buf_bytes - cur) as u64, Ordering::Relaxed);
+        }
+        self.tracked_buf_bytes = cur;
+    }
+}
+
+impl Drop for StreamState {
+    fn drop(&mut self) {
+        if self.tracked_buf_bytes > 0 {
+            self.ram_counter
+                .fetch_sub(self.tracked_buf_bytes as u64, Ordering::Relaxed);
+            self.tracked_buf_bytes = 0;
+        }
+        if let Some(p) = self.spilled_path.take() {
+            let _ = fs::remove_file(p);
+        }
+        // Dropping `self.writer` automatically rolls back any uncommitted cluster blocks.
+    }
+}
+
+#[derive(Clone)]
+enum StagedBacking {
+    /// Direct-to-cluster chunk streaming: buffers only up to 1 chunk in RAM (grown
+    /// dynamically from 0) and streams full chunks straight to worker disks with zero
+    /// local disk staging.
+    Stream(Arc<AsyncMutex<StreamState>>),
+    /// Fallback local temp file (used only when modifying pre-existing non-empty files
+    /// in-place or on random-offset overwrites below already-streamed bytes).
+    LocalFile(PathBuf),
+}
+
 #[derive(Clone)]
 struct StagedFile {
-    temp_path: PathBuf,
+    backing: StagedBacking,
     size: u64,
     uid: u32,
     gid: u32,
     mode: u32,
     seq: u64,
     mtime: nfstime3,
+}
+
+impl StagedFile {
+    fn cleanup_local_file(&self) {
+        if let StagedBacking::LocalFile(p) = &self.backing {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    fn describe_backing(&self) -> String {
+        match &self.backing {
+            StagedBacking::Stream(_) => "<stream>".to_string(),
+            StagedBacking::LocalFile(p) => p.display().to_string(),
+        }
+    }
 }
 
 type FileStamp = (Option<SystemTime>, u64);
@@ -151,25 +334,53 @@ type DirListingCache = HashMap<String, Arc<Vec<CachedDirEntry>>>;
 
 /// Pure-Rust NFSv3 filesystem adapter backed by `ZilogFs`.
 ///
-/// Uses a local staging file for incoming NFS `WRITE`s (flushed once on `RENAME` or after a
-/// 2s write idle debounce) and runs all `ZilogFs` I/O on `tokio::task::spawn_blocking` so
-/// `ls` (`readdir`/`getattr`/`lookup`) stays fast even during large uploads.
+/// Streams sequential NFS `WRITE`s directly to ZilogFs disks/workers per chunk (`batch_size_mb`)
+/// without staging full files on local disk, falling back to a local temp file only for
+/// in-place random overwrites of existing/already-streamed data. All `ZilogFs` I/O runs on
+/// `tokio::task::spawn_blocking` gated by `flush_sem` so `ls`/`read` stay fast during uploads.
 pub struct ZilogNfs {
     config_path: PathBuf,
     inodes: Arc<Mutex<InodeTable>>,
     stage_dir: PathBuf,
     staged: Arc<Mutex<HashMap<String, StagedFile>>>,
     next_stage_file: Arc<AtomicU64>,
+    stream_chunk_bytes: usize,
+    stream_ram_bytes: Arc<AtomicU64>,
+    max_stream_ram_bytes: u64,
     read_cache: Arc<AsyncRwLock<Option<CachedReadState>>>,
     dir_cache: Arc<Mutex<(u64, DirListingCache)>>,
     id_index: Arc<Mutex<(u64, HashMap<fileid3, (String, bool)>)>>,
+    flush_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl ZilogNfs {
     pub fn new(config_path: impl AsRef<Path>) -> Self {
+        let loaded = crate::config::ZilogConfig::load(config_path.as_ref()).ok();
+        let max_flushes = env_max_concurrent_flushes_override()
+            .or_else(|| loaded.as_ref().and_then(|c| c.nfs_max_concurrent_flushes))
+            .filter(|&n| n >= 1)
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_FLUSHES);
+        Self::new_with_max_flushes(config_path, max_flushes)
+    }
+
+    pub fn new_with_max_flushes(config_path: impl AsRef<Path>, max_concurrent_flushes: usize) -> Self {
+        let max_flushes = max_concurrent_flushes.max(1);
         let inst = STAGE_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let base_tmp = crate::config::ZilogConfig::load(config_path.as_ref())
-            .ok()
+        let loaded_cfg = crate::config::ZilogConfig::load(config_path.as_ref()).ok();
+        let stream_chunk_bytes = loaded_cfg
+            .as_ref()
+            .map(|c| {
+                let bs = c.block_size.max(4096);
+                let blocks = ((c.batch_size_mb.max(1) * 1024 * 1024) / bs).max(1);
+                blocks * bs
+            })
+            .unwrap_or(32 * 1024 * 1024);
+        let max_stream_ram_mb = env_max_stream_ram_mb_override()
+            .or_else(|| loaded_cfg.as_ref().and_then(|c| c.nfs_max_stream_ram_mb))
+            .filter(|&n| n >= 16)
+            .unwrap_or(DEFAULT_MAX_STREAM_RAM_MB);
+        let max_stream_ram_bytes = (max_stream_ram_mb as u64) * 1024 * 1024;
+        let base_tmp = loaded_cfg
             .and_then(|c| c.tmp_dir)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -212,10 +423,18 @@ impl ZilogNfs {
             stage_dir,
             staged: Arc::new(Mutex::new(HashMap::new())),
             next_stage_file: Arc::new(AtomicU64::new(1)),
+            stream_chunk_bytes,
+            stream_ram_bytes: Arc::new(AtomicU64::new(0)),
+            max_stream_ram_bytes,
             read_cache: Arc::new(AsyncRwLock::new(None)),
             dir_cache: Arc::new(Mutex::new((0, HashMap::new()))),
             id_index: Arc::new(Mutex::new((u64::MAX, HashMap::new()))),
+            flush_sem: Arc::new(tokio::sync::Semaphore::new(max_flushes)),
         }
+    }
+
+    pub fn available_flush_permits(&self) -> usize {
+        self.flush_sem.available_permits()
     }
 
     fn meta_stamp(cfg: &Path) -> ClusterStamp {
@@ -408,43 +627,453 @@ impl ZilogNfs {
         self.stage_dir.join(format!("stage-{n}.bin"))
     }
 
+    async fn wait_for_uploader(state_arc: &Arc<AsyncMutex<StreamState>>) {
+        loop {
+            let notify = {
+                let st = state_arc.lock().await;
+                if !st.uploader_active {
+                    return;
+                }
+                st.uploader_done.clone()
+            };
+            notify.notified().await;
+        }
+    }
+
+    fn spawn_chunk_uploader(
+        cfg: PathBuf,
+        vpath: String,
+        state_arc: Arc<AsyncMutex<StreamState>>,
+        flush_sem: Arc<tokio::sync::Semaphore>,
+    ) {
+        tokio::spawn(async move {
+            const MAX_CHUNK_RETRIES: u32 = 5;
+            let mut consecutive_failures = 0u32;
+            loop {
+                let (chunk, writer_opt) = {
+                    let mut st = state_arc.lock().await;
+                    if st.spilled_path.is_some() || st.pending_chunks.is_empty() {
+                        st.uploader_active = false;
+                        st.uploader_done.notify_waiters();
+                        return;
+                    }
+                    let c = Arc::new(st.pending_chunks.pop_front().unwrap());
+                    st.in_flight_chunk = Some(Arc::clone(&c));
+                    let w = st.writer.take();
+                    st.sync_ram();
+                    (c, w)
+                };
+
+                let Ok(permit) = flush_sem.clone().acquire_owned().await else {
+                    let mut st = state_arc.lock().await;
+                    st.writer = writer_opt;
+                    st.in_flight_chunk = None;
+                    st.pending_chunks.push_front((*chunk).clone());
+                    st.uploader_active = false;
+                    st.sync_ram();
+                    st.uploader_done.notify_waiters();
+                    return;
+                };
+
+                let cfg_cl = cfg.clone();
+                let vp_cl = vpath.clone();
+                let chunk_cl = Arc::clone(&chunk);
+                let chunk_len = chunk.len();
+                let join_res = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let mut w = match writer_opt {
+                        Some(w) => w,
+                        None => match SharedStreamWriter::begin(&cfg_cl, &vp_cl) {
+                            Ok(w) => w,
+                            Err(e) => return (Err(e.to_string()), None),
+                        },
+                    };
+                    match w.write_chunk(&chunk_cl) {
+                        Ok(()) => (Ok(()), Some(w)),
+                        Err(e) => (Err(e.to_string()), Some(w)),
+                    }
+                })
+                .await;
+
+                match join_res {
+                    Ok((Ok(()), w_back)) => {
+                        consecutive_failures = 0;
+                        let mut st = state_arc.lock().await;
+                        st.writer = w_back;
+                        st.in_flight_chunk = None;
+                        st.uploaded_bytes += chunk_len as u64;
+                        st.sync_ram();
+                        st.uploader_done.notify_waiters();
+                    }
+                    Ok((Err(e), w_back)) => {
+                        consecutive_failures += 1;
+                        eprintln!(
+                            "NFS async stream chunk upload failed for {vpath} (attempt {consecutive_failures}/{MAX_CHUNK_RETRIES}): {e}"
+                        );
+                        let mut st = state_arc.lock().await;
+                        st.writer = w_back;
+                        st.in_flight_chunk = None;
+                        st.pending_chunks.push_front((*chunk).clone());
+                        st.sync_ram();
+                        if consecutive_failures >= MAX_CHUNK_RETRIES {
+                            st.uploader_active = false;
+                            st.uploader_done.notify_waiters();
+                            return;
+                        }
+                        drop(st);
+                        tokio::time::sleep(Duration::from_secs(1u64 << (consecutive_failures - 1).min(3))).await;
+                    }
+                    Err(e) => {
+                        eprintln!("NFS async stream chunk task panicked for {vpath}: {e}");
+                        let mut st = state_arc.lock().await;
+                        st.in_flight_chunk = None;
+                        st.pending_chunks.push_front((*chunk).clone());
+                        st.uploader_active = false;
+                        st.sync_ram();
+                        st.uploader_done.notify_waiters();
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Checks whether a write at `offset < queued_bytes` is an identical NFSv3 retransmission
+    /// of bytes already received in this stream. Avoids triggering an expensive `spill_stream_to_local`
+    /// (and RPC timeout) when the Linux NFS client retransmits an already-processed WRITE RPC.
+    /// Returns `Err(NFS3ERR_JUKEBOX)` if the background uploader still owns `writer` past the
+    /// brief wait window, so the client retries cleanly instead of spilling gigabytes to disk.
+    async fn is_identical_stream_retransmit(
+        state_arc: &Arc<AsyncMutex<StreamState>>,
+        offset: u64,
+        data: &[u8],
+    ) -> std::result::Result<bool, nfsstat3> {
+        if data.is_empty() {
+            return Ok(true);
+        }
+        let end = offset.saturating_add(data.len() as u64);
+        // Wait briefly if uploader currently owns `writer` and we need to read uploaded bytes.
+        let needs_writer = {
+            let st = state_arc.lock().await;
+            st.spilled_path.is_none() && offset < st.uploaded_bytes && st.writer.is_none()
+        };
+        if needs_writer {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(250),
+                Self::wait_for_uploader(state_arc),
+            )
+            .await;
+        }
+
+        let mut st = state_arc.lock().await;
+        if st.spilled_path.is_some() || end > st.queued_bytes + st.buf.len() as u64 {
+            return Ok(false);
+        }
+        let mut existing = Vec::with_capacity(data.len());
+        if offset < st.uploaded_bytes {
+            let uploaded_end = end.min(st.uploaded_bytes);
+            let want = (uploaded_end - offset) as usize;
+            let Some(w) = st.writer.take() else {
+                if st.uploader_active {
+                    return Err(nfsstat3::NFS3ERR_JUKEBOX);
+                }
+                return Ok(false);
+            };
+            let (res, w_back) = match tokio::task::spawn_blocking(move || {
+                let r = w.read_uploaded_range(offset, want);
+                (r, w)
+            })
+            .await
+            {
+                Ok(pair) => pair,
+                Err(_) => return Ok(false),
+            };
+            st.writer = Some(w_back);
+            match res {
+                Ok(part) if part.len() == want => existing.extend_from_slice(&part),
+                _ => return Ok(false),
+            }
+        }
+        let mut cursor = st.uploaded_bytes;
+        if let Some(inflight) = &st.in_flight_chunk {
+            let c_end = cursor + inflight.len() as u64;
+            if c_end > offset && cursor < end {
+                let rs = offset.saturating_sub(cursor) as usize;
+                let re = (end.min(c_end) - cursor) as usize;
+                existing.extend_from_slice(&inflight[rs..re]);
+            }
+            cursor = c_end;
+        }
+        for chunk in &st.pending_chunks {
+            let c_end = cursor + chunk.len() as u64;
+            if c_end > offset && cursor < end {
+                let rs = offset.saturating_sub(cursor) as usize;
+                let re = (end.min(c_end) - cursor) as usize;
+                existing.extend_from_slice(&chunk[rs..re]);
+            }
+            cursor = c_end;
+        }
+        if end > st.queued_bytes {
+            let bs = offset.saturating_sub(st.queued_bytes) as usize;
+            let be = (end - st.queued_bytes) as usize;
+            if be > st.buf.len() {
+                return Ok(false);
+            }
+            existing.extend_from_slice(&st.buf[bs..be]);
+        }
+        Ok(existing.len() == data.len() && existing.as_slice() == data)
+    }
+
+    async fn spill_stream_to_local(
+        &self,
+        state_arc: &Arc<AsyncMutex<StreamState>>,
+    ) -> std::result::Result<PathBuf, nfsstat3> {
+        // Wait for any active background chunk uploader so we own `writer` cleanly.
+        Self::wait_for_uploader(state_arc).await;
+        let mut st = state_arc.lock().await;
+        if let Some(p) = &st.spilled_path {
+            return Ok(p.clone());
+        }
+        let temp_path = self.alloc_stage_path();
+        let tp = temp_path.clone();
+        let writer = st.writer.take();
+        let pending: Vec<Vec<u8>> = st.pending_chunks.drain(..).collect();
+        let tail = std::mem::take(&mut st.buf);
+        st.sync_ram();
+        let spill_res = tokio::task::spawn_blocking(move || {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&tp)
+                .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            if let Some(w) = &writer {
+                w.spill_to_writer(&mut f).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            }
+            for c in &pending {
+                f.write_all(c).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            }
+            if !tail.is_empty() {
+                f.write_all(&tail).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            }
+            // Drop `writer` here so uncommitted cluster blocks are freed immediately.
+            drop(writer);
+            Ok::<_, nfsstat3>(())
+        })
+        .await
+        .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+
+        if let Err(e) = spill_res {
+            let _ = fs::remove_file(&temp_path);
+            return Err(e);
+        }
+        st.uploaded_bytes = 0;
+        st.queued_bytes = 0;
+        st.written.clear();
+        st.spilled_path = Some(temp_path.clone());
+        Ok(temp_path)
+    }
+
     fn schedule_flush(&self, vpath: String, seq: u64) {
-        // All files (including dotfiles like `.cargo-lock`) flush after the 2s idle debounce.
+        self.schedule_flush_with_delay(vpath, seq, Duration::from_millis(2000));
+    }
+
+    fn schedule_flush_with_delay(&self, vpath: String, seq: u64, delay: Duration) {
+        // All files (including dotfiles like `.cargo-lock`) flush after the debounce delay.
         // A later RENAME of an already-flushed file is handled by `zfs.rename`.
+        const MAX_FLUSH_ATTEMPTS: u32 = 5;
         let cfg = self.config_path.clone();
         let staged_map = self.staged.clone();
         let write_cache = self.read_cache.clone();
+        let flush_sem = self.flush_sem.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(2000)).await;
-            let snapshot = {
-                let guard = staged_map.lock().unwrap();
-                match guard.get(&vpath) {
-                    Some(s) if s.seq == seq => Some(s.clone()),
-                    _ => None,
+            let mut wait = delay;
+            for attempt in 1..=MAX_FLUSH_ATTEMPTS {
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
                 }
-            };
-            let Some(s) = snapshot else {
-                return;
-            };
-            let vp = vpath.clone();
-            let tp = s.temp_path.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                let _ = &write_cache;
-                ZilogFs::put_file_shared(&cfg, &vp, &tp, s.uid, s.gid, s.mode)
-                    .map(|_| ())
-                    .map_err(|_| nfsstat3::NFS3ERR_IO)
-            })
-            .await;
+                let still_current = {
+                    let guard = staged_map.lock().unwrap();
+                    matches!(guard.get(&vpath), Some(s) if s.seq == seq)
+                };
+                if !still_current {
+                    return;
+                }
+                // Limit concurrent uploads/commits so bulk writes (e.g. rsync) cannot OOM
+                // or saturate worker disks during concurrent reads.
+                let Ok(permit) = flush_sem.clone().acquire_owned().await else {
+                    return;
+                };
+                let snapshot = {
+                    let guard = staged_map.lock().unwrap();
+                    match guard.get(&vpath) {
+                        Some(s) if s.seq == seq => Some(s.clone()),
+                        _ => None,
+                    }
+                };
+                let Some(s) = snapshot else {
+                    return;
+                };
+                let _wc = &write_cache;
+                let flush_result: std::result::Result<(), String> = match &s.backing {
+                    StagedBacking::LocalFile(tp) => {
+                        let vp = vpath.clone();
+                        let tp_cl = tp.clone();
+                        let cfg_cl = cfg.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            ZilogFs::put_file_shared(&cfg_cl, &vp, &tp_cl, s.uid, s.gid, s.mode)
+                                .map(|_| ())
+                                .map_err(|e| e.to_string())
+                        })
+                        .await
+                        {
+                            Ok(r) => r,
+                            Err(e) => Err(format!("task panicked: {e}")),
+                        }
+                    }
+                    StagedBacking::Stream(state_arc) => {
+                        // Wait for any in-flight background chunk uploader to finish BEFORE
+                        // holding `permit` or `st` lock, preventing permit deadlocks.
+                        drop(permit);
+                        Self::wait_for_uploader(state_arc).await;
+                        let Ok(permit) = flush_sem.clone().acquire_owned().await else {
+                            return;
+                        };
+                        let mut st = state_arc.lock().await;
+                        // Re-check seq after acquiring per-file stream lock.
+                        let still_same = {
+                            let guard = staged_map.lock().unwrap();
+                            matches!(guard.get(&vpath), Some(cur) if cur.seq == seq)
+                        };
+                        if !still_same {
+                            return;
+                        }
+                        if st.uploader_active {
+                            // A newer chunk uploader started; retry on next loop iteration.
+                            Err("chunk uploader still active".to_string())
+                        } else if let Some(tp) = st.spilled_path.clone() {
+                            let vp = vpath.clone();
+                            let cfg_cl = cfg.clone();
+                            let r = match tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                ZilogFs::put_file_shared(&cfg_cl, &vp, &tp, s.uid, s.gid, s.mode)
+                                    .map(|_| ())
+                                    .map_err(|e| e.to_string())
+                            })
+                            .await
+                            {
+                                Ok(r) => r,
+                                Err(e) => Err(format!("task panicked: {e}")),
+                            };
+                            if r.is_ok() {
+                                let still_same = {
+                                    let guard = staged_map.lock().unwrap();
+                                    matches!(guard.get(&vpath), Some(cur) if cur.seq == seq)
+                                };
+                                if still_same && let Some(p) = st.spilled_path.take() {
+                                    let _ = fs::remove_file(p);
+                                }
+                            }
+                            r
+                        } else {
+                            let vp = vpath.clone();
+                            let cfg_cl = cfg.clone();
+                            let writer_opt = st.writer.take();
+                            let pending: Vec<Vec<u8>> = st.pending_chunks.drain(..).collect();
+                            let tail = std::mem::take(&mut st.buf);
+                            st.sync_ram();
+                            let uid = s.uid;
+                            let gid = s.gid;
+                            let mode = s.mode;
+                            match tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                let mut writer = match writer_opt {
+                                    Some(w) => w,
+                                    None => match SharedStreamWriter::begin(&cfg_cl, &vp) {
+                                        Ok(w) => w,
+                                        Err(e) => return (Err(e.to_string()), None, pending, tail),
+                                    },
+                                };
+                                for (idx, chunk) in pending.iter().enumerate() {
+                                    if let Err(e) = writer.write_chunk(chunk) {
+                                        return (
+                                            Err(e.to_string()),
+                                            Some(writer),
+                                            pending[idx..].to_vec(),
+                                            tail,
+                                        );
+                                    }
+                                }
+                                if !tail.is_empty()
+                                    && let Err(e) = writer.write_chunk(&tail)
+                                {
+                                    return (Err(e.to_string()), Some(writer), Vec::new(), tail);
+                                }
+                                match writer.commit(&vp, uid, gid, mode) {
+                                    Ok(_) => (Ok(()), None, Vec::new(), Vec::new()),
+                                    Err(e) => (Err(e.to_string()), None, Vec::new(), Vec::new()),
+                                }
+                            })
+                            .await
+                            {
+                                Ok((Ok(()), _, _, _)) => Ok(()),
+                                Ok((Err(e), w_back, pending_back, tail_back)) => {
+                                    if let Some(w) = w_back {
+                                        st.writer = Some(w);
+                                    }
+                                    for c in pending_back.into_iter().rev() {
+                                        st.pending_chunks.push_front(c);
+                                    }
+                                    if !tail_back.is_empty() {
+                                        st.buf = tail_back;
+                                    }
+                                    st.sync_ram();
+                                    Err(e)
+                                }
+                                Err(e) => Err(format!("task panicked: {e}")),
+                            }
+                        }
+                    }
+                };
 
-            if matches!(res, Ok(Ok(()))) {
-                let mut guard = staged_map.lock().unwrap();
-                if let Some(cur) = guard.get(&vpath)
-                    && cur.seq == seq
-                {
-                    guard.remove(&vpath);
-                    let _ = fs::remove_file(&s.temp_path);
+                match flush_result {
+                    Ok(()) => {
+                        let removed = {
+                            let mut guard = staged_map.lock().unwrap();
+                            if let Some(cur) = guard.get(&vpath)
+                                && cur.seq == seq
+                            {
+                                guard.remove(&vpath)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(old) = removed {
+                            old.cleanup_local_file();
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "NFS flush failed for {vpath} (attempt {attempt}/{MAX_FLUSH_ATTEMPTS}): {e}"
+                        );
+                    }
                 }
+                // Retry with exponential backoff if this revision is still staged.
+                let backoff_secs = 1u64 << (attempt - 1).min(4);
+                wait = Duration::from_secs(backoff_secs);
             }
+            eprintln!(
+                "NFS flush gave up for {vpath} (seq={seq}); staged backing kept at {}",
+                staged_map
+                    .lock()
+                    .unwrap()
+                    .get(&vpath)
+                    .map(|s| s.describe_backing())
+                    .unwrap_or_else(|| "<removed>".to_string())
+            );
         });
     }
 }
@@ -569,37 +1198,125 @@ impl NFSFileSystem for ZilogNfs {
         };
 
         // Fast path if file is currently staged.
-        let staged_res = {
-            let mut guard = self.staged.lock().unwrap();
-            if let Some(s) = guard.get_mut(&vpath) {
-                if let Some(u) = new_uid {
-                    s.uid = u;
-                }
-                if let Some(g) = new_gid {
-                    s.gid = g;
-                }
-                if let Some(m) = new_mode {
-                    s.mode = m;
-                }
-                if !is_dir && let Some(sz) = new_size {
-                    if let Ok(f) = OpenOptions::new().write(true).open(&s.temp_path) {
-                        let _ = f.set_len(sz);
+        let existing_staged = self.staged.lock().unwrap().get(&vpath).cloned();
+        if let Some(s) = existing_staged {
+            if !is_dir && let Some(sz) = new_size {
+                match &s.backing {
+                    StagedBacking::LocalFile(tp) => {
+                        if let Ok(f) = OpenOptions::new().write(true).open(tp) {
+                            let _ = f.set_len(sz);
+                        }
                     }
-                    s.size = sz;
+                    StagedBacking::Stream(state_arc) => {
+                        let need_spill = {
+                            let mut st = state_arc.lock().await;
+                            if let Some(tp) = &st.spilled_path {
+                                if let Ok(f) = OpenOptions::new().write(true).open(tp) {
+                                    let _ = f.set_len(sz);
+                                }
+                                false
+                            } else if sz == 0 {
+                                drop(st);
+                                Self::wait_for_uploader(state_arc).await;
+                                let mut st = state_arc.lock().await;
+                                st.writer = None;
+                                st.pending_chunks.clear();
+                                st.in_flight_chunk = None;
+                                st.buf.clear();
+                                st.written.clear();
+                                st.uploaded_bytes = 0;
+                                st.queued_bytes = 0;
+                                st.sync_ram();
+                                false
+                            } else if sz >= st.queued_bytes {
+                                let new_len = (sz - st.queued_bytes) as usize;
+                                st.buf.resize(new_len, 0);
+                                st.sync_ram();
+                                false
+                            } else {
+                                true
+                            }
+                        };
+                        if need_spill {
+                            let tp = self.spill_stream_to_local(state_arc).await?;
+                            if let Ok(f) = OpenOptions::new().write(true).open(&tp) {
+                                let _ = f.set_len(sz);
+                            }
+                        }
+                    }
                 }
-                s.seq += 1;
-                s.mtime = current_nfstime();
-                Some((
-                    s.seq,
-                    Self::make_attr(id, false, s.size, s.uid, s.gid, s.mode, s.mtime),
-                ))
-            } else {
-                None
             }
-        };
-        if let Some((seq, attr)) = staged_res {
-            self.schedule_flush(vpath, seq);
-            return Ok(attr);
+            let staged_res = {
+                let mut guard = self.staged.lock().unwrap();
+                if let Some(cur) = guard.get_mut(&vpath) {
+                    if let Some(u) = new_uid {
+                        cur.uid = u;
+                    }
+                    if let Some(g) = new_gid {
+                        cur.gid = g;
+                    }
+                    if let Some(m) = new_mode {
+                        cur.mode = m;
+                    }
+                    if !is_dir && let Some(sz) = new_size {
+                        cur.size = sz;
+                    }
+                    cur.seq += 1;
+                    cur.mtime = current_nfstime();
+                    Some((
+                        cur.seq,
+                        Self::make_attr(id, false, cur.size, cur.uid, cur.gid, cur.mode, cur.mtime),
+                    ))
+                } else {
+                    None
+                }
+            };
+            if let Some((seq, attr)) = staged_res {
+                self.schedule_flush(vpath, seq);
+                return Ok(attr);
+            }
+        }
+
+        // Fast path for truncating an existing file to 0 bytes (e.g. `cat big.iso > existing`):
+        // stage it directly as an empty direct stream so subsequent WRITEs never hit local disk.
+        if !is_dir && new_size == Some(0) {
+            let vp_cl = vpath.clone();
+            let existing_meta = self
+                .with_readonly(move |zfs| {
+                    Ok(zfs.get_entry(&vp_cl).ok().map(|e| (e.uid, e.gid, e.mode)))
+                })
+                .await?;
+            if let Some((orig_uid, orig_gid, orig_mode)) = existing_meta {
+                let uid = new_uid.unwrap_or(orig_uid);
+                let gid = new_gid.unwrap_or(orig_gid);
+                let mode = new_mode.unwrap_or(orig_mode);
+                let mtime = current_nfstime();
+                let (seq, replaced) = {
+                    let mut guard = self.staged.lock().unwrap();
+                    let s = StagedFile {
+                        backing: StagedBacking::Stream(Arc::new(AsyncMutex::new(
+                            StreamState::new(
+                                self.stream_chunk_bytes,
+                                self.stream_ram_bytes.clone(),
+                            ),
+                        ))),
+                        size: 0,
+                        uid,
+                        gid,
+                        mode,
+                        seq: 1,
+                        mtime,
+                    };
+                    let old = guard.insert(vpath.clone(), s);
+                    (1, old)
+                };
+                if let Some(old) = replaced {
+                    old.cleanup_local_file();
+                }
+                bump_fs_change_seq();
+                self.schedule_flush(vpath, seq);
+                return Ok(Self::make_attr(id, false, 0, uid, gid, mode, mtime));
+            }
         }
 
         if new_uid.is_none() && new_gid.is_none() && new_mode.is_none() && new_size.is_none() {
@@ -646,18 +1363,106 @@ impl NFSFileSystem for ZilogNfs {
             return Err(nfsstat3::NFS3ERR_ISDIR);
         }
 
-        if let Some(s) = self.staged.lock().unwrap().get(&vpath).cloned() {
-            let mut file = File::open(&s.temp_path).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+        let staged_opt = self.staged.lock().unwrap().get(&vpath).cloned();
+        if let Some(s) = staged_opt {
             if offset >= s.size {
                 return Ok((Vec::new(), true));
             }
             let to_read = (count as u64).min(s.size - offset) as usize;
-            let mut buf = vec![0u8; to_read];
-            file.seek(SeekFrom::Start(offset))
-                .and_then(|_| file.read_exact(&mut buf))
-                .map_err(|_| nfsstat3::NFS3ERR_IO)?;
             let eof = offset + to_read as u64 >= s.size;
-            return Ok((buf, eof));
+            match &s.backing {
+                StagedBacking::LocalFile(tp) => {
+                    let tp = tp.clone();
+                    let buf = tokio::task::spawn_blocking(move || {
+                        let mut file = File::open(&tp).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                        let mut buf = vec![0u8; to_read];
+                        file.seek(SeekFrom::Start(offset))
+                            .and_then(|_| file.read_exact(&mut buf))
+                            .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                        Ok::<_, nfsstat3>(buf)
+                    })
+                    .await
+                    .map_err(|_| nfsstat3::NFS3ERR_IO)??;
+                    return Ok((buf, eof));
+                }
+                StagedBacking::Stream(state_arc) => {
+                    // If reading bytes that are already uploaded to cluster disks while the
+                    // background uploader owns `writer`, wait briefly for the current chunk.
+                    let needs_writer = {
+                        let st = state_arc.lock().await;
+                        st.spilled_path.is_none() && offset < st.uploaded_bytes && st.writer.is_none()
+                    };
+                    if needs_writer {
+                        Self::wait_for_uploader(state_arc).await;
+                    }
+                    let mut st = state_arc.lock().await;
+                    if let Some(tp) = st.spilled_path.clone() {
+                        drop(st);
+                        let buf = tokio::task::spawn_blocking(move || {
+                            let mut file = File::open(&tp).map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                            let mut buf = vec![0u8; to_read];
+                            file.seek(SeekFrom::Start(offset))
+                                .and_then(|_| file.read_exact(&mut buf))
+                                .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                            Ok::<_, nfsstat3>(buf)
+                        })
+                        .await
+                        .map_err(|_| nfsstat3::NFS3ERR_IO)??;
+                        return Ok((buf, eof));
+                    }
+                    let end = offset + to_read as u64;
+                    let mut out = Vec::with_capacity(to_read);
+                    // Region 1: already uploaded to cluster disks `[0 .. uploaded_bytes)`.
+                    if offset < st.uploaded_bytes {
+                        let uploaded_end = end.min(st.uploaded_bytes);
+                        let want = (uploaded_end - offset) as usize;
+                        if let Some(w) = st.writer.take() {
+                            let (res, w_back) = tokio::task::spawn_blocking(move || {
+                                let r = w.read_uploaded_range(offset, want);
+                                (r, w)
+                            })
+                            .await
+                            .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                            st.writer = Some(w_back);
+                            let part = res.map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                            out.extend_from_slice(&part);
+                        }
+                    }
+                    // Region 2: in-flight + pending chunks `[uploaded_bytes .. queued_bytes)`.
+                    let mut cursor = st.uploaded_bytes;
+                    if let Some(inflight) = &st.in_flight_chunk {
+                        let c_end = cursor + inflight.len() as u64;
+                        if c_end > offset && cursor < end {
+                            let rs = offset.saturating_sub(cursor) as usize;
+                            let re = (end.min(c_end) - cursor) as usize;
+                            out.extend_from_slice(&inflight[rs..re]);
+                        }
+                        cursor = c_end;
+                    }
+                    for chunk in &st.pending_chunks {
+                        let c_end = cursor + chunk.len() as u64;
+                        if c_end > offset && cursor < end {
+                            let rs = offset.saturating_sub(cursor) as usize;
+                            let re = (end.min(c_end) - cursor) as usize;
+                            out.extend_from_slice(&chunk[rs..re]);
+                        }
+                        cursor = c_end;
+                    }
+                    // Region 3: tail RAM buffer `[queued_bytes ..)`.
+                    if end > st.queued_bytes {
+                        let buf_start = offset.saturating_sub(st.queued_bytes) as usize;
+                        let buf_end = (end - st.queued_bytes) as usize;
+                        let avail_end = buf_end.min(st.buf.len());
+                        if buf_start < avail_end {
+                            out.extend_from_slice(&st.buf[buf_start..avail_end]);
+                        }
+                        if buf_end > avail_end {
+                            out.resize(out.len() + (buf_end - avail_end), 0);
+                        }
+                    }
+                    return Ok((out, eof));
+                }
+            }
         }
 
         self.with_readonly(move |zfs| {
@@ -689,24 +1494,12 @@ impl NFSFileSystem for ZilogNfs {
         let stage = if let Some(s) = existing_stage {
             s
         } else {
-            let temp_path = self.alloc_stage_path();
             let cfg = self.config_path.clone();
             let vp = vpath.clone();
-            let tp = temp_path.clone();
-            let (init_size, uid, gid, mode) = tokio::task::spawn_blocking(move || {
-                let mut f = OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .read(true)
-                    .write(true)
-                    .open(&tp)
-                    .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+            let existing_meta = tokio::task::spawn_blocking(move || {
                 let mut meta = (0u64, 0u32, 0u32, 0o644u32);
                 ZilogFs::with_cached_readonly(&cfg, |zfs| {
                     if let Ok(entry) = zfs.get_entry(&vp) {
-                        if entry.size > 0 {
-                            let _ = zfs.get_to_writer(&vp, &mut f);
-                        }
                         meta = (entry.size, entry.uid, entry.gid, entry.mode);
                     }
                     Ok(())
@@ -717,37 +1510,212 @@ impl NFSFileSystem for ZilogNfs {
             .await
             .map_err(|_| nfsstat3::NFS3ERR_IO)??;
 
-            let mut guard = self.staged.lock().unwrap();
-            guard
-                .entry(vpath.clone())
-                .or_insert_with(|| StagedFile {
-                    temp_path,
-                    size: init_size,
-                    uid,
-                    gid,
-                    mode,
-                    seq: 1,
-                    mtime: current_nfstime(),
+            let (init_size, uid, gid, mode) = existing_meta;
+            if init_size == 0 {
+                // Brand-new or empty file: stream directly to cluster disks without local staging.
+                let mut guard = self.staged.lock().unwrap();
+                guard
+                    .entry(vpath.clone())
+                    .or_insert_with(|| StagedFile {
+                        backing: StagedBacking::Stream(Arc::new(AsyncMutex::new(
+                            StreamState::new(
+                                self.stream_chunk_bytes,
+                                self.stream_ram_bytes.clone(),
+                            ),
+                        ))),
+                        size: 0,
+                        uid,
+                        gid,
+                        mode,
+                        seq: 1,
+                        mtime: current_nfstime(),
+                    })
+                    .clone()
+            } else {
+                // Modifying an existing non-empty file in-place: hydrate to local staging file.
+                let temp_path = self.alloc_stage_path();
+                let cfg = self.config_path.clone();
+                let vp = vpath.clone();
+                let tp = temp_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut f = OpenOptions::new()
+                        .create(true)
+                        .truncate(true)
+                        .read(true)
+                        .write(true)
+                        .open(&tp)
+                        .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                    ZilogFs::with_cached_readonly(&cfg, |zfs| {
+                        let _ = zfs.get_to_writer(&vp, &mut f);
+                        Ok(())
+                    })
+                    .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                    Ok::<_, nfsstat3>(())
                 })
-                .clone()
+                .await
+                .map_err(|_| nfsstat3::NFS3ERR_IO)??;
+
+                let (stage, lost_temp) = {
+                    let mut guard = self.staged.lock().unwrap();
+                    match guard.entry(vpath.clone()) {
+                        std::collections::hash_map::Entry::Occupied(occ) => {
+                            // Another concurrent WRITE raced to stage this file; discard our duplicate.
+                            (occ.get().clone(), Some(temp_path))
+                        }
+                        std::collections::hash_map::Entry::Vacant(vac) => {
+                            let s = vac.insert(StagedFile {
+                                backing: StagedBacking::LocalFile(temp_path),
+                                size: init_size,
+                                uid,
+                                gid,
+                                mode,
+                                seq: 1,
+                                mtime: current_nfstime(),
+                            });
+                            (s.clone(), None)
+                        }
+                    }
+                };
+                if let Some(dup_path) = lost_temp {
+                    let _ = fs::remove_file(&dup_path);
+                }
+                stage
+            }
         };
 
-        let tp = stage.temp_path.clone();
-        let data_owned = data.to_vec();
-        let new_end = tokio::task::spawn_blocking(move || {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .open(&tp)
-                .map_err(|_| nfsstat3::NFS3ERR_IO)?;
-            f.seek(SeekFrom::Start(offset))
-                .and_then(|_| f.write_all(&data_owned))
-                .map_err(|_| nfsstat3::NFS3ERR_IO)?;
-            Ok::<_, nfsstat3>(offset + data_owned.len() as u64)
-        })
-        .await
-        .map_err(|_| nfsstat3::NFS3ERR_IO)??;
+        let new_end = offset + data.len() as u64;
+        match &stage.backing {
+            StagedBacking::LocalFile(tp) => {
+                let tp = tp.clone();
+                let data_owned = data.to_vec();
+                tokio::task::spawn_blocking(move || {
+                    // Do NOT use `.create(true)` here: if a concurrent flush just finished and
+                    // removed the stage file, recreating it would leave an orphan file on disk.
+                    let mut f = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&tp)
+                        .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                    f.seek(SeekFrom::Start(offset))
+                        .and_then(|_| f.write_all(&data_owned))
+                        .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                    Ok::<_, nfsstat3>(())
+                })
+                .await
+                .map_err(|_| nfsstat3::NFS3ERR_IO)??;
+            }
+            StagedBacking::Stream(state_arc) => {
+                // Hard RAM & per-file queue backpressure:
+                // Never allow `stream_ram_bytes` to exceed `max_stream_ram_bytes`, never allow
+                // more than 2 pending chunks per file, and never resize `st.buf` beyond
+                // `2 * chunk_bytes` (e.g. if an out-of-order write jumps far ahead of a hole).
+                // Wait briefly (up to 250ms) for the background uploader to drain; if still full,
+                // return RFC 1813 `NFS3ERR_JUKEBOX` so the Linux NFSv3 client retries cleanly
+                // without `EIO`, without RPC timeout, and without unbounded RAM growth.
+                const MAX_PENDING_CHUNKS_PER_FILE: usize = 2;
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+                let action = loop {
+                    let check = {
+                        let mut st = state_arc.lock().await;
+                        if let Some(tp) = st.spilled_path.clone() {
+                            Ok(Some(Ok(tp)))
+                        } else if offset < st.queued_bytes {
+                            // Random-offset overwrite into already-queued/streamed bytes: spill cleanly.
+                            Ok(Some(Err(())))
+                        } else {
+                            let rel = (offset - st.queued_bytes) as usize;
+                            let req_len = rel.saturating_add(data.len());
+                            let max_buf_window = st.chunk_bytes.saturating_mul(2);
+                            let grow_bytes = req_len.saturating_sub(st.buf.len()) as u64;
+                            let cur_ram = self.stream_ram_bytes.load(Ordering::Relaxed);
+                            let over_global_ram = cur_ram.saturating_add(grow_bytes)
+                                > self.max_stream_ram_bytes;
+                            let over_pending = st.pending_chunks.len() >= MAX_PENDING_CHUNKS_PER_FILE
+                                && req_len >= st.chunk_bytes;
+                            let over_window = req_len > max_buf_window;
+
+                            if over_global_ram || over_pending || over_window {
+                                Err(st.uploader_done.clone())
+                            } else {
+                                if req_len > st.buf.len() {
+                                    st.buf.resize(req_len, 0);
+                                }
+                                st.buf[rel..req_len].copy_from_slice(data);
+                                st.written.insert(offset, new_end);
+
+                                // Queue every contiguous full chunk for async background upload
+                                // so this WRITE RPC returns in < 1 ms without blocking on I/O.
+                                while st.written.contiguous_len_from(st.queued_bytes)
+                                    >= st.chunk_bytes as u64
+                                {
+                                    let chunk_len = st.chunk_bytes;
+                                    let chunk: Vec<u8> = st.buf.drain(..chunk_len).collect();
+                                    st.pending_chunks.push_back(chunk);
+                                    let new_queued = st.queued_bytes + chunk_len as u64;
+                                    st.queued_bytes = new_queued;
+                                    st.written.advance_to(new_queued);
+                                }
+                                st.sync_ram();
+                                if !st.pending_chunks.is_empty() && !st.uploader_active {
+                                    st.uploader_active = true;
+                                    Self::spawn_chunk_uploader(
+                                        self.config_path.clone(),
+                                        vpath.clone(),
+                                        Arc::clone(state_arc),
+                                        self.flush_sem.clone(),
+                                    );
+                                }
+                                Ok(None)
+                            }
+                        }
+                    };
+
+                    match check {
+                        Ok(res) => break res,
+                        Err(notify) => {
+                            let now = tokio::time::Instant::now();
+                            if now >= deadline {
+                                return Err(nfsstat3::NFS3ERR_JUKEBOX);
+                            }
+                            let _ = tokio::time::timeout(
+                                (deadline - now).min(Duration::from_millis(50)),
+                                notify.notified(),
+                            )
+                            .await;
+                        }
+                    }
+                };
+
+                if let Some(spill_or_tp) = action {
+                    let tp = match spill_or_tp {
+                        Ok(tp) => Some(tp),
+                        Err(()) => {
+                            if Self::is_identical_stream_retransmit(state_arc, offset, data).await? {
+                                None
+                            } else {
+                                Some(self.spill_stream_to_local(state_arc).await?)
+                            }
+                        }
+                    };
+                    if let Some(tp) = tp {
+                        let data_owned = data.to_vec();
+                        tokio::task::spawn_blocking(move || {
+                            let mut f = OpenOptions::new()
+                                .read(true)
+                                .write(true)
+                                .open(&tp)
+                                .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                            f.seek(SeekFrom::Start(offset))
+                                .and_then(|_| f.write_all(&data_owned))
+                                .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                            Ok::<_, nfsstat3>(())
+                        })
+                        .await
+                        .map_err(|_| nfsstat3::NFS3ERR_IO)??;
+                    }
+                }
+            }
+        }
 
         let (seq, attr) = {
             let mut guard = self.staged.lock().unwrap();
@@ -795,19 +1763,14 @@ impl NFSFileSystem for ZilogNfs {
             set_gid3::Void => 0,
         };
 
-        let temp_path = self.alloc_stage_path();
-        let _ = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temp_path)
-            .map_err(|_| nfsstat3::NFS3ERR_IO)?;
-
         let mtime = current_nfstime();
-        let seq = {
+        let (seq, replaced_stage) = {
             let mut guard = self.staged.lock().unwrap();
             let s = StagedFile {
-                temp_path,
+                backing: StagedBacking::Stream(Arc::new(AsyncMutex::new(StreamState::new(
+                    self.stream_chunk_bytes,
+                    self.stream_ram_bytes.clone(),
+                )))),
                 size: 0,
                 uid,
                 gid,
@@ -815,9 +1778,12 @@ impl NFSFileSystem for ZilogNfs {
                 seq: 1,
                 mtime,
             };
-            guard.insert(child.clone(), s);
-            1
+            let old = guard.insert(child.clone(), s);
+            (1, old)
         };
+        if let Some(old) = replaced_stage {
+            old.cleanup_local_file();
+        }
 
         let fid = {
             let mut guard = self.inodes.lock().unwrap();
@@ -901,7 +1867,7 @@ impl NFSFileSystem for ZilogNfs {
 
         let removed_stage = self.staged.lock().unwrap().remove(&child);
         if let Some(s) = &removed_stage {
-            let _ = fs::remove_file(&s.temp_path);
+            s.cleanup_local_file();
         }
 
         let cfg = self.config_path.clone();
@@ -961,47 +1927,33 @@ impl NFSFileSystem for ZilogNfs {
             format!("{to_dir}/{to_name}")
         };
 
-        let (staged_src, staged_dst) = {
+        let staged_dst_removed = {
             let mut guard = self.staged.lock().unwrap();
-            (guard.remove(&src), guard.remove(&dst))
+            if let Some(mut s) = guard.remove(&src) {
+                let old_dst = guard.remove(&dst);
+                s.seq += 1;
+                s.mtime = current_nfstime();
+                let new_seq = s.seq;
+                guard.insert(dst.clone(), s);
+                drop(guard);
+                if let Some(old) = old_dst {
+                    old.cleanup_local_file();
+                }
+                bump_fs_change_seq();
+                self.inodes.lock().unwrap().rename_path(&src, &dst);
+                self.schedule_flush_with_delay(dst, new_seq, Duration::from_millis(100));
+                return Ok(());
+            }
+            guard.remove(&dst)
         };
-        if let Some(old_dst) = staged_dst {
-            let _ = fs::remove_file(&old_dst.temp_path);
+        if let Some(old_dst) = staged_dst_removed {
+            old_dst.cleanup_local_file();
         }
         let cfg = self.config_path.clone();
         let write_cache = self.read_cache.clone();
         let src_cl = src.clone();
         let dst_cl = dst.clone();
         tokio::task::spawn_blocking(move || {
-            let staged_put = if let Some(s) = &staged_src {
-                ZilogFs::put_file_shared(&cfg, &dst_cl, &s.temp_path, s.uid, s.gid, s.mode)
-                    .map_err(|e| {
-                        eprintln!(
-                            "NFS rename staged put({src_cl} -> {dst_cl}, tmp={}) failed: {e}",
-                            s.temp_path.display()
-                        );
-                        nfsstat3::NFS3ERR_IO
-                    })?;
-                let _ = fs::remove_file(&s.temp_path);
-                true
-            } else {
-                false
-            };
-            if staged_put {
-                // Common case (`f.tmp -> f`): `src` was never flushed to ZilogFs, so skip the
-                // extra cluster lock + write lock entirely.
-                let src_in_zfs = ZilogFs::with_cached_readonly(&cfg, |zfs| {
-                    Ok(zfs.get_entry(&src_cl).is_ok())
-                })
-                .unwrap_or(false);
-                if src_in_zfs {
-                    let _ = Self::run_locked_write(&cfg, &write_cache, |zfs| {
-                        let _ = zfs.delete_permanent(&src_cl);
-                        Ok(())
-                    });
-                }
-                return Ok(());
-            }
             Self::run_locked_write(&cfg, &write_cache, |zfs| {
                 zfs.rename(&src_cl, &dst_cl).map_err(|e| {
                     eprintln!("NFS rename({src_cl} -> {dst_cl}) failed: {e}");
@@ -1301,7 +2253,12 @@ impl NFSFileSystem for ZilogNfs {
 /// Runs a pure-Rust NFSv3 server on `listen` (e.g. `0.0.0.0:2049`) backed by `ZilogFs`.
 pub fn serve_nfs(listen: &str, config_path: &Path) -> Result<()> {
     let _ = ZilogFs::open_readonly(config_path)?;
-    let rt = tokio::runtime::Runtime::new()?;
+    // Cap blocking thread pool (default is 512) so heavy NFS bursts cannot spawn hundreds of
+    // OS threads and spike load average / freeze the host.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .max_blocking_threads(32)
+        .build()?;
     let cfg = config_path.to_path_buf();
     let listen_owned = listen.to_string();
 

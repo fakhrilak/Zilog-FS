@@ -1603,7 +1603,7 @@ dependencies = [
 
 [[package]]
 name = "zilog-fs"
-version = "0.2.17"
+version = "0.2.23"
 dependencies = [
  "async-trait",
  "clap",

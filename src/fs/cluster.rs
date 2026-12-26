@@ -3389,6 +3389,49 @@ impl ZilogFs {
         count: usize,
         extra_load: &HashMap<String, usize>,
     ) -> Vec<String> {
+        let free_map: Option<HashMap<String, u64>> = if self.config.balance_by_free_space {
+            let block_size = self.config.block_size as u64;
+            let mut m = HashMap::with_capacity(pool.len());
+            for id in pool {
+                let Some(disk) = self.config.disk_by_id(id) else {
+                    continue;
+                };
+                let avail = if let Some(ep) = disk.endpoint() {
+                    super::io::peek_cached_remote_health(ep).flatten()
+                } else {
+                    stat_fs_bytes(&disk.path).1
+                };
+                if let Some(a) = avail {
+                    let pending = (extra_load.get(id).copied().unwrap_or(0) as u64)
+                        .saturating_mul(block_size);
+                    m.insert(id.clone(), a.saturating_sub(pending));
+                }
+            }
+            Some(m)
+        } else {
+            None
+        };
+        self.select_target_disks_with_free_override(
+            pool,
+            exclude,
+            count,
+            extra_load,
+            free_map.as_ref(),
+        )
+    }
+
+    /// Selects up to `count` target disks from `pool` excluding `exclude`.
+    /// When `free_bytes` is `Some`, prefers disks with the largest remaining free bytes
+    /// (after distinct-host preference), falling back to lowest block load when free space
+    /// is unknown. When `free_bytes` is `None`, preserves the classic lowest-block-load order.
+    pub fn select_target_disks_with_free_override(
+        &self,
+        pool: &[String],
+        exclude: &[String],
+        count: usize,
+        extra_load: &HashMap<String, usize>,
+        free_bytes: Option<&HashMap<String, u64>>,
+    ) -> Vec<String> {
         let mut exclude_set: HashSet<String> = exclude.iter().cloned().collect();
         let mut used_hosts: HashSet<String> = exclude
             .iter()
@@ -3437,8 +3480,24 @@ impl ZilogFs {
                     .unwrap_or(false);
                 let la = load.get(a.as_str()).copied().unwrap_or(0);
                 let lb = load.get(b.as_str()).copied().unwrap_or(0);
-                // Prefer a distinct host first (false < true), then lowest block load, then ID.
-                ha.cmp(&hb).then_with(|| la.cmp(&lb)).then_with(|| a.cmp(b))
+                // Prefer a distinct host first (false < true).
+                ha.cmp(&hb)
+                    .then_with(|| {
+                        if let Some(fm) = free_bytes {
+                            match (fm.get(a.as_str()), fm.get(b.as_str())) {
+                                // Largest remaining free space first (descending).
+                                (Some(fa), Some(fb)) => fb.cmp(fa),
+                                // Prefer disks with known free space over unknown.
+                                (Some(_), None) => std::cmp::Ordering::Less,
+                                (None, Some(_)) => std::cmp::Ordering::Greater,
+                                (None, None) => std::cmp::Ordering::Equal,
+                            }
+                        } else {
+                            std::cmp::Ordering::Equal
+                        }
+                    })
+                    .then_with(|| la.cmp(&lb))
+                    .then_with(|| a.cmp(b))
             });
 
             let picked = candidates[0].clone();

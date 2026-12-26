@@ -104,6 +104,19 @@ pub struct ZilogConfig {
     /// Minimum chunk/file size in MiB eligible for EC encoding (smaller files use replication).
     #[serde(default = "default_ec_min_size_mb")]
     pub ec_min_size_mb: usize,
+    /// When true, prefer disks with the largest remaining free space (adjusted for in-flight
+    /// `extra_load`) instead of purely lowest block count. Useful for mixed-size disks
+    /// (e.g. 500GB + 2TB + 3TB) so smaller disks do not fill up prematurely.
+    #[serde(default)]
+    pub balance_by_free_space: bool,
+    /// Optional global RAM cap (in MiB) for in-flight NFSv3 direct-streaming write buffers
+    /// (default: 512 MiB; env `ZILOG_NFS_MAX_STREAM_RAM_MB` overrides when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nfs_max_stream_ram_mb: Option<usize>,
+    /// Optional max concurrent NFSv3 background chunk/file flushes to worker disks
+    /// (default: 3; env `ZILOG_NFS_MAX_CONCURRENT_FLUSHES` overrides when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nfs_max_concurrent_flushes: Option<usize>,
     #[serde(default)]
     pub disks: Vec<DiskConfig>,
 }
@@ -219,6 +232,9 @@ impl ZilogConfig {
             ec_data_shards: 0,
             ec_parity_shards: 0,
             ec_min_size_mb: default_ec_min_size_mb(),
+            balance_by_free_space: false,
+            nfs_max_stream_ram_mb: None,
+            nfs_max_concurrent_flushes: None,
             disks,
         };
         cfg.validate()?;
