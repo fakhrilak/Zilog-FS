@@ -3,6 +3,12 @@
 All notable changes to Zilog-FS are documented in this file.
 Convention: bump the version in `Cargo.toml` (e.g. `0.1.1` → `0.1.2`) on every build/release and add an entry here.
 
+## [0.2.36] - 2026-12-27
+### Performance
+- **CLI Fast-Path via Master RAM (`src/s3.rs`, `src/main.rs`)**:
+  - Menambahkan endpoint read-only lock-free `/cluster/du`, `/cluster/count`, `/cluster/stat`, serta dukungan `human=1` pada `/cluster/ls` di Master Control API (`:9001`, memakai `ZilogFs::with_cached_readonly`).
+  - Menghubungkan `zilog-fs du`, `zilog-fs count`, `zilog-fs stat`, dan `zilog-fs ls -H` ke `try_remote_master_get()` (dengan URL-encoding untuk path spesial & fallback `http://127.0.0.1:9001` meski tanpa `worker.toml`), menurunkan latensi `zilog-fs du -h /repo` dari **~10,5 detik → < 150 ms** tanpa reload `zilog-fs.meta` dari disk.
+
 ## [0.2.35] - 2026-12-27
 ### Added
 - **Online Extent Defragmentation (`zilog-fs defrag`) (`src/metadata.rs`, `src/fs/cluster.rs`, `src/s3.rs`, `src/main.rs`)**:

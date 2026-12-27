@@ -962,12 +962,12 @@ fn run(cli: Cli) -> Result<()> {
             human,
         } => {
             if (!cli.config.exists() || cli.config == std::path::Path::new("/etc/zilog-fs/zilog-fs.toml"))
-                && !human
                 && let Ok(Some(text)) = try_remote_master_get(&format!(
-                    "/cluster/ls?path={}&long={}&desc={}",
-                    path,
+                    "/cluster/ls?path={}&long={}&desc={}&human={}",
+                    encode_query_component(&path),
                     if long || disk_desc { 1 } else { 0 },
-                    if disk_desc { 1 } else { 0 }
+                    if disk_desc { 1 } else { 0 },
+                    if human { 1 } else { 0 }
                 ))
             {
                 print!("{text}");
@@ -980,6 +980,15 @@ fn run(cli: Cli) -> Result<()> {
             );
         }
         Commands::Stat { virtual_path } => {
+            if (!cli.config.exists() || cli.config == std::path::Path::new("/etc/zilog-fs/zilog-fs.toml"))
+                && let Ok(Some(text)) = try_remote_master_get(&format!(
+                    "/cluster/stat?path={}",
+                    encode_query_component(&virtual_path)
+                ))
+            {
+                print!("{text}");
+                return Ok(());
+            }
             let zfs = ZilogFs::open_readonly(&cli.config)?;
             print!("{}", format_stat_output(&zfs, &virtual_path)?);
         }
@@ -989,10 +998,31 @@ fn run(cli: Cli) -> Result<()> {
             summarize,
             ..
         } => {
+            if (!cli.config.exists() || cli.config == std::path::Path::new("/etc/zilog-fs/zilog-fs.toml"))
+                && let Ok(Some(text)) = try_remote_master_get(&format!(
+                    "/cluster/du?path={}&human={}&summarize={}",
+                    encode_query_component(&path),
+                    if human { 1 } else { 0 },
+                    if summarize { 1 } else { 0 }
+                ))
+            {
+                print!("{text}");
+                return Ok(());
+            }
             let zfs = ZilogFs::open_readonly(&cli.config)?;
             print!("{}", format_du_output(&zfs, &path, human, summarize));
         }
         Commands::Count { path, human, .. } => {
+            if (!cli.config.exists() || cli.config == std::path::Path::new("/etc/zilog-fs/zilog-fs.toml"))
+                && let Ok(Some(text)) = try_remote_master_get(&format!(
+                    "/cluster/count?path={}&human={}",
+                    encode_query_component(&path),
+                    if human { 1 } else { 0 }
+                ))
+            {
+                print!("{text}");
+                return Ok(());
+            }
             let zfs = ZilogFs::open_readonly(&cli.config)?;
             print!("{}", format_count_output(&zfs, &path, human));
         }
@@ -2026,18 +2056,50 @@ fn try_live_master_endpoint(config_path: &std::path::Path) -> Option<(String, St
     Some((master_url, cfg.cluster_token))
 }
 
-fn try_remote_master_get(path_and_query: &str) -> Result<Option<String>> {
-    let worker_cfg_path = std::path::Path::new("/etc/zilog-fs/worker.toml");
-    if !worker_cfg_path.exists() {
-        return Ok(None);
+fn encode_query_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
     }
-    let wcfg = zilog_fs::worker::WorkerConfig::load(worker_cfg_path)?;
-    let Some(master) = wcfg.master else {
-        return Ok(None);
+    out
+}
+
+fn try_remote_master_get(path_and_query: &str) -> Result<Option<String>> {
+    let (master, token) = if let Ok(env_url) = std::env::var("ZILOG_MASTER_CONTROL_URL") {
+        let tok = zilog_fs::ZilogConfig::load(std::path::Path::new("/etc/zilog-fs/zilog-fs.toml"))
+            .ok()
+            .filter(|c| !c.cluster_token.is_empty())
+            .map(|c| c.cluster_token);
+        (env_url, tok)
+    } else {
+        let worker_cfg_path = std::path::Path::new("/etc/zilog-fs/worker.toml");
+        if worker_cfg_path.exists()
+            && let Ok(wcfg) = zilog_fs::worker::WorkerConfig::load(worker_cfg_path)
+            && let Some(m) = wcfg.master
+        {
+            (m, wcfg.token)
+        } else {
+            let master_cfg = std::path::Path::new("/etc/zilog-fs/zilog-fs.toml");
+            if !master_cfg.exists() {
+                return Ok(None);
+            }
+            let tok = zilog_fs::ZilogConfig::load(master_cfg)
+                .ok()
+                .filter(|c| !c.cluster_token.is_empty())
+                .map(|c| c.cluster_token);
+            ("http://127.0.0.1:9001".to_string(), tok)
+        }
     };
     let url = format!("{}{}", master.trim_end_matches('/'), path_and_query);
     let mut req = ureq::get(&url).timeout(std::time::Duration::from_secs(10));
-    if let Some(tok) = wcfg.token {
+    if let Some(tok) = token {
         req = req.set("X-Zilog-Token", &tok);
     }
     let resp = req
