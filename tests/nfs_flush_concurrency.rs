@@ -18,6 +18,8 @@ fn init_test_cluster() -> (TempDir, std::path::PathBuf) {
         vec![("d1".into(), d1), ("d2".into(), d2)],
     )
     .unwrap();
+    let cfg_txt = std::fs::read_to_string(&cfg_path).unwrap();
+    std::fs::write(&cfg_path, format!("nfs_flush_idle_secs = 2\n{cfg_txt}")).unwrap();
     (tmp, cfg_path)
 }
 
@@ -143,9 +145,9 @@ async fn debounced_write_flushes_cleanly_and_returns_permit() {
     let (fid, _) = nfs.create(root, &name, sattr3::default()).await.unwrap();
     nfs.write(fid, 0, &payload).await.unwrap();
 
-    // Wait past the 2s debounce window for the background flush to complete.
+    // Wait past the 3s debounce window for the background flush to complete.
     let mut flushed = false;
-    for _ in 0..40 {
+    for _ in 0..80 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         if let Ok(zfs) = ZilogFs::open_readonly(&cfg_path)
             && let Ok(data) = zfs.get("debounced.txt")

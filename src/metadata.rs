@@ -479,6 +479,23 @@ pub struct FileChunk {
     pub ec_shard_index: BTreeMap<String, usize>,
 }
 
+/// Deterministic NFSv3 `fileid` (inode) hash for a normalized virtual path.
+/// Shared between `ZilogFs::hardlink()` and `ZilogNfs` so creating a hardlink preserves
+/// the source file's existing `fileid` on Linux NFSv3 clients.
+pub fn stable_path_fileid(vpath: &str) -> u64 {
+    if vpath.is_empty() {
+        return 1;
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in vpath.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    // Keep bits 62-63 clear so NFSv3 cookies stay positive signed `loff_t` on Linux clients.
+    let masked = hash & 0x3FFF_FFFF_FFFF_FFFF;
+    if masked <= 1 { masked + 2 } else { masked }
+}
+
 /// Metadata record for a single file stored as blocks in zilog-FS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
@@ -498,6 +515,15 @@ pub struct FileEntry {
     /// Striped chunks of this file across disks.
     #[serde(default)]
     pub chunks: Vec<FileChunk>,
+    /// Shared inode ID for hardlinked files. All paths sharing the same underlying blocks
+    /// carry the same `hardlink_id` so NFSv3 `fileid`/`nlink` and `du`/`rsync -H` treat them
+    /// as the same inode. Always kept at a fixed trailing position (no `skip_serializing_if`)
+    /// for positional MessagePack (`rmp_serde::to_vec`) backwards compatibility.
+    #[serde(default)]
+    pub hardlink_id: Option<u64>,
+    /// Symbolic link target path when this entry is a symlink (0 blocks allocated on workers).
+    #[serde(default)]
+    pub symlink_target: Option<String>,
 }
 
 impl FileEntry {
@@ -530,6 +556,31 @@ pub struct ClusterMetadata {
 }
 
 const EDIT_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
+
+fn edit_checkpoint_bytes() -> u64 {
+    std::env::var("ZILOG_EDIT_CHECKPOINT_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n >= 1024)
+        .unwrap_or(EDIT_CHECKPOINT_BYTES)
+}
+
+fn active_checkpoints() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    ACTIVE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+struct CheckpointGuard(PathBuf);
+
+impl Drop for CheckpointGuard {
+    fn drop(&mut self) {
+        let mut set = active_checkpoints()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.0);
+    }
+}
 
 /// Append-only metadata mutation record (HDFS NameNode `edits` log style).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -582,6 +633,20 @@ impl ClusterMetadata {
         config_path.with_extension("edits")
     }
 
+    /// Returns the frozen edits path (`<config>.edits.ckpt`) rotated during an async
+    /// HDFS-style metadata checkpoint.
+    pub fn edits_ckpt_path(config_path: &Path) -> PathBuf {
+        config_path.with_extension("edits.ckpt")
+    }
+
+    /// Returns `true` if a background async metadata checkpoint is currently running for `config_path`.
+    pub fn is_checkpoint_in_progress(config_path: &Path) -> bool {
+        let set = active_checkpoints()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.contains(config_path)
+    }
+
     /// Loads metadata from the Master's `fsimage` (`<config>.meta`) and replays any `<config>.edits`.
     /// Auto-migrates seamlessly from legacy JSON and SQLite `zilog-fs.meta` into pure-Rust `redb`.
     pub fn load_for_master(config_path: &Path, active_disks: &[&DiskConfig]) -> Result<Self> {
@@ -607,6 +672,13 @@ impl ClusterMetadata {
     }
 
     fn replay_edits(&mut self, config_path: &Path) -> Result<()> {
+        // Crash recovery: if an async checkpoint rotated `<config>.edits` -> `<config>.edits.ckpt`
+        // before swapping `<config>.meta`, replay the frozen checkpoint edits first (idempotent via
+        // `version <= self.version` checks), then replay any newer active `<config>.edits`.
+        let ckpt_path = Self::edits_ckpt_path(config_path);
+        if ckpt_path.exists() {
+            let _ = self.replay_edits_file_from_offset(&ckpt_path, 0)?;
+        }
         let _ = self.replay_edits_from_offset(config_path, 0)?;
         Ok(())
     }
@@ -619,10 +691,18 @@ impl ClusterMetadata {
         byte_offset: u64,
     ) -> Result<u64> {
         let edits_path = Self::edits_path(config_path);
+        self.replay_edits_file_from_offset(&edits_path, byte_offset)
+    }
+
+    fn replay_edits_file_from_offset(
+        &mut self,
+        edits_path: &Path,
+        byte_offset: u64,
+    ) -> Result<u64> {
         if !edits_path.exists() {
             return Ok(0);
         }
-        let mut file = fs::File::open(&edits_path)?;
+        let mut file = fs::File::open(edits_path)?;
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
         if byte_offset >= len {
             return Ok(byte_offset.min(len));
@@ -727,9 +807,16 @@ impl ClusterMetadata {
                     } else {
                         let sets = ensure_free_sets(&self.allocators, &mut free_sets);
                         if let Some(old) = old_entry {
-                            free_into_sets(sets, &old);
+                            let still_shared = old.hardlink_id.is_some_and(|hl_id| {
+                                self.files.values().any(|e| e.hardlink_id == Some(hl_id))
+                            });
+                            if !still_shared && old.symlink_target.is_none() {
+                                free_into_sets(sets, &old);
+                            }
                         }
-                        alloc_from_sets(&mut self.allocators, sets, &entry);
+                        if entry.symlink_target.is_none() {
+                            alloc_from_sets(&mut self.allocators, sets, &entry);
+                        }
                     }
                 }
                 MetadataEdit::DeleteFile {
@@ -746,8 +833,13 @@ impl ClusterMetadata {
                         self.allocators = a;
                         free_sets = None;
                     } else if let Some(old) = old_entry {
-                        let sets = ensure_free_sets(&self.allocators, &mut free_sets);
-                        free_into_sets(sets, &old);
+                        let still_shared = old.hardlink_id.is_some_and(|hl_id| {
+                            self.files.values().any(|e| e.hardlink_id == Some(hl_id))
+                        });
+                        if !still_shared && old.symlink_target.is_none() {
+                            let sets = ensure_free_sets(&self.allocators, &mut free_sets);
+                            free_into_sets(sets, &old);
+                        }
                     }
                 }
                 MetadataEdit::UpsertDir { version, dir } => {
@@ -791,8 +883,13 @@ impl ClusterMetadata {
                         self.allocators = a;
                         free_sets = None;
                     } else if let Some(old) = old_dst {
-                        let sets = ensure_free_sets(&self.allocators, &mut free_sets);
-                        free_into_sets(sets, &old);
+                        let still_shared = old.hardlink_id.is_some_and(|hl_id| {
+                            self.files.values().any(|e| e.hardlink_id == Some(hl_id))
+                        });
+                        if !still_shared && old.symlink_target.is_none() {
+                            let sets = ensure_free_sets(&self.allocators, &mut free_sets);
+                            free_into_sets(sets, &old);
+                        }
                     }
                 }
             }
@@ -831,8 +928,82 @@ impl ClusterMetadata {
             f.write_all(line.as_bytes())?;
             f.flush()?;
         }
-        if fs::metadata(&edits_path).is_ok_and(|m| m.len() >= EDIT_CHECKPOINT_BYTES) {
-            self.save_for_master(config_path)?;
+        if fs::metadata(&edits_path).is_ok_and(|m| m.len() >= edit_checkpoint_bytes()) {
+            self.maybe_spawn_async_checkpoint(config_path)?;
+        }
+        Ok(())
+    }
+
+    /// Triggers an HDFS-style non-blocking background metadata checkpoint:
+    /// 1. Atomically rotates `<config>.edits` -> `<config>.edits.ckpt` (O(1) rename).
+    /// 2. Clones in-memory metadata at the exact version of `edits.ckpt` and returns immediately,
+    ///    releasing the write lock so concurrent reads (`stat`/`lookup`/`readdir`) are never blocked.
+    /// 3. Encodes and writes `<config>.meta.ckpt.tmp` in a background thread off-lock, then
+    ///    acquires the cluster/cache lock briefly (<1 ms) for the atomic rename + cleanup.
+    fn maybe_spawn_async_checkpoint(&mut self, config_path: &Path) -> Result<()> {
+        let ckpt_path = Self::edits_ckpt_path(config_path);
+        let edits_path = Self::edits_path(config_path);
+        let master_path = Self::master_meta_path(config_path);
+        let cfg_buf = config_path.to_path_buf();
+
+        {
+            let mut active = active_checkpoints()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if active.contains(&cfg_buf) {
+                // Another async checkpoint is already running for this config; keep appending
+                // to the new `<config>.edits` without blocking.
+                return Ok(());
+            }
+            if ckpt_path.exists() {
+                // Leftover `edits.ckpt` from a previous crashed process: consolidate cleanly once.
+                drop(active);
+                self.save_for_master(config_path)?;
+                return Ok(());
+            }
+            if fs::rename(&edits_path, &ckpt_path).is_err() {
+                return Ok(());
+            }
+            active.insert(cfg_buf.clone());
+        }
+
+        // Preserve exact `self.version` (matching the last edit in `edits.ckpt`) so any newer
+        // edits appended concurrently to the fresh `<config>.edits` have strictly higher versions.
+        let snapshot = self.clone();
+        let spawn_res = std::thread::Builder::new()
+            .name("zilog-meta-ckpt".to_string())
+            .spawn(move || {
+                let _guard = CheckpointGuard(cfg_buf.clone());
+                let tmp_path = master_path.with_extension("meta.ckpt.tmp");
+                let encode_and_write = || -> Result<()> {
+                    let db_bytes = snapshot.encode_sqlite_bytes()?;
+                    drop(snapshot);
+                    if let Some(parent) = tmp_path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&tmp_path, &db_bytes)?;
+                    drop(db_bytes);
+                    crate::fs::finish_async_checkpoint(
+                        &cfg_buf,
+                        &tmp_path,
+                        &master_path,
+                        &ckpt_path,
+                    )
+                };
+                if let Err(e) = encode_and_write() {
+                    let _ = fs::remove_file(&tmp_path);
+                    eprintln!("zilog: async metadata checkpoint failed: {e}");
+                }
+            });
+
+        if let Err(e) = spawn_res {
+            let mut active = active_checkpoints()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            active.remove(&config_path.to_path_buf());
+            eprintln!("zilog: failed to spawn async checkpoint thread: {e}");
         }
         Ok(())
     }
@@ -868,6 +1039,7 @@ impl ClusterMetadata {
         fs::write(&tmp_path, &db_bytes)?;
         fs::rename(&tmp_path, &master_path)?;
         let _ = fs::remove_file(Self::edits_path(config_path));
+        let _ = fs::remove_file(Self::edits_ckpt_path(config_path));
         Ok(db_bytes)
     }
 
@@ -1125,6 +1297,8 @@ impl ClusterMetadata {
                         mode,
                         replica_blocks,
                         chunks,
+                        hardlink_id: None,
+                        symlink_target: None,
                     },
                 );
             }

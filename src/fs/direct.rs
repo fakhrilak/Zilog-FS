@@ -284,12 +284,11 @@ impl ZilogFs {
                 mode: p.mode,
                 replica_blocks: BTreeMap::new(),
                 chunks,
+                hardlink_id: None,
+                symlink_target: None,
             };
             zfs.metadata.files.insert(vpath.clone(), entry.clone());
             zfs.ensure_parent_dirs(&vpath);
-            if old.is_some() {
-                zfs.compact_all_active_disks();
-            }
             zfs.save_file_and_sync_peers(&vpath, true)?;
             super::io::IN_FLIGHT_UPLOADS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             Ok(json!({"path": vpath, "size": entry.size, "version": entry.version}))

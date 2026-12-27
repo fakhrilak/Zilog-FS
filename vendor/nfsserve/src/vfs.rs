@@ -192,6 +192,17 @@ pub trait NFSFileSystem: Sync {
     /// Reads a symlink
     async fn readlink(&self, id: fileid3) -> Result<nfspath3, nfsstat3>;
 
+    /// Creates a hard link to `file_id` inside directory `dirid` under `linkname`.
+    /// Returns the updated attributes of the linked file.
+    async fn link(
+        &self,
+        _file_id: fileid3,
+        _dirid: fileid3,
+        _linkname: &filename3,
+    ) -> Result<fattr3, nfsstat3> {
+        Err(nfsstat3::NFS3ERR_NOTSUPP)
+    }
+
     /// Optional Ranger-style policy check for `(id, auth, access_bits)`.
     /// Return `Some(true)` to allow, `Some(false)` to deny, or `None` to fall back to POSIX mode checks.
     async fn check_policy(
@@ -224,7 +235,7 @@ pub trait NFSFileSystem: Sync {
                 seconds: 0,
                 nseconds: 1000000,
             },
-            properties: nfs::FSF_SYMLINK | nfs::FSF_HOMOGENEOUS | nfs::FSF_CANSETTIME,
+            properties: nfs::FSF_LINK | nfs::FSF_SYMLINK | nfs::FSF_HOMOGENEOUS | nfs::FSF_CANSETTIME,
         };
         Ok(res)
     }

@@ -31,6 +31,7 @@ fn init_stream_cluster(batch_size_mb: usize) -> (TempDir, PathBuf, PathBuf) {
         .collect();
     lines.insert(0, format!("batch_size_mb = {batch_size_mb}"));
     lines.insert(1, format!("tmp_dir = \"{}\"", stage_root.display()));
+    lines.insert(2, "nfs_flush_idle_secs = 2".to_string());
     cfg_txt = lines.join("\n") + "\n";
     std::fs::write(&cfg_path, cfg_txt).unwrap();
     (tmp, cfg_path, stage_root)
@@ -421,18 +422,94 @@ async fn duplicate_retransmitted_write_below_queued_offset_does_not_spill() {
 #[tokio::test]
 async fn config_nfs_stream_limits_round_trip_and_apply() {
     let (_tmp, cfg_path, _stage_root) = init_stream_cluster(1);
-    let cfg_txt = std::fs::read_to_string(&cfg_path).unwrap();
+    let cfg_txt: String = std::fs::read_to_string(&cfg_path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("nfs_flush_idle_secs"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
     let updated = format!(
-        "nfs_max_stream_ram_mb = 512\nnfs_max_concurrent_flushes = 5\n{cfg_txt}"
+        "nfs_max_stream_ram_mb = 512\nnfs_max_concurrent_flushes = 5\nnfs_flush_idle_secs = 25\n{cfg_txt}"
     );
     std::fs::write(&cfg_path, updated).unwrap();
 
     let cfg = zilog_fs::config::ZilogConfig::load(&cfg_path).unwrap();
     assert_eq!(cfg.nfs_max_stream_ram_mb, Some(512));
     assert_eq!(cfg.nfs_max_concurrent_flushes, Some(5));
+    assert_eq!(cfg.nfs_flush_idle_secs, Some(25));
 
     let nfs = ZilogNfs::new(&cfg_path);
     assert_eq!(nfs.available_flush_permits(), 5);
+    assert_eq!(nfs.flush_idle_delay(), Duration::from_secs(25));
+
+    // Verify live reload of `nfs_flush_idle_secs` from `zilog-fs.toml` without restarting ZilogNfs.
+    let reloaded = format!(
+        "nfs_max_stream_ram_mb = 512\nnfs_max_concurrent_flushes = 5\nnfs_flush_idle_secs = 40\n{cfg_txt}"
+    );
+    std::fs::write(&cfg_path, reloaded).unwrap();
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert_eq!(nfs.flush_idle_delay(), Duration::from_secs(40));
+}
+
+#[tokio::test]
+async fn mid_stream_pause_respects_nfs_flush_idle_secs_without_local_stage() {
+    let (_tmp, cfg_path, stage_root) = init_stream_cluster(1); // 1 MiB chunks
+    // Override idle flush delay to 6s so a 3.5s pause mid-transfer must NOT prematurely flush
+    // or hydrate to a local stage-*.bin file.
+    let cfg_txt: String = std::fs::read_to_string(&cfg_path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("nfs_flush_idle_secs"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&cfg_path, format!("nfs_flush_idle_secs = 6\n{cfg_txt}")).unwrap();
+
+    let nfs = ZilogNfs::new_with_max_flushes(&cfg_path, 3);
+    assert_eq!(nfs.flush_idle_delay(), Duration::from_secs(6));
+    let root = nfs.root_dir();
+
+    let name = filename3::from(b"paused_stream.bin".to_vec());
+    let (fid, _) = nfs.create(root, &name, sattr3::default()).await.unwrap();
+
+    let part1 = vec![0xA1u8; 1536 * 1024]; // 1.5 MiB (1 full streamed chunk + 0.5 MiB tail)
+    let part2 = vec![0xB2u8; 1024 * 1024]; // 1.0 MiB appended after 3.5s stall
+    nfs.write(fid, 0, &part1).await.unwrap();
+
+    // Pause > 3s (previously triggered premature commit + local stage-*.bin hydration).
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert_eq!(count_stage_files(&stage_root), 0);
+
+    // Resume sequential writes directly into the still-open stream with zero local disk staging.
+    nfs.write(fid, part1.len() as u64, &part2).await.unwrap();
+    assert_eq!(
+        count_stage_files(&stage_root),
+        0,
+        "resuming after 3.5s pause must not spill to local disk"
+    );
+
+    // Trigger prompt commit via rename.
+    let final_name = filename3::from(b"paused_stream_done.bin".to_vec());
+    nfs.rename(root, &name, root, &final_name).await.unwrap();
+
+    let mut expected = Vec::with_capacity(part1.len() + part2.len());
+    expected.extend_from_slice(&part1);
+    expected.extend_from_slice(&part2);
+
+    let mut persisted = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(zfs) = ZilogFs::open_readonly(&cfg_path)
+            && let Ok(got) = zfs.get("paused_stream_done.bin")
+        {
+            assert_eq!(got, expected);
+            persisted = true;
+            break;
+        }
+    }
+    assert!(persisted, "paused stream file did not persist");
+    assert_eq!(count_stage_files(&stage_root), 0);
 }
 
 #[tokio::test]
@@ -534,4 +611,57 @@ async fn rsync_large_multi_chunk_with_parallel_writes_retransmits_and_jukebox_re
     assert!(persisted, "10 MiB streamed rsync file did not commit in time");
     assert_eq!(count_stage_files(&stage_root), 0);
     assert_eq!(nfs.available_flush_permits(), 3);
+}
+
+#[tokio::test]
+async fn write_racing_with_flush_commit_never_returns_eio() {
+    let (_tmp, cfg_path, _stage_root) = init_stream_cluster(1);
+    let nfs = Arc::new(ZilogNfs::new_with_max_flushes(&cfg_path, 2));
+    let root = nfs.root_dir();
+
+    let name = filename3::from(b"race_commit.bin".to_vec());
+    let (fid, _) = nfs.create(root, &name, sattr3::default()).await.unwrap();
+
+    // Write 1.5 MiB, then rename to trigger the 100ms background commit, and immediately
+    // fire trailing writes across the commit window — must NEVER return NFS3ERR_IO.
+    let part1 = vec![0x11u8; 1536 * 1024];
+    for off in (0..part1.len()).step_by(128 * 1024) {
+        nfs.write(fid, off as u64, &part1[off..off + 128 * 1024])
+            .await
+            .unwrap();
+    }
+    let renamed = filename3::from(b"race_commit_final.bin".to_vec());
+    nfs.rename(root, &name, root, &renamed).await.unwrap();
+    let fid_final = nfs.lookup(root, &renamed).await.unwrap();
+
+    let tail = vec![0x22u8; 64 * 1024];
+    for step in 0..4usize {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let off = (part1.len() + step * tail.len()) as u64;
+        loop {
+            match nfs.write(fid_final, off, &tail).await {
+                Ok(_) => break,
+                Err(nfsstat3::NFS3ERR_JUKEBOX) => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(e) => panic!("trailing write across commit window returned unexpected {e:?}"),
+            }
+        }
+    }
+
+    let expected_len = part1.len() + 4 * tail.len();
+    let mut persisted = false;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if let Ok(zfs) = ZilogFs::open_readonly(&cfg_path)
+            && let Ok(got) = zfs.get("race_commit_final.bin")
+            && got.len() == expected_len
+        {
+            assert_eq!(&got[..part1.len()], &part1[..]);
+            assert!(got[part1.len()..].iter().all(|&b| b == 0x22));
+            persisted = true;
+            break;
+        }
+    }
+    assert!(persisted, "file did not persist after trailing writes across commit");
 }

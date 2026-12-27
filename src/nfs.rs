@@ -31,6 +31,13 @@ pub const DEFAULT_MAX_CONCURRENT_FLUSHES: usize = 3;
 /// Can be configured via `nfs_max_stream_ram_mb` in `zilog-fs.toml` or env `ZILOG_NFS_MAX_STREAM_RAM_MB`.
 pub const DEFAULT_MAX_STREAM_RAM_MB: usize = 512;
 
+/// Default idle debounce delay (in seconds) before flushing an open NFSv3 write stream when
+/// no further WRITE RPCs arrive. Prevents brief network or checkpoint stalls (>3s) during large
+/// file transfers from triggering premature commits and local-disk hydration.
+/// Can be configured via `nfs_flush_idle_secs` in `zilog-fs.toml` (live-reloaded) or env
+/// `ZILOG_NFS_FLUSH_IDLE_SECS`. `rename()` still flushes promptly in 100 ms.
+pub const DEFAULT_FLUSH_IDLE_SECS: u64 = 15;
+
 fn env_max_concurrent_flushes_override() -> Option<usize> {
     std::env::var("ZILOG_NFS_MAX_CONCURRENT_FLUSHES")
         .ok()
@@ -43,6 +50,13 @@ fn env_max_stream_ram_mb_override() -> Option<usize> {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n >= 16)
+}
+
+fn env_flush_idle_secs_override() -> Option<u64> {
+    std::env::var("ZILOG_NFS_FLUSH_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n >= 1)
 }
 
 fn bump_fs_change_seq() {
@@ -83,17 +97,7 @@ fn dir_nfstime(meta_ver: u64) -> nfstime3 {
 }
 
 fn path_to_fileid(vpath: &str) -> fileid3 {
-    if vpath.is_empty() {
-        return 1;
-    }
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in vpath.as_bytes() {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    // Keep bit 63 (and 62) clear so NFSv3 cookies stay positive signed `loff_t` on Linux clients.
-    let masked = hash & 0x3FFF_FFFF_FFFF_FFFF;
-    if masked <= 1 { masked + 2 } else { masked }
+    crate::metadata::stable_path_fileid(vpath)
 }
 
 #[derive(Default)]
@@ -115,16 +119,25 @@ impl InodeTable {
 
     fn get_or_alloc(&mut self, vpath: &str, is_dir: bool) -> fileid3 {
         let id = path_to_fileid(vpath);
+        self.register_with_id(vpath, id, is_dir)
+    }
+
+    fn register_with_id(&mut self, vpath: &str, id: fileid3, is_dir: bool) -> fileid3 {
         self.path_to_id.insert(vpath.to_string(), id);
         self.id_to_path.insert(id, (vpath.to_string(), is_dir));
         id
     }
 
     fn remove_path(&mut self, vpath: &str) {
-        if let Some(id) = self.path_to_id.remove(vpath) {
-            self.id_to_path.remove(&id);
-        } else {
-            let id = path_to_fileid(vpath);
+        let id = self
+            .path_to_id
+            .remove(vpath)
+            .unwrap_or_else(|| path_to_fileid(vpath));
+        if self
+            .id_to_path
+            .get(&id)
+            .is_some_and(|(p, _)| p == vpath)
+        {
             self.id_to_path.remove(&id);
         }
     }
@@ -221,6 +234,10 @@ struct StreamState {
     writer: Option<SharedStreamWriter>,
     chunk_bytes: usize,
     spilled_path: Option<PathBuf>,
+    /// True once `schedule_flush` has successfully committed this stream to `ZilogFs`.
+    /// Prevents a concurrent `read()` holding a snapshot of `state_arc` from reading an
+    /// emptied `st.buf` as zeroes in the microsecond before `self.staged.remove(&vpath)`.
+    committed: bool,
     ram_counter: Arc<AtomicU64>,
     tracked_buf_bytes: usize,
 }
@@ -239,6 +256,7 @@ impl StreamState {
             writer: None,
             chunk_bytes: chunk_bytes.max(4096),
             spilled_path: None,
+            committed: false,
             ram_counter,
             tracked_buf_bytes: 0,
         }
@@ -347,9 +365,11 @@ pub struct ZilogNfs {
     stream_chunk_bytes: usize,
     stream_ram_bytes: Arc<AtomicU64>,
     max_stream_ram_bytes: u64,
+    flush_idle_cache: Arc<Mutex<(std::time::Instant, Duration)>>,
     read_cache: Arc<AsyncRwLock<Option<CachedReadState>>>,
     dir_cache: Arc<Mutex<(u64, DirListingCache)>>,
     id_index: Arc<Mutex<(u64, HashMap<fileid3, (String, bool)>)>>,
+    hardlink_counts: Arc<Mutex<(u64, HashMap<u64, u32>)>>,
     flush_sem: Arc<tokio::sync::Semaphore>,
 }
 
@@ -380,6 +400,11 @@ impl ZilogNfs {
             .filter(|&n| n >= 16)
             .unwrap_or(DEFAULT_MAX_STREAM_RAM_MB);
         let max_stream_ram_bytes = (max_stream_ram_mb as u64) * 1024 * 1024;
+        let flush_idle_secs = env_flush_idle_secs_override()
+            .or_else(|| loaded_cfg.as_ref().and_then(|c| c.nfs_flush_idle_secs))
+            .filter(|&n| n >= 1)
+            .unwrap_or(DEFAULT_FLUSH_IDLE_SECS);
+        let flush_idle_delay = Duration::from_secs(flush_idle_secs);
         let base_tmp = loaded_cfg
             .and_then(|c| c.tmp_dir)
             .map(|s| s.trim().to_string())
@@ -426,9 +451,14 @@ impl ZilogNfs {
             stream_chunk_bytes,
             stream_ram_bytes: Arc::new(AtomicU64::new(0)),
             max_stream_ram_bytes,
+            flush_idle_cache: Arc::new(Mutex::new((
+                std::time::Instant::now(),
+                flush_idle_delay,
+            ))),
             read_cache: Arc::new(AsyncRwLock::new(None)),
             dir_cache: Arc::new(Mutex::new((0, HashMap::new()))),
             id_index: Arc::new(Mutex::new((u64::MAX, HashMap::new()))),
+            hardlink_counts: Arc::new(Mutex::new((u64::MAX, HashMap::new()))),
             flush_sem: Arc::new(tokio::sync::Semaphore::new(max_flushes)),
         }
     }
@@ -549,8 +579,10 @@ impl ZilogNfs {
                             idx.1.insert(path_to_fileid(&d.virtual_path), (d.virtual_path.clone(), true));
                         }
                         for f in zfs.list() {
-                            idx.1.entry(path_to_fileid(&f.virtual_path))
-                                .or_insert((f.virtual_path.clone(), false));
+                            let fid = f
+                                .hardlink_id
+                                .unwrap_or_else(|| path_to_fileid(&f.virtual_path));
+                            idx.1.entry(fid).or_insert((f.virtual_path.clone(), false));
                         }
                         idx.0 = zfs.metadata_version();
                     }
@@ -560,10 +592,30 @@ impl ZilogNfs {
             .await?;
         if let Some((vpath, is_dir)) = found {
             let mut inodes = self.inodes.lock().unwrap();
-            inodes.get_or_alloc(&vpath, is_dir);
+            inodes.register_with_id(&vpath, id, is_dir);
             return Ok((vpath, is_dir));
         }
         Err(nfsstat3::NFS3ERR_NOENT)
+    }
+
+    /// O(1) cached `nlink` lookup for hardlinked files, rebuilt at most once per metadata version.
+    fn hardlink_nlink(
+        counts: &Arc<Mutex<(u64, HashMap<u64, u32>)>>,
+        zfs: &ZilogFs,
+        hl_id: u64,
+    ) -> u32 {
+        let ver = zfs.metadata_version();
+        let mut guard = counts.lock().unwrap();
+        if guard.0 != ver {
+            guard.1.clear();
+            for f in zfs.list() {
+                if let Some(id) = f.hardlink_id {
+                    *guard.1.entry(id).or_insert(0) += 1;
+                }
+            }
+            guard.0 = ver;
+        }
+        guard.1.get(&hl_id).copied().unwrap_or(1).max(1)
     }
 
     fn make_attr(
@@ -575,10 +627,33 @@ impl ZilogNfs {
         mode: u32,
         mtime: nfstime3,
     ) -> fattr3 {
-        fattr3 {
-            ftype: if is_dir { ftype3::NF3DIR } else { ftype3::NF3REG },
+        Self::make_attr_ext(
+            id,
+            if is_dir { ftype3::NF3DIR } else { ftype3::NF3REG },
+            if is_dir { 2 } else { 1 },
+            size,
+            uid,
+            gid,
             mode,
-            nlink: if is_dir { 2 } else { 1 },
+            mtime,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_attr_ext(
+        id: fileid3,
+        ftype: ftype3,
+        nlink: u32,
+        size: u64,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+        mtime: nfstime3,
+    ) -> fattr3 {
+        fattr3 {
+            ftype,
+            mode,
+            nlink,
             uid,
             gid,
             size,
@@ -597,7 +672,8 @@ impl ZilogNfs {
             return Ok(Self::make_attr(id, false, s.size, s.uid, s.gid, s.mode, s.mtime));
         }
         let vp = vpath.to_string();
-        self.with_readonly(move |zfs| Self::attr_for_path_with_zfs(zfs, &vp, id))
+        let counts = self.hardlink_counts.clone();
+        self.with_readonly(move |zfs| Self::attr_for_path_with_zfs(zfs, &vp, id, Some(&counts)))
             .await
     }
 
@@ -605,6 +681,7 @@ impl ZilogNfs {
         zfs: &ZilogFs,
         vpath: &str,
         id: fileid3,
+        hl_counts: Option<&Arc<Mutex<(u64, HashMap<u64, u32>)>>>,
     ) -> std::result::Result<fattr3, nfsstat3> {
         let file_mtime = stable_default_nfstime();
         let d_mtime = dir_nfstime(zfs.metadata_version());
@@ -613,13 +690,132 @@ impl ZilogNfs {
             return Ok(Self::make_attr(id, true, 4096, d.uid, d.gid, d.mode, d_mtime));
         }
         if let Ok(f) = zfs.get_entry(vpath) {
-            return Ok(Self::make_attr(id, false, f.size, f.uid, f.gid, f.mode, file_mtime));
+            let ftype = if f.symlink_target.is_some() {
+                ftype3::NF3LNK
+            } else {
+                ftype3::NF3REG
+            };
+            let fid = f.hardlink_id.unwrap_or(id);
+            let nlink = match (f.hardlink_id, hl_counts) {
+                (Some(hl_id), Some(counts)) => Self::hardlink_nlink(counts, zfs, hl_id),
+                (Some(hl_id), None) => zfs
+                    .list()
+                    .into_iter()
+                    .filter(|e| e.hardlink_id == Some(hl_id))
+                    .count()
+                    .max(1) as u32,
+                (None, _) => 1,
+            };
+            return Ok(Self::make_attr_ext(
+                fid, ftype, nlink, f.size, f.uid, f.gid, f.mode, file_mtime,
+            ));
         }
         if zfs.has_dir(vpath) {
             let d = zfs.get_dir_entry(vpath);
             return Ok(Self::make_attr(id, true, 4096, d.uid, d.gid, d.mode, d_mtime));
         }
         Err(nfsstat3::NFS3ERR_NOENT)
+    }
+
+    /// Synchronously flushes a staged file to ZilogFs (bounded by `flush_sem`) so operations
+    /// like `link()` can immediately reference its committed blocks/chunks.
+    async fn flush_staged_now(&self, vpath: &str) -> std::result::Result<(), nfsstat3> {
+        let Some(s) = self.staged.lock().unwrap().get(vpath).cloned() else {
+            return Ok(());
+        };
+        let _permit = self
+            .flush_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+        match &s.backing {
+            StagedBacking::LocalFile(tp) => {
+                let cfg_cl = self.config_path.clone();
+                let vp = vpath.to_string();
+                let tp_cl = tp.clone();
+                let uid = s.uid;
+                let gid = s.gid;
+                let mode = s.mode;
+                tokio::task::spawn_blocking(move || {
+                    ZilogFs::put_file_shared(&cfg_cl, &vp, &tp_cl, uid, gid, mode)
+                })
+                .await
+                .map_err(|_| nfsstat3::NFS3ERR_IO)?
+                .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                let mut guard = self.staged.lock().unwrap();
+                if let Some(cur) = guard.get(vpath)
+                    && cur.seq == s.seq
+                    && let Some(removed) = guard.remove(vpath)
+                {
+                    removed.cleanup_local_file();
+                }
+            }
+            StagedBacking::Stream(state_arc) => {
+                Self::wait_for_uploader(state_arc).await;
+                let mut st = state_arc.lock().await;
+                if st.committed {
+                    return Ok(());
+                }
+                if let Some(tp) = st.spilled_path.clone() {
+                    let cfg_cl = self.config_path.clone();
+                    let vp = vpath.to_string();
+                    let uid = s.uid;
+                    let gid = s.gid;
+                    let mode = s.mode;
+                    tokio::task::spawn_blocking(move || {
+                        ZilogFs::put_file_shared(&cfg_cl, &vp, &tp, uid, gid, mode)
+                    })
+                    .await
+                    .map_err(|_| nfsstat3::NFS3ERR_IO)?
+                    .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                    let _ = fs::remove_file(st.spilled_path.take().unwrap());
+                } else {
+                    let mut writer = match st.writer.take() {
+                        Some(w) => w,
+                        None => {
+                            let cfg_cl = self.config_path.clone();
+                            let vp = vpath.to_string();
+                            tokio::task::spawn_blocking(move || {
+                                crate::fs::io::SharedStreamWriter::begin(&cfg_cl, &vp)
+                            })
+                            .await
+                            .map_err(|_| nfsstat3::NFS3ERR_IO)?
+                            .map_err(|_| nfsstat3::NFS3ERR_IO)?
+                        }
+                    };
+                    let pending: Vec<Vec<u8>> = st.pending_chunks.drain(..).collect();
+                    let tail = std::mem::take(&mut st.buf);
+                    st.sync_ram();
+                    let vp = vpath.to_string();
+                    let uid = s.uid;
+                    let gid = s.gid;
+                    let mode = s.mode;
+                    tokio::task::spawn_blocking(move || {
+                        for chunk in pending {
+                            writer.write_chunk(&chunk)?;
+                        }
+                        if !tail.is_empty() {
+                            writer.write_chunk(&tail)?;
+                        }
+                        writer.commit(&vp, uid, gid, mode)
+                    })
+                    .await
+                    .map_err(|_| nfsstat3::NFS3ERR_IO)?
+                    .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                }
+                st.committed = true;
+                drop(st);
+                let mut guard = self.staged.lock().unwrap();
+                if let Some(cur) = guard.get(vpath)
+                    && let StagedBacking::Stream(cur_arc) = &cur.backing
+                    && Arc::ptr_eq(cur_arc, state_arc)
+                {
+                    guard.remove(vpath);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn alloc_stage_path(&self) -> PathBuf {
@@ -875,8 +1071,30 @@ impl ZilogNfs {
         Ok(temp_path)
     }
 
+    /// Returns the effective NFSv3 idle flush debounce delay, live-reloading `nfs_flush_idle_secs`
+    /// from `zilog-fs.toml` at most once every 2 seconds so config edits take effect without
+    /// rebuilding or restarting.
+    pub fn flush_idle_delay(&self) -> Duration {
+        if let Some(secs) = env_flush_idle_secs_override() {
+            return Duration::from_secs(secs);
+        }
+        let mut cache = self.flush_idle_cache.lock().unwrap();
+        if cache.0.elapsed() >= Duration::from_secs(2) {
+            if let Ok(cfg) = crate::config::ZilogConfig::load(&self.config_path) {
+                let secs = cfg
+                    .nfs_flush_idle_secs
+                    .filter(|&n| n >= 1)
+                    .unwrap_or(DEFAULT_FLUSH_IDLE_SECS);
+                cache.1 = Duration::from_secs(secs);
+            }
+            cache.0 = std::time::Instant::now();
+        }
+        cache.1
+    }
+
     fn schedule_flush(&self, vpath: String, seq: u64) {
-        self.schedule_flush_with_delay(vpath, seq, Duration::from_millis(2000));
+        let delay = self.flush_idle_delay();
+        self.schedule_flush_with_delay(vpath, seq, delay);
     }
 
     fn schedule_flush_with_delay(&self, vpath: String, seq: u64, delay: Duration) {
@@ -1018,7 +1236,21 @@ impl ZilogNfs {
                             })
                             .await
                             {
-                                Ok((Ok(()), _, _, _)) => Ok(()),
+                                Ok((Ok(()), _, _, _)) => {
+                                    st.committed = true;
+                                    // ALWAYS remove this committed StreamState from `staged_map`
+                                    // (matched by Arc pointer identity) even if a concurrent WRITE
+                                    // bumped `cur.seq` while `commit()` was running. Leaving a
+                                    // `committed = true` StreamState in `staged_map` would cause
+                                    // all subsequent WRITEs to livelock on `NFS3ERR_JUKEBOX`.
+                                    let mut guard = staged_map.lock().unwrap();
+                                    if let Some(cur) = guard.get(&vpath)
+                                        && matches!(&cur.backing, StagedBacking::Stream(arc) if Arc::ptr_eq(arc, state_arc))
+                                    {
+                                        guard.remove(&vpath);
+                                    }
+                                    Ok(())
+                                }
                                 Ok((Err(e), w_back, pending_back, tail_back)) => {
                                     if let Some(w) = w_back {
                                         st.writer = Some(w);
@@ -1151,21 +1383,25 @@ impl NFSFileSystem for ZilogNfs {
         }
 
         let child_cl = child.clone();
-        let found_is_dir = self
+        let found = self
             .with_readonly(move |zfs| {
-                if zfs.get_entry(&child_cl).is_ok() {
-                    return Ok(Some(false));
+                if let Ok(f) = zfs.get_entry(&child_cl) {
+                    return Ok(Some((false, f.hardlink_id)));
                 }
                 if zfs.has_dir(&child_cl) {
-                    Ok(Some(true))
+                    Ok(Some((true, None)))
                 } else {
                     Ok(None)
                 }
             })
             .await?;
 
-        match found_is_dir {
-            Some(is_d) => {
+        match found {
+            Some((is_d, Some(hl_id))) => {
+                let mut guard = self.inodes.lock().unwrap();
+                Ok(guard.register_with_id(&child, hl_id, is_d))
+            }
+            Some((is_d, None)) => {
                 let mut guard = self.inodes.lock().unwrap();
                 Ok(guard.get_or_alloc(&child, is_d))
             }
@@ -1345,7 +1581,7 @@ impl NFSFileSystem for ZilogNfs {
                         zfs.put(target, &bytes).map_err(|_| nfsstat3::NFS3ERR_IO)?;
                     }
                 }
-                Self::attr_for_path_with_zfs(zfs, &vp, id)
+                Self::attr_for_path_with_zfs(zfs, &vp, id, None)
             })
         })
         .await
@@ -1396,7 +1632,10 @@ impl NFSFileSystem for ZilogNfs {
                         Self::wait_for_uploader(state_arc).await;
                     }
                     let mut st = state_arc.lock().await;
-                    if let Some(tp) = st.spilled_path.clone() {
+                    if st.committed {
+                        drop(st);
+                        // Stream just finished committing to ZilogFs; fall through to readonly read.
+                    } else if let Some(tp) = st.spilled_path.clone() {
                         drop(st);
                         let buf = tokio::task::spawn_blocking(move || {
                             let mut file = File::open(&tp).map_err(|_| nfsstat3::NFS3ERR_IO)?;
@@ -1409,58 +1648,59 @@ impl NFSFileSystem for ZilogNfs {
                         .await
                         .map_err(|_| nfsstat3::NFS3ERR_IO)??;
                         return Ok((buf, eof));
-                    }
-                    let end = offset + to_read as u64;
-                    let mut out = Vec::with_capacity(to_read);
-                    // Region 1: already uploaded to cluster disks `[0 .. uploaded_bytes)`.
-                    if offset < st.uploaded_bytes {
-                        let uploaded_end = end.min(st.uploaded_bytes);
-                        let want = (uploaded_end - offset) as usize;
-                        if let Some(w) = st.writer.take() {
-                            let (res, w_back) = tokio::task::spawn_blocking(move || {
-                                let r = w.read_uploaded_range(offset, want);
-                                (r, w)
-                            })
-                            .await
-                            .map_err(|_| nfsstat3::NFS3ERR_IO)?;
-                            st.writer = Some(w_back);
-                            let part = res.map_err(|_| nfsstat3::NFS3ERR_IO)?;
-                            out.extend_from_slice(&part);
+                    } else {
+                        let end = offset + to_read as u64;
+                        let mut out = Vec::with_capacity(to_read);
+                        // Region 1: already uploaded to cluster disks `[0 .. uploaded_bytes)`.
+                        if offset < st.uploaded_bytes {
+                            let uploaded_end = end.min(st.uploaded_bytes);
+                            let want = (uploaded_end - offset) as usize;
+                            if let Some(w) = st.writer.take() {
+                                let (res, w_back) = tokio::task::spawn_blocking(move || {
+                                    let r = w.read_uploaded_range(offset, want);
+                                    (r, w)
+                                })
+                                .await
+                                .map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                                st.writer = Some(w_back);
+                                let part = res.map_err(|_| nfsstat3::NFS3ERR_IO)?;
+                                out.extend_from_slice(&part);
+                            }
                         }
-                    }
-                    // Region 2: in-flight + pending chunks `[uploaded_bytes .. queued_bytes)`.
-                    let mut cursor = st.uploaded_bytes;
-                    if let Some(inflight) = &st.in_flight_chunk {
-                        let c_end = cursor + inflight.len() as u64;
-                        if c_end > offset && cursor < end {
-                            let rs = offset.saturating_sub(cursor) as usize;
-                            let re = (end.min(c_end) - cursor) as usize;
-                            out.extend_from_slice(&inflight[rs..re]);
+                        // Region 2: in-flight + pending chunks `[uploaded_bytes .. queued_bytes)`.
+                        let mut cursor = st.uploaded_bytes;
+                        if let Some(inflight) = &st.in_flight_chunk {
+                            let c_end = cursor + inflight.len() as u64;
+                            if c_end > offset && cursor < end {
+                                let rs = offset.saturating_sub(cursor) as usize;
+                                let re = (end.min(c_end) - cursor) as usize;
+                                out.extend_from_slice(&inflight[rs..re]);
+                            }
+                            cursor = c_end;
                         }
-                        cursor = c_end;
-                    }
-                    for chunk in &st.pending_chunks {
-                        let c_end = cursor + chunk.len() as u64;
-                        if c_end > offset && cursor < end {
-                            let rs = offset.saturating_sub(cursor) as usize;
-                            let re = (end.min(c_end) - cursor) as usize;
-                            out.extend_from_slice(&chunk[rs..re]);
+                        for chunk in &st.pending_chunks {
+                            let c_end = cursor + chunk.len() as u64;
+                            if c_end > offset && cursor < end {
+                                let rs = offset.saturating_sub(cursor) as usize;
+                                let re = (end.min(c_end) - cursor) as usize;
+                                out.extend_from_slice(&chunk[rs..re]);
+                            }
+                            cursor = c_end;
                         }
-                        cursor = c_end;
-                    }
-                    // Region 3: tail RAM buffer `[queued_bytes ..)`.
-                    if end > st.queued_bytes {
-                        let buf_start = offset.saturating_sub(st.queued_bytes) as usize;
-                        let buf_end = (end - st.queued_bytes) as usize;
-                        let avail_end = buf_end.min(st.buf.len());
-                        if buf_start < avail_end {
-                            out.extend_from_slice(&st.buf[buf_start..avail_end]);
+                        // Region 3: tail RAM buffer `[queued_bytes ..)`.
+                        if end > st.queued_bytes {
+                            let buf_start = offset.saturating_sub(st.queued_bytes) as usize;
+                            let buf_end = (end - st.queued_bytes) as usize;
+                            let avail_end = buf_end.min(st.buf.len());
+                            if buf_start < avail_end {
+                                out.extend_from_slice(&st.buf[buf_start..avail_end]);
+                            }
+                            if buf_end > avail_end {
+                                out.resize(out.len() + (buf_end - avail_end), 0);
+                            }
                         }
-                        if buf_end > avail_end {
-                            out.resize(out.len() + (buf_end - avail_end), 0);
-                        }
+                        return Ok((out, eof));
                     }
-                    return Ok((out, eof));
                 }
             }
         }
@@ -1490,7 +1730,17 @@ impl NFSFileSystem for ZilogNfs {
             return Err(nfsstat3::NFS3ERR_ISDIR);
         }
 
-        let existing_stage = self.staged.lock().unwrap().get(&vpath).cloned();
+        // Atomically look up `staged` and bump `seq` BEFORE doing any async work so an
+        // in-flight `schedule_flush` cannot commit and remove `vpath` out from under this WRITE.
+        let existing_stage = {
+            let mut guard = self.staged.lock().unwrap();
+            if let Some(s) = guard.get_mut(&vpath) {
+                s.seq += 1;
+                Some(s.clone())
+            } else {
+                None
+            }
+        };
         let stage = if let Some(s) = existing_stage {
             s
         } else {
@@ -1605,18 +1855,23 @@ impl NFSFileSystem for ZilogNfs {
                 .map_err(|_| nfsstat3::NFS3ERR_IO)??;
             }
             StagedBacking::Stream(state_arc) => {
-                // Hard RAM & per-file queue backpressure:
-                // Never allow `stream_ram_bytes` to exceed `max_stream_ram_bytes`, never allow
-                // more than 2 pending chunks per file, and never resize `st.buf` beyond
-                // `2 * chunk_bytes` (e.g. if an out-of-order write jumps far ahead of a hole).
-                // Wait briefly (up to 250ms) for the background uploader to drain; if still full,
-                // return RFC 1813 `NFS3ERR_JUKEBOX` so the Linux NFSv3 client retries cleanly
-                // without `EIO`, without RPC timeout, and without unbounded RAM growth.
-                const MAX_PENDING_CHUNKS_PER_FILE: usize = 2;
-                let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+                // Hard RAM & per-file queue backpressure without triggering unnecessary Linux
+                // NFSv3 `NFS3ERR_JUKEBOX` 5-second backoff penalties:
+                // - Allow up to 4 pending chunks and a 4-chunk window per file (still strictly
+                //   bounded by `max_stream_ram_bytes`, e.g. 512 MiB).
+                // - NEVER reject writes into the head chunk (`rel < chunk_bytes`), because those
+                //   close out-of-order holes and unblock chunk draining!
+                // - Wait up to 3000ms on `uploader_done` (well below the 10s `timeo=100` RPC
+                //   timeout) so chunks drain smoothly; only return `NFS3ERR_JUKEBOX` as a true
+                //   safety valve if still saturated after 3s.
+                const MAX_PENDING_CHUNKS_PER_FILE: usize = 4;
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
                 let action = loop {
                     let check = {
                         let mut st = state_arc.lock().await;
+                        if st.committed {
+                            return Err(nfsstat3::NFS3ERR_JUKEBOX);
+                        }
                         if let Some(tp) = st.spilled_path.clone() {
                             Ok(Some(Ok(tp)))
                         } else if offset < st.queued_bytes {
@@ -1625,13 +1880,14 @@ impl NFSFileSystem for ZilogNfs {
                         } else {
                             let rel = (offset - st.queued_bytes) as usize;
                             let req_len = rel.saturating_add(data.len());
-                            let max_buf_window = st.chunk_bytes.saturating_mul(2);
+                            let max_buf_window = st.chunk_bytes.saturating_mul(4);
                             let grow_bytes = req_len.saturating_sub(st.buf.len()) as u64;
                             let cur_ram = self.stream_ram_bytes.load(Ordering::Relaxed);
-                            let over_global_ram = cur_ram.saturating_add(grow_bytes)
-                                > self.max_stream_ram_bytes;
-                            let over_pending = st.pending_chunks.len() >= MAX_PENDING_CHUNKS_PER_FILE
-                                && req_len >= st.chunk_bytes;
+                            let is_head_chunk = rel < st.chunk_bytes;
+                            let over_global_ram = !is_head_chunk
+                                && cur_ram.saturating_add(grow_bytes) > self.max_stream_ram_bytes;
+                            let over_pending = !is_head_chunk
+                                && st.pending_chunks.len() >= MAX_PENDING_CHUNKS_PER_FILE;
                             let over_window = req_len > max_buf_window;
 
                             if over_global_ram || over_pending || over_window {
@@ -1719,7 +1975,11 @@ impl NFSFileSystem for ZilogNfs {
 
         let (seq, attr) = {
             let mut guard = self.staged.lock().unwrap();
-            let s = guard.get_mut(&vpath).ok_or(nfsstat3::NFS3ERR_IO)?;
+            // If a concurrent flush already finished committing & removed `vpath` just before
+            // we entered, ask the NFSv3 client to retry cleanly instead of failing with EIO.
+            let Some(s) = guard.get_mut(&vpath) else {
+                return Err(nfsstat3::NFS3ERR_JUKEBOX);
+            };
             s.size = s.size.max(new_end);
             s.seq += 1;
             s.mtime = current_nfstime();
@@ -1993,7 +2253,7 @@ impl NFSFileSystem for ZilogNfs {
         };
 
         // Only copy the staged entries that live directly in this directory.
-        let staged_snapshot: Vec<(String, (u64, u32, u32, u32))> = {
+        let staged_snapshot: Vec<(String, (u64, u32, u32, u32, Option<u64>, u32, bool))> = {
             let guard = self.staged.lock().unwrap();
             guard
                 .iter()
@@ -2004,7 +2264,7 @@ impl NFSFileSystem for ZilogNfs {
                         vpath.strip_prefix(&prefix)?
                     };
                     (!rel.contains('/') && !rel.is_empty())
-                        .then(|| (rel.to_string(), (s.size, s.uid, s.gid, s.mode)))
+                        .then(|| (rel.to_string(), (s.size, s.uid, s.gid, s.mode, None, 1, false)))
                 })
                 .collect()
         };
@@ -2029,6 +2289,7 @@ impl NFSFileSystem for ZilogNfs {
             entries
         } else {
             let prefix_cl = prefix.clone();
+            let hl_counts = self.hardlink_counts.clone();
             let (child_dirs, mut child_files_map) = self
                 .with_readonly(move |zfs| {
                     let mut child_dirs = BTreeSet::new();
@@ -2077,7 +2338,22 @@ impl NFSFileSystem for ZilogNfs {
                                 child_dirs.insert((sub.to_string(), dm.uid, dm.gid, dm.mode));
                             }
                         } else {
-                            child_files.insert(rel.to_string(), (f.size, f.uid, f.gid, f.mode));
+                            let nlink = match f.hardlink_id {
+                                Some(hl_id) => Self::hardlink_nlink(&hl_counts, zfs, hl_id),
+                                None => 1,
+                            };
+                            child_files.insert(
+                                rel.to_string(),
+                                (
+                                    f.size,
+                                    f.uid,
+                                    f.gid,
+                                    f.mode,
+                                    f.hardlink_id,
+                                    nlink,
+                                    f.symlink_target.is_some(),
+                                ),
+                            );
                         }
                     }
 
@@ -2117,19 +2393,28 @@ impl NFSFileSystem for ZilogNfs {
                         ),
                     });
                 }
-                for (fname, (sz, uid, gid, mode)) in child_files_map {
+                for (fname, (sz, uid, gid, mode, hl_id, nlink, is_symlink)) in child_files_map {
                     let full = if prefix.is_empty() {
                         fname.clone()
                     } else {
                         format!("{prefix}{fname}")
                     };
-                    let fid = guard.get_or_alloc(&full, false);
+                    let fid = match hl_id {
+                        Some(id) => guard.register_with_id(&full, id, false),
+                        None => guard.get_or_alloc(&full, false),
+                    };
+                    let ftype = if is_symlink {
+                        ftype3::NF3LNK
+                    } else {
+                        ftype3::NF3REG
+                    };
                     entries.push(CachedDirEntry {
                         fileid: fid,
                         name: fname.into_bytes(),
-                        attr: Self::make_attr(
+                        attr: Self::make_attr_ext(
                             fid,
-                            false,
+                            ftype,
+                            nlink,
                             sz,
                             uid,
                             gid,
@@ -2140,9 +2425,9 @@ impl NFSFileSystem for ZilogNfs {
                 }
             }
 
-            // Sort by `fileid` (which is the NFSv3 cookie on the wire) so cookies are strictly
-            // monotonic and pagination survives concurrent deletions (e.g. `rm -rf`) cleanly.
-            entries.sort_unstable_by_key(|e| e.fileid);
+            // Sort by `(fileid, name)` so cookies are strictly monotonic and any same-directory
+            // hardlinks (sharing `fileid`) stay adjacent.
+            entries.sort_unstable_by(|a, b| a.fileid.cmp(&b.fileid).then_with(|| a.name.cmp(&b.name)));
 
             let arc_entries = Arc::new(entries);
             if !has_staged_here {
@@ -2165,11 +2450,20 @@ impl NFSFileSystem for ZilogNfs {
             all_entries.partition_point(|e| e.fileid <= start_after)
         };
 
-        let end = start_idx + max_entries >= all_entries.len();
+        let mut take_n = max_entries.min(all_entries.len().saturating_sub(start_idx));
+        // Never split a page in the middle of same-directory hardlinks sharing the same cookie/fileid.
+        while take_n > 0 && start_idx + take_n < all_entries.len() {
+            if all_entries[start_idx + take_n].fileid == all_entries[start_idx + take_n - 1].fileid {
+                take_n += 1;
+            } else {
+                break;
+            }
+        }
+        let end = start_idx + take_n >= all_entries.len();
         let slice: Vec<NfsDirEntry> = all_entries
             .iter()
             .skip(start_idx)
-            .take(max_entries)
+            .take(take_n)
             .map(|e| NfsDirEntry {
                 fileid: e.fileid,
                 name: e.name.clone().into(),
@@ -2185,16 +2479,164 @@ impl NFSFileSystem for ZilogNfs {
 
     async fn symlink(
         &self,
-        _dirid: fileid3,
-        _linkname: &filename3,
-        _symlink: &nfspath3,
-        _attr: &sattr3,
+        dirid: fileid3,
+        linkname: &filename3,
+        symlink: &nfspath3,
+        attr: &sattr3,
     ) -> std::result::Result<(fileid3, fattr3), nfsstat3> {
-        Err(nfsstat3::NFS3ERR_NOTSUPP)
+        let (dir_path, is_dir) = self.resolve_id(dirid).await?;
+        if !is_dir {
+            return Err(nfsstat3::NFS3ERR_NOTDIR);
+        }
+        let name = std::str::from_utf8(linkname.as_ref()).map_err(|_| nfsstat3::NFS3ERR_INVAL)?;
+        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+            return Err(nfsstat3::NFS3ERR_INVAL);
+        }
+        let target = std::str::from_utf8(symlink.as_ref())
+            .map_err(|_| nfsstat3::NFS3ERR_INVAL)?
+            .to_string();
+        let vpath = if dir_path.is_empty() {
+            name.to_string()
+        } else {
+            format!("{dir_path}/{name}")
+        };
+        let uid = match attr.uid {
+            nfsserve::nfs::set_uid3::uid(u) => u,
+            _ => 0,
+        };
+        let gid = match attr.gid {
+            nfsserve::nfs::set_gid3::gid(g) => g,
+            _ => 0,
+        };
+        let mode = match attr.mode {
+            nfsserve::nfs::set_mode3::mode(m) => m & 0o7777,
+            _ => 0o777,
+        };
+
+        let cfg = self.config_path.clone();
+        let cache = self.read_cache.clone();
+        let vp = vpath.clone();
+        let entry = tokio::task::spawn_blocking(move || {
+            Self::run_locked_write(&cfg, &cache, |zfs| {
+                zfs.create_symlink(&vp, &target, uid, gid, mode)
+                    .map_err(|e| match e {
+                        crate::error::ZilogError::InvalidPath(_) => nfsstat3::NFS3ERR_EXIST,
+                        _ => nfsstat3::NFS3ERR_IO,
+                    })
+            })
+        })
+        .await
+        .map_err(|_| nfsstat3::NFS3ERR_IO)??;
+
+        bump_fs_change_seq();
+        let fid = {
+            let mut guard = self.inodes.lock().unwrap();
+            guard.get_or_alloc(&vpath, false)
+        };
+        let fattr = Self::make_attr_ext(
+            fid,
+            ftype3::NF3LNK,
+            1,
+            entry.size,
+            entry.uid,
+            entry.gid,
+            entry.mode,
+            current_nfstime(),
+        );
+        Ok((fid, fattr))
     }
 
-    async fn readlink(&self, _id: fileid3) -> std::result::Result<nfspath3, nfsstat3> {
-        Err(nfsstat3::NFS3ERR_NOTSUPP)
+    async fn readlink(&self, id: fileid3) -> std::result::Result<nfspath3, nfsstat3> {
+        let (vpath, is_dir) = self.resolve_id(id).await?;
+        if is_dir {
+            return Err(nfsstat3::NFS3ERR_INVAL);
+        }
+        let target = self
+            .with_readonly(move |zfs| {
+                let entry = zfs.get_entry(&vpath).map_err(|_| nfsstat3::NFS3ERR_NOENT)?;
+                entry.symlink_target.clone().ok_or(nfsstat3::NFS3ERR_INVAL)
+            })
+            .await?;
+        Ok(nfspath3::from(target.into_bytes()))
+    }
+
+    async fn link(
+        &self,
+        file_id: fileid3,
+        dirid: fileid3,
+        linkname: &filename3,
+    ) -> std::result::Result<fattr3, nfsstat3> {
+        let (src_vpath, src_is_dir) = self.resolve_id(file_id).await?;
+        if src_is_dir {
+            return Err(nfsstat3::NFS3ERR_ISDIR);
+        }
+        let (dir_path, dst_is_dir) = self.resolve_id(dirid).await?;
+        if !dst_is_dir {
+            return Err(nfsstat3::NFS3ERR_NOTDIR);
+        }
+        let name = std::str::from_utf8(linkname.as_ref()).map_err(|_| nfsstat3::NFS3ERR_INVAL)?;
+        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+            return Err(nfsstat3::NFS3ERR_INVAL);
+        }
+        let dst_vpath = if dir_path.is_empty() {
+            name.to_string()
+        } else {
+            format!("{dir_path}/{name}")
+        };
+        if dst_vpath == src_vpath {
+            return Err(nfsstat3::NFS3ERR_EXIST);
+        }
+
+        // If the source file was just written and is still buffered in `self.staged`, flush it
+        // first (bounded by `flush_sem`) so its blocks are committed before linking.
+        self.flush_staged_now(&src_vpath).await?;
+
+        let cfg = self.config_path.clone();
+        let cache = self.read_cache.clone();
+        let src_cl = src_vpath.clone();
+        let dst_cl = dst_vpath.clone();
+        let hl_counts = self.hardlink_counts.clone();
+        let (hl_id, fattr) = tokio::task::spawn_blocking(move || {
+            Self::run_locked_write(&cfg, &cache, |zfs| {
+                let entry = zfs.hardlink(&src_cl, &dst_cl).map_err(|e| match e {
+                    crate::error::ZilogError::FileNotFound(_) => nfsstat3::NFS3ERR_NOENT,
+                    crate::error::ZilogError::InvalidPath(_) => nfsstat3::NFS3ERR_EXIST,
+                    _ => nfsstat3::NFS3ERR_IO,
+                })?;
+                let hl_id = entry
+                    .hardlink_id
+                    .unwrap_or_else(|| path_to_fileid(&src_cl));
+                let nlink = Self::hardlink_nlink(&hl_counts, zfs, hl_id);
+                let ftype = if entry.symlink_target.is_some() {
+                    ftype3::NF3LNK
+                } else {
+                    ftype3::NF3REG
+                };
+                Ok((
+                    hl_id,
+                    Self::make_attr_ext(
+                        hl_id,
+                        ftype,
+                        nlink,
+                        entry.size,
+                        entry.uid,
+                        entry.gid,
+                        entry.mode,
+                        stable_default_nfstime(),
+                    ),
+                ))
+            })
+        })
+        .await
+        .map_err(|_| nfsstat3::NFS3ERR_IO)??;
+
+        bump_fs_change_seq();
+        {
+            let mut guard = self.inodes.lock().unwrap();
+            guard.register_with_id(&src_vpath, hl_id, false);
+            guard.register_with_id(&dst_vpath, hl_id, false);
+        }
+        Ok(fattr)
     }
 
     async fn check_policy(

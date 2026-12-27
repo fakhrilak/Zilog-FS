@@ -568,6 +568,34 @@ fn ensure_shared_state(
     Ok(())
 }
 
+/// Completes the atomic swap phase of an HDFS-style async metadata checkpoint.
+/// Holds the cluster lock and shared cache write lock only for the O(1) `rename` + `unlink`
+/// (<1 ms) and updates `state.stamp.1` in-place so `with_cached_readonly()` never triggers
+/// a full reload.
+pub(crate) fn finish_async_checkpoint(
+    cfg: &Path,
+    tmp_path: &Path,
+    master_path: &Path,
+    edits_ckpt_path: &Path,
+) -> Result<()> {
+    let _lock = ZilogFs::lock_cluster(cfg)?;
+    let cache = shared_state_cache();
+    let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+    if !edits_ckpt_path.exists() {
+        // Superseded by a newer synchronous `save_for_master()`.
+        let _ = fs::remove_file(tmp_path);
+        return Ok(());
+    }
+    fs::rename(tmp_path, master_path)?;
+    let _ = fs::remove_file(edits_ckpt_path);
+    if let Some(state) = guard.get_mut(cfg) {
+        state.stamp.1 = shared_meta_stamp_of(master_path);
+    }
+    drop(guard);
+    trim_heap();
+    Ok(())
+}
+
 /// Returns freed heap pages from `glibc malloc` back to the OS on Linux.
 /// Prevents retained arena fragmentation after full metadata reloads, scrubs, or large EC batches.
 #[inline]

@@ -358,10 +358,17 @@ pub fn count_under(zfs: &ZilogFs, path: &str) -> (usize, usize, u64) {
     }
     let mut files = 0usize;
     let mut bytes = 0u64;
+    let mut seen_hardlinks: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for f in zfs.list() {
         if norm.is_empty() || f.virtual_path == norm || f.virtual_path.starts_with(&prefix) {
             files += 1;
-            bytes += f.size;
+            let count_size = match f.hardlink_id {
+                Some(hl_id) => seen_hardlinks.insert(hl_id),
+                None => true,
+            };
+            if count_size {
+                bytes += f.size;
+            }
             if let Some((parent, _)) = f.virtual_path.rsplit_once('/')
                 && (norm.is_empty() || parent == norm || parent.starts_with(&prefix))
                 && parent != norm
@@ -444,6 +451,7 @@ pub fn format_du_output(zfs: &ZilogFs, path: &str, human: bool, summarize: bool)
     }
 
     let mut grand_total = 0u64;
+    let mut seen_hardlinks: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for f in zfs.list() {
         let rel = if prefix.is_empty() {
             f.virtual_path.as_str()
@@ -452,10 +460,16 @@ pub fn format_du_output(zfs: &ZilogFs, path: &str, human: bool, summarize: bool)
         } else {
             continue;
         };
-        grand_total += f.size;
-        let first = rel.split('/').next().unwrap_or("");
-        if !first.is_empty() {
-            *totals.entry(format!("{prefix}{first}")).or_insert(0) += f.size;
+        let count_size = match f.hardlink_id {
+            Some(hl_id) => seen_hardlinks.insert(hl_id),
+            None => true,
+        };
+        if count_size {
+            grand_total += f.size;
+            let first = rel.split('/').next().unwrap_or("");
+            if !first.is_empty() {
+                *totals.entry(format!("{prefix}{first}")).or_insert(0) += f.size;
+            }
         }
     }
 

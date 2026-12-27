@@ -1,0 +1,296 @@
+use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+use tempfile::tempdir;
+use zilog_fs::ZilogFs;
+
+fn setup_cluster(
+    disk_count: usize,
+    rf: usize,
+) -> (tempfile::TempDir, PathBuf, Vec<PathBuf>) {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("zilog-fs.toml");
+    let mut disks = Vec::new();
+    let mut tuples = Vec::new();
+    for i in 0..disk_count {
+        let d = dir.path().join(format!("disk{i}"));
+        std::fs::create_dir_all(&d).unwrap();
+        tuples.push((format!("disk{i}"), d.clone()));
+        disks.push(d);
+    }
+    ZilogFs::init(&cfg_path, rf, 1, tuples).unwrap();
+    (dir, cfg_path, disks)
+}
+
+#[test]
+fn online_rebalance_parallel_writes_and_overwrites_no_stall_no_corruption() {
+    let (dir, cfg_path, _disks) = setup_cluster(2, 1);
+
+    // Seed 24 files (512 KiB each = 12 MiB) across disk0 & disk1.
+    let mut expected_seed: Vec<(String, Vec<u8>)> = Vec::new();
+    {
+        let mut zfs = ZilogFs::open(&cfg_path).unwrap();
+        for i in 0..24u8 {
+            let vp = format!("/seed/file_{i:02}.bin");
+            let data: Vec<u8> = (0..(512 * 1024))
+                .map(|j| ((j as u8).wrapping_mul(31)).wrapping_add(i))
+                .collect();
+            zfs.put(&vp, &data).unwrap();
+            expected_seed.push((vp, data));
+        }
+    }
+
+    // Add a fresh empty 3rd disk (disk2).
+    let d2 = dir.path().join("disk2");
+    std::fs::create_dir_all(&d2).unwrap();
+    {
+        let mut zfs = ZilogFs::open(&cfg_path).unwrap();
+        zfs.recom("disk2", Some(d2.clone())).unwrap();
+    }
+
+    // Spawn online rebalance in background while foreground performs parallel writes/overwrites.
+    let cfg_bg = cfg_path.clone();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_bg = Arc::clone(&done);
+    let reb_handle = std::thread::spawn(move || {
+        let rep = ZilogFs::rebalance_online_with_options(&cfg_bg, true, Some(20), false, None);
+        done_bg.store(true, Ordering::Release);
+        rep
+    });
+
+    let mut parallel_expected: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut max_write_latency = Duration::ZERO;
+    for i in 0..12u8 {
+        let t0 = Instant::now();
+        let vp = format!("/parallel/new_{i:02}.bin");
+        let data: Vec<u8> = (0..(128 * 1024))
+            .map(|j| ((j as u8).wrapping_mul(17)).wrapping_add(i.wrapping_add(7)))
+            .collect();
+        let tmp = dir.path().join(format!("par_{i}.tmp"));
+        std::fs::write(&tmp, &data).unwrap();
+        ZilogFs::put_file_shared(&cfg_path, &vp, &tmp, 0, 0, 0o644).unwrap();
+        let dt = t0.elapsed();
+        if dt > max_write_latency {
+            max_write_latency = dt;
+        }
+        parallel_expected.push((vp, data));
+
+        // Overwrite one of the seed files concurrently while rebalance is active.
+        if i < 4 {
+            let ov_vp = format!("/seed/file_{i:02}.bin");
+            let ov_data: Vec<u8> = vec![0xA0u8.wrapping_add(i); 256 * 1024];
+            let ov_tmp = dir.path().join(format!("ov_{i}.tmp"));
+            std::fs::write(&ov_tmp, &ov_data).unwrap();
+            ZilogFs::put_file_shared(&cfg_path, &ov_vp, &ov_tmp, 0, 0, 0o644).unwrap();
+            expected_seed[i as usize] = (ov_vp, ov_data);
+        }
+    }
+
+    let report = reb_handle.join().unwrap().unwrap();
+    assert!(
+        report.replicas_moved > 0,
+        "rebalance should move replicas onto newly added disk2"
+    );
+    assert!(
+        max_write_latency < Duration::from_secs(5),
+        "parallel writes should not stall behind rebalance (max={max_write_latency:?})"
+    );
+
+    // Verify full data integrity across ALL seed, overwritten, and parallel-written files.
+    let ro = ZilogFs::open_readonly(&cfg_path).unwrap();
+    for (vp, want) in expected_seed.iter().chain(parallel_expected.iter()) {
+        let got = ro.get(vp).unwrap();
+        assert_eq!(&got, want, "data mismatch on {vp} after parallel rebalance");
+    }
+}
+
+#[test]
+fn online_rebalance_preserves_hardlink_siblings_and_dedup() {
+    let (dir, cfg_path, _disks) = setup_cluster(2, 1);
+
+    let payload: Vec<u8> = (0..(1024 * 1024))
+        .map(|i| ((i * 13) % 251) as u8)
+        .collect();
+
+    // Seed several files + a hardlinked file group on disk0/disk1.
+    {
+        let mut zfs = ZilogFs::open(&cfg_path).unwrap();
+        zfs.put("/repo/a.bin", &payload).unwrap();
+        zfs.hardlink("/repo/a.bin", "/repo/b.bin").unwrap();
+        zfs.mkdir("/repo/sub").unwrap();
+        zfs.hardlink("/repo/a.bin", "/repo/sub/c.bin").unwrap();
+        for i in 0..6u8 {
+            zfs.put(&format!("/repo/extra_{i}.bin"), &vec![i; 512 * 1024])
+                .unwrap();
+        }
+    }
+
+    // Add disk2 and run full online rebalance (including compaction).
+    let d2 = dir.path().join("disk2");
+    std::fs::create_dir_all(&d2).unwrap();
+    {
+        let mut zfs = ZilogFs::open(&cfg_path).unwrap();
+        zfs.recom("disk2", Some(d2)).unwrap();
+    }
+
+    let report =
+        ZilogFs::rebalance_online_with_options(&cfg_path, false, None, false, None).unwrap();
+    assert!(report.replicas_moved > 0);
+
+    // Verify all 3 hardlinks share the exact same hardlink_id and replica_blocks.
+    {
+        let ro = ZilogFs::open_readonly(&cfg_path).unwrap();
+        let ea = ro.metadata().files.get("repo/a.bin").unwrap();
+        let eb = ro.metadata().files.get("repo/b.bin").unwrap();
+        let ec = ro.metadata().files.get("repo/sub/c.bin").unwrap();
+        assert!(ea.hardlink_id.is_some());
+        assert_eq!(ea.hardlink_id, eb.hardlink_id);
+        assert_eq!(ea.hardlink_id, ec.hardlink_id);
+        assert_eq!(ea.replica_blocks, eb.replica_blocks);
+        assert_eq!(ea.replica_blocks, ec.replica_blocks);
+        assert_eq!(ro.get("/repo/a.bin").unwrap(), payload);
+        assert_eq!(ro.get("/repo/b.bin").unwrap(), payload);
+        assert_eq!(ro.get("/repo/sub/c.bin").unwrap(), payload);
+    }
+
+    // Unlink /repo/a.bin and ensure siblings /repo/b.bin & /repo/sub/c.bin remain 100% intact.
+    {
+        let mut zfs = ZilogFs::open(&cfg_path).unwrap();
+        zfs.delete("/repo/a.bin").unwrap();
+    }
+    let ro2 = ZilogFs::open_readonly(&cfg_path).unwrap();
+    assert!(!ro2.metadata().files.contains_key("repo/a.bin"));
+    assert_eq!(ro2.get("/repo/b.bin").unwrap(), payload);
+    assert_eq!(ro2.get("/repo/sub/c.bin").unwrap(), payload);
+}
+
+#[test]
+fn online_rebalance_respects_config_bandwidth_throttle() {
+    let (dir, cfg_path, _disks) = setup_cluster(2, 1);
+
+    // Write 6 x 1 MiB files on disk0/disk1.
+    {
+        let mut zfs = ZilogFs::open(&cfg_path).unwrap();
+        for i in 0..6u8 {
+            zfs.put(
+                &format!("/th/f_{i}.bin"),
+                &vec![i.wrapping_add(1); 1024 * 1024],
+            )
+            .unwrap();
+        }
+    }
+
+    // Add disk2 and configure `rebalance_max_mb_per_sec = 4` in zilog-fs.toml.
+    let d2 = dir.path().join("disk2");
+    std::fs::create_dir_all(&d2).unwrap();
+    {
+        let mut zfs = ZilogFs::open(&cfg_path).unwrap();
+        zfs.recom("disk2", Some(d2)).unwrap();
+    }
+    let cfg_txt = std::fs::read_to_string(&cfg_path).unwrap();
+    std::fs::write(&cfg_path, format!("rebalance_max_mb_per_sec = 4\n{cfg_txt}")).unwrap();
+
+    let t0 = Instant::now();
+    let report =
+        ZilogFs::rebalance_online_with_options(&cfg_path, true, None, false, None).unwrap();
+    let elapsed = t0.elapsed();
+
+    assert!(report.replicas_moved >= 2);
+    assert!(report.bytes_moved >= 2 * 1024 * 1024);
+    // At 4 MiB/s, moving >= 2 MiB must take at least ~400 ms (allowing timing jitter).
+    assert!(
+        elapsed >= Duration::from_millis(400),
+        "expected throttle to pace >= 2 MiB at 4 MiB/s, elapsed={elapsed:?}"
+    );
+
+    let ro = ZilogFs::open_readonly(&cfg_path).unwrap();
+    for i in 0..6u8 {
+        let got = ro.get(&format!("/th/f_{i}.bin")).unwrap();
+        assert_eq!(got, vec![i.wrapping_add(1); 1024 * 1024]);
+    }
+}
+
+#[test]
+fn symlinks_are_not_counted_as_missing_and_rebalance_startup_never_blocks_reads() {
+    let (dir, cfg_path, _disks) = setup_cluster(2, 1);
+
+    // Seed files + multiple symlinks (0 worker blocks, non-zero target length).
+    {
+        let mut zfs = ZilogFs::open(&cfg_path).unwrap();
+        for i in 0..16u8 {
+            zfs.put(
+                &format!("/repo/blob_{i:02}.bin"),
+                &vec![i.wrapping_add(3); 512 * 1024],
+            )
+            .unwrap();
+        }
+        for i in 0..10u8 {
+            zfs.create_symlink(
+                &format!("/repo/link_{i:02}"),
+                &format!("/repo/blob_{i:02}.bin"),
+                0,
+                0,
+                0o777,
+            )
+            .unwrap();
+        }
+    }
+
+    // status() must report 0 missing/0-replica and 0 under-replicated even with symlinks present.
+    let st = ZilogFs::open_readonly(&cfg_path).unwrap().status();
+    assert_eq!(
+        st.missing_files, 0,
+        "symlinks must not be counted as missing/0-replica files"
+    );
+    assert_eq!(st.under_replicated_files, 0);
+
+    // sync_cooperative(only_under_replicated=true) must skip symlinks cleanly (0 unrecoverable).
+    let sync_rep = ZilogFs::sync_cooperative(&cfg_path, true).unwrap();
+    assert_eq!(sync_rep.unrecoverable_files.len(), 0);
+    assert_eq!(sync_rep.files_checked, 0);
+
+    // Add disk2 and verify concurrent `with_cached_readonly` (NFS stat/ls path) stays fast
+    // throughout the ENTIRE online rebalance lifecycle including startup!
+    let d2 = dir.path().join("disk2");
+    std::fs::create_dir_all(&d2).unwrap();
+    {
+        let mut zfs = ZilogFs::open(&cfg_path).unwrap();
+        zfs.recom("disk2", Some(d2)).unwrap();
+    }
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_bg = Arc::clone(&done);
+    let cfg_bg = cfg_path.clone();
+    let reb = std::thread::spawn(move || {
+        let rep = ZilogFs::rebalance_online_with_options(&cfg_bg, true, Some(20), false, None);
+        done_bg.store(true, Ordering::Release);
+        rep
+    });
+
+    let mut max_read_latency = Duration::ZERO;
+    let mut read_probes = 0usize;
+    while !done.load(Ordering::Acquire) {
+        let t0 = Instant::now();
+        let count = ZilogFs::with_cached_readonly(&cfg_path, |ro| Ok(ro.metadata().files.len()))
+            .unwrap();
+        let dt = t0.elapsed();
+        assert_eq!(count, 26);
+        if dt > max_read_latency {
+            max_read_latency = dt;
+        }
+        read_probes += 1;
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let rep = reb.join().unwrap().unwrap();
+    assert!(rep.replicas_moved > 0);
+    assert!(read_probes > 0);
+    assert!(
+        max_read_latency < Duration::from_secs(2),
+        "readonly metadata probes (NFS stat/ls) must not stall during rebalance startup or moves (max={max_read_latency:?})"
+    );
+}
+

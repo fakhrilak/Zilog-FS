@@ -435,6 +435,9 @@ enum Commands {
         /// Skip the final internal hole compaction phase
         #[arg(long)]
         no_compact: bool,
+        /// Optional bandwidth throttle in MiB/s (0 = unlimited; overrides rebalance_max_mb_per_sec)
+        #[arg(long)]
+        max_mb_per_sec: Option<u64>,
         #[arg(long, hide = true)]
         job_id: Option<String>,
     },
@@ -1370,6 +1373,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Rebalance {
             wait,
             no_compact,
+            max_mb_per_sec,
             job_id,
         } => {
             require_active_master(&cli.config)?;
@@ -1377,6 +1381,10 @@ fn run(cli: Cli) -> Result<()> {
                 let mut args = vec!["rebalance".to_string()];
                 if no_compact {
                     args.push("--no-compact".to_string());
+                }
+                if let Some(mb) = max_mb_per_sec {
+                    args.push("--max-mb-per-sec".to_string());
+                    args.push(mb.to_string());
                 }
                 let rec = zilog_fs::jobs::spawn_detached_job(
                     &cli.config,
@@ -1386,7 +1394,12 @@ fn run(cli: Cli) -> Result<()> {
                 )?;
                 zilog_fs::jobs::print_started(&rec);
             } else {
-                match ZilogFs::rebalance_cooperative_with_options(&cli.config, no_compact) {
+                let result = run_rebalance_via_master_or_local(
+                    &cli.config,
+                    no_compact,
+                    max_mb_per_sec,
+                );
+                match result {
                     Ok(report) => {
                         let msg = format!(
                             "Rebalance complete (replicas_moved={}, bytes_moved={}, blocks_compacted={})",
@@ -2104,6 +2117,119 @@ fn require_active_master(config_path: &std::path::Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct MasterRebalanceStatus {
+    running: bool,
+    done: bool,
+    cancelled: bool,
+    error: Option<String>,
+    replicas_moved: usize,
+    bytes_moved: u64,
+    blocks_compacted: usize,
+    last_line: String,
+}
+
+fn run_rebalance_via_master_or_local(
+    config_path: &std::path::Path,
+    no_compact: bool,
+    max_mb_per_sec: Option<u64>,
+) -> Result<zilog_fs::RebalanceReport> {
+    let token = zilog_fs::ZilogConfig::load(config_path)
+        .map(|c| c.cluster_token)
+        .unwrap_or_default();
+    let control_base = std::env::var("ZILOG_MASTER_CONTROL_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:9001".to_string());
+    let start_url = format!("{}/cluster/rebalance", control_base.trim_end_matches('/'));
+    let status_url = format!(
+        "{}/cluster/rebalance/status",
+        control_base.trim_end_matches('/')
+    );
+    let cancel_url = format!(
+        "{}/cluster/rebalance/cancel",
+        control_base.trim_end_matches('/')
+    );
+
+    let payload = serde_json::json!({
+        "no_compact": no_compact,
+        "max_mb_per_sec": max_mb_per_sec,
+    });
+
+    let mut req = ureq::post(&start_url)
+        .timeout(std::time::Duration::from_secs(10))
+        .set("Content-Type", "application/json");
+    if !token.is_empty() {
+        req = req.set("X-Zilog-Token", &token);
+    }
+
+    match req.send_string(&payload.to_string()) {
+        Ok(_) => {
+            eprintln!("Running online rebalance via active Master ({control_base})...");
+            zilog_fs::jobs::clear_cancel();
+            zilog_fs::jobs::install_cancel_handler();
+            let mut prev_line = String::new();
+            let mut cancel_sent = false;
+            loop {
+                if zilog_fs::jobs::is_cancel_requested() && !cancel_sent {
+                    let mut creq = ureq::post(&cancel_url)
+                        .timeout(std::time::Duration::from_secs(5));
+                    if !token.is_empty() {
+                        creq = creq.set("X-Zilog-Token", &token);
+                    }
+                    let _ = creq.call();
+                    cancel_sent = true;
+                }
+                let mut sreq = ureq::get(&status_url)
+                    .timeout(std::time::Duration::from_secs(10));
+                if !token.is_empty() {
+                    sreq = sreq.set("X-Zilog-Token", &token);
+                }
+                if let Ok(resp) = sreq.call()
+                    && let Ok(body) = resp.into_string()
+                    && let Ok(st) = serde_json::from_str::<MasterRebalanceStatus>(&body)
+                {
+                    if !st.last_line.is_empty() && st.last_line != prev_line {
+                        eprintln!("{}", st.last_line);
+                        prev_line = st.last_line.clone();
+                    }
+                    if st.done && !st.running {
+                        if st.cancelled {
+                            return Err(zilog_fs::ZilogError::Cancelled(st.last_line));
+                        }
+                        if let Some(err) = st.error {
+                            return Err(zilog_fs::ZilogError::RemoteError(err));
+                        }
+                        return Ok(zilog_fs::RebalanceReport {
+                            replicas_moved: st.replicas_moved,
+                            bytes_moved: st.bytes_moved,
+                            blocks_compacted: st.blocks_compacted,
+                        });
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+        Err(ureq::Error::Status(409, _)) => Err(zilog_fs::ZilogError::RemoteError(
+            "Online rebalance is already running on master".into(),
+        )),
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            Err(zilog_fs::ZilogError::RemoteError(format!(
+                "Master control API error ({code}): {body}"
+            )))
+        }
+        Err(ureq::Error::Transport(_)) => {
+            // Master not running locally (e.g. offline/test mode) -> run directly.
+            ZilogFs::rebalance_online_with_options(
+                config_path,
+                no_compact,
+                max_mb_per_sec,
+                true,
+                None,
+            )
+        }
+    }
 }
 
 fn main() {

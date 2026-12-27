@@ -117,6 +117,17 @@ pub struct ZilogConfig {
     /// (default: 3; env `ZILOG_NFS_MAX_CONCURRENT_FLUSHES` overrides when set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nfs_max_concurrent_flushes: Option<usize>,
+    /// Optional idle debounce delay (in seconds) before flushing an open NFSv3 write stream
+    /// when no further WRITE RPCs arrive (default: 15s; env `ZILOG_NFS_FLUSH_IDLE_SECS` overrides
+    /// when set). `rename()` still flushes promptly in 100 ms. Live-reloaded from `zilog-fs.toml`
+    /// without needing a rebuild or restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nfs_flush_idle_secs: Option<u64>,
+    /// Optional bandwidth throttle (in MiB/s) for online `zilog-fs rebalance` replica moves
+    /// (default: 0 = unlimited; `--max-mb-per-sec` or env `ZILOG_REBALANCE_MAX_MB_PER_SEC`
+    /// overrides when set). Live-reloaded from `zilog-fs.toml` during rebalance without restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebalance_max_mb_per_sec: Option<u64>,
     #[serde(default)]
     pub disks: Vec<DiskConfig>,
 }
@@ -235,6 +246,8 @@ impl ZilogConfig {
             balance_by_free_space: false,
             nfs_max_stream_ram_mb: None,
             nfs_max_concurrent_flushes: None,
+            nfs_flush_idle_secs: None,
+            rebalance_max_mb_per_sec: None,
             disks,
         };
         cfg.validate()?;

@@ -1,4 +1,5 @@
 use crate::error::{Result, ZilogError};
+use crate::fs::io::SharedStreamWriter;
 use crate::fs::{format_disk_usage_table, format_ls_output, ZilogFs};
 use crate::worker::JoinRequest;
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,6 +72,51 @@ impl MultipartState {
     }
 }
 
+fn s3_mpu_root(cfg_path: &Path) -> PathBuf {
+    crate::config::ZilogConfig::load(cfg_path)
+        .ok()
+        .and_then(|c| c.tmp_dir)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("zilog_s3_mpu")
+}
+
+/// Removes stale `mpu-<pid>-*` directories left behind by crashed/restarted master processes.
+fn cleanup_stale_mpu_dirs(cfg_path: &Path) {
+    let root = s3_mpu_root(cfg_path);
+    let my_pid = std::process::id();
+    let Ok(entries) = fs::read_dir(&root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name_str.strip_prefix("mpu-") else {
+            continue;
+        };
+        let Some(pid_str) = rest.split('-').next() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == my_pid {
+            continue;
+        }
+        #[cfg(unix)]
+        let alive = unsafe { libc::kill(pid as libc::pid_t, 0) == 0 };
+        #[cfg(not(unix))]
+        let alive = false;
+        if !alive && entry.path().is_dir() {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Runs an S3/S3A-compatible HTTP gateway backed by `ZilogFs`, with optional periodic background scrub/sync.
 pub fn serve_s3(listen: &str, config_path: &Path, scrub_interval_secs: u64) -> Result<()> {
     serve_master(listen, None, config_path, scrub_interval_secs)
@@ -85,6 +131,7 @@ pub fn serve_master(
     scrub_interval_secs: u64,
 ) -> Result<()> {
     let _ = ZilogFs::with_cached_readonly(config_path, |_| Ok(()))?;
+    cleanup_stale_mpu_dirs(config_path);
     let cfg_path = Arc::new(config_path.to_path_buf());
     let mpu = Arc::new(MultipartState::new());
 
@@ -487,6 +534,32 @@ fn run_vip_ha_loop(vip: &str, iface: &str, priority: u32, peers: &[String]) {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct RebalanceRequest {
+    #[serde(default)]
+    no_compact: bool,
+    #[serde(default)]
+    max_mb_per_sec: Option<u64>,
+}
+
+#[derive(Clone, Default, serde::Serialize)]
+struct RebalanceStatus {
+    running: bool,
+    done: bool,
+    cancelled: bool,
+    error: Option<String>,
+    replicas_moved: usize,
+    bytes_moved: u64,
+    blocks_compacted: usize,
+    last_line: String,
+}
+
+fn rebalance_state() -> &'static std::sync::Mutex<RebalanceStatus> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<RebalanceStatus>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(RebalanceStatus::default()))
+}
+
 fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
     let server = Server::http(listen).map_err(|e| {
         ZilogError::RemoteError(format!("Failed to bind control server on {listen}: {e}"))
@@ -513,6 +586,154 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
             (Method::Get, "/cluster/ping") => {
                 Response::from_data(b"pong\n".to_vec()).with_status_code(StatusCode(200))
             }
+            (Method::Post, "/cluster/rebalance") => {
+                let mut body = String::new();
+                if let Err(e) = req.as_reader().read_to_string(&mut body) {
+                    Response::from_data(format!("Read error: {e}").into_bytes())
+                        .with_status_code(StatusCode(400))
+                } else {
+                    match crate::config::ZilogConfig::load(cfg_path.as_path()) {
+                        Ok(cfg) => {
+                            if !cfg.cluster_token.is_empty()
+                                && req_token.as_deref() != Some(cfg.cluster_token.as_str())
+                            {
+                                Response::from_data(b"Unauthorized".to_vec())
+                                    .with_status_code(StatusCode(401))
+                            } else {
+                                let parsed: RebalanceRequest = if body.trim().is_empty() {
+                                    RebalanceRequest {
+                                        no_compact: false,
+                                        max_mb_per_sec: None,
+                                    }
+                                } else {
+                                    match serde_json::from_str(&body) {
+                                        Ok(r) => r,
+                                        Err(e) => {
+                                            let _ = req.respond(
+                                                Response::from_data(
+                                                    format!("Invalid JSON: {e}").into_bytes(),
+                                                )
+                                                .with_status_code(StatusCode(400)),
+                                            );
+                                            return;
+                                        }
+                                    }
+                                };
+                                let state = rebalance_state();
+                                let mut guard = state.lock().unwrap();
+                                if guard.running {
+                                    Response::from_data(
+                                        b"Rebalance already running on master".to_vec(),
+                                    )
+                                    .with_status_code(StatusCode(409))
+                                } else {
+                                    *guard = RebalanceStatus {
+                                        running: true,
+                                        done: false,
+                                        cancelled: false,
+                                        error: None,
+                                        replicas_moved: 0,
+                                        bytes_moved: 0,
+                                        blocks_compacted: 0,
+                                        last_line: "Online rebalance started on master".into(),
+                                    };
+                                    drop(guard);
+                                    let bg_cfg = Arc::clone(&cfg_path);
+                                    let no_compact = parsed.no_compact;
+                                    let max_mb = parsed.max_mb_per_sec;
+                                    let _ = std::thread::Builder::new()
+                                        .name("zilog-online-rebalance".into())
+                                        .spawn(move || {
+                                            let cb = |moved: usize, bytes: u64, line: &str| {
+                                                if let Ok(mut st) = rebalance_state().lock() {
+                                                    st.replicas_moved = moved;
+                                                    st.bytes_moved = bytes;
+                                                    st.last_line = line.to_string();
+                                                }
+                                            };
+                                            let res = ZilogFs::rebalance_online_with_options(
+                                                bg_cfg.as_path(),
+                                                no_compact,
+                                                max_mb,
+                                                false,
+                                                Some(&cb),
+                                            );
+                                            if let Ok(mut st) = rebalance_state().lock() {
+                                                st.running = false;
+                                                st.done = true;
+                                                match res {
+                                                    Ok(rep) => {
+                                                        st.replicas_moved = rep.replicas_moved;
+                                                        st.bytes_moved = rep.bytes_moved;
+                                                        st.blocks_compacted = rep.blocks_compacted;
+                                                        st.last_line = format!(
+                                                            "Rebalance complete (replicas_moved={}, bytes_moved={}, blocks_compacted={})",
+                                                            rep.replicas_moved,
+                                                            rep.bytes_moved,
+                                                            rep.blocks_compacted
+                                                        );
+                                                    }
+                                                    Err(ZilogError::Cancelled(msg)) => {
+                                                        st.cancelled = true;
+                                                        st.last_line = msg;
+                                                    }
+                                                    Err(e) => {
+                                                        st.error = Some(e.to_string());
+                                                        st.last_line = format!("Error: {e}");
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    Response::from_data(b"Accepted".to_vec())
+                                        .with_status_code(StatusCode(202))
+                                }
+                            }
+                        }
+                        Err(e) => Response::from_data(e.to_string().into_bytes())
+                            .with_status_code(StatusCode(500)),
+                    }
+                }
+            }
+            (Method::Get, "/cluster/rebalance/status") => {
+                match crate::config::ZilogConfig::load(cfg_path.as_path()) {
+                    Ok(cfg) => {
+                        if !cfg.cluster_token.is_empty()
+                            && req_token.as_deref() != Some(cfg.cluster_token.as_str())
+                        {
+                            Response::from_data(b"Unauthorized".to_vec())
+                                .with_status_code(StatusCode(401))
+                        } else {
+                            let snap = rebalance_state().lock().unwrap().clone();
+                            let json = serde_json::to_vec(&snap).unwrap_or_default();
+                            Response::from_data(json)
+                                .with_status_code(StatusCode(200))
+                                .with_header(
+                                    Header::from_bytes("Content-Type", "application/json").unwrap(),
+                                )
+                        }
+                    }
+                    Err(e) => Response::from_data(e.to_string().into_bytes())
+                        .with_status_code(StatusCode(500)),
+                }
+            }
+            (Method::Post, "/cluster/rebalance/cancel") => {
+                match crate::config::ZilogConfig::load(cfg_path.as_path()) {
+                    Ok(cfg) => {
+                        if !cfg.cluster_token.is_empty()
+                            && req_token.as_deref() != Some(cfg.cluster_token.as_str())
+                        {
+                            Response::from_data(b"Unauthorized".to_vec())
+                                .with_status_code(StatusCode(401))
+                        } else {
+                            crate::jobs::request_cancel();
+                            Response::from_data(b"Cancel requested".to_vec())
+                                .with_status_code(StatusCode(200))
+                        }
+                    }
+                    Err(e) => Response::from_data(e.to_string().into_bytes())
+                        .with_status_code(StatusCode(500)),
+                }
+            }
             (Method::Post, "/cluster/join") => {
                 let mut body = String::new();
                 if let Err(e) = req.as_reader().read_to_string(&mut body) {
@@ -520,7 +741,55 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                         .with_status_code(StatusCode(400))
                 } else {
                     match serde_json::from_str::<JoinRequest>(&body) {
-                        Ok(join) => match ZilogFs::open(cfg_path.as_path()) {
+                        Ok(join) => {
+                            // Fast path: if the worker disk is already active with the exact same
+                            // endpoint and description, acknowledge without opening/reloading redb
+                            // or acquiring the cluster write lock.
+                            if let Ok(fast_cfg) = crate::config::ZilogConfig::load(cfg_path.as_path())
+                            {
+                                if !remote_ip.is_empty() && fast_cfg.is_host_revoked(&remote_ip) {
+                                    let _ = req.respond(
+                                        Response::from_data(
+                                            format!(
+                                                "Forbidden: host '{remote_ip}' was removed from the cluster"
+                                            )
+                                            .into_bytes(),
+                                        )
+                                        .with_status_code(StatusCode(403)),
+                                    );
+                                    return;
+                                }
+                                if !fast_cfg.cluster_token.is_empty()
+                                    && join.token.as_deref() != Some(fast_cfg.cluster_token.as_str())
+                                {
+                                    let _ = req.respond(
+                                        Response::from_data(
+                                            b"Unauthorized: invalid cluster token".to_vec(),
+                                        )
+                                        .with_status_code(StatusCode(401)),
+                                    );
+                                    return;
+                                }
+                                let already_same_desc = !join.clean
+                                    && fast_cfg.disk_by_id(&join.id).is_some_and(|d| {
+                                        d.state == crate::config::DiskState::Active
+                                            && d.path.to_string_lossy() == join.endpoint
+                                            && (join.description.is_none()
+                                                || d.description == join.description)
+                                    });
+                                if already_same_desc {
+                                    println!(
+                                        "Worker '{}' re-registered ({}) (already active, fast-path)",
+                                        join.id, join.endpoint
+                                    );
+                                    let _ = req.respond(
+                                        Response::from_data(b"OK".to_vec())
+                                            .with_status_code(StatusCode(200)),
+                                    );
+                                    return;
+                                }
+                            }
+                            match ZilogFs::open(cfg_path.as_path()) {
                             Ok(mut zfs) => {
                                 let expected = &zfs.config().cluster_token;
                                 if !remote_ip.is_empty() && zfs.config().is_host_revoked(&remote_ip)
@@ -596,7 +865,8 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                             }
                             Err(e) => Response::from_data(e.to_string().into_bytes())
                                 .with_status_code(StatusCode(500)),
-                        },
+                            }
+                        }
                         Err(e) => Response::from_data(format!("Bad JSON: {e}").into_bytes())
                             .with_status_code(StatusCode(400)),
                     }
@@ -1442,7 +1712,7 @@ fn handle_object_op(
             std::process::id(),
             MPU_COUNTER.fetch_add(1, Ordering::Relaxed)
         );
-        let stage_dir = std::env::temp_dir().join("zilog_s3_mpu").join(&upload_id);
+        let stage_dir = s3_mpu_root(cfg_path).join(&upload_id);
         if let Err(e) = fs::create_dir_all(&stage_dir) {
             return Response::from_data(e.to_string().into_bytes())
                 .with_status_code(StatusCode(500));
@@ -1538,22 +1808,36 @@ fn handle_object_op(
             }
         };
         parts.sort();
-        let assembled = stage_dir.join("assembled.bin");
-        {
-            let mut out = match fs::File::create(&assembled) {
-                Ok(f) => f,
-                Err(e) => {
-                    return Response::from_data(e.to_string().into_bytes())
-                        .with_status_code(StatusCode(500));
+        // Stream all parts directly into SharedStreamWriter without creating a 2x `assembled.bin`
+        // copy on local disk, deleting each part file as soon as it has been read.
+        let res = (|| -> Result<crate::metadata::FileEntry> {
+            let mut writer = SharedStreamWriter::begin(cfg_path, vpath)?;
+            let chunk_bytes = writer.chunk_bytes();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut scratch = [0u8; 64 * 1024];
+            for p in &parts {
+                let mut pf = fs::File::open(p)?;
+                loop {
+                    let want = (chunk_bytes - buf.len()).min(scratch.len());
+                    let n = pf.read(&mut scratch[..want])?;
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&scratch[..n]);
+                    if buf.len() >= chunk_bytes {
+                        writer.write_chunk(&buf)?;
+                        buf.clear();
+                    }
                 }
-            };
-            for p in parts {
-                if let Ok(mut pf) = fs::File::open(&p) {
-                    let _ = std::io::copy(&mut pf, &mut out);
-                }
+                drop(pf);
+                let _ = fs::remove_file(p);
             }
-        }
-        let res = ZilogFs::put_file_shared(cfg_path, vpath, &assembled, 0, 0, 0o644);
+            if !buf.is_empty() {
+                writer.write_chunk(&buf)?;
+                buf.clear();
+            }
+            writer.commit(vpath, 0, 0, 0o644)
+        })();
         let _ = fs::remove_dir_all(&stage_dir);
         return match res {
             Ok(entry) => {
@@ -1622,22 +1906,59 @@ fn handle_object_op(
                     .with_header(Header::from_bytes("ETag", "\"d41d8cd98f00b204e9800998ecf8427e\"").unwrap());
             }
 
-            let mut data = Vec::new();
-            if let Err(e) = reader.read_to_end(&mut data) {
-                return Response::from_data(format!("Read error: {e}").into_bytes())
-                    .with_status_code(StatusCode(400));
+            // Stream single-PUT body directly to cluster disks/workers via SharedStreamWriter:
+            // 0 bytes local staging, at most 1 chunk (`batch_size_mb`) in RAM, lock-free I/O,
+            // and automatic block rollback on read error or `IncompleteBody`.
+            let mut writer = match SharedStreamWriter::begin(cfg_path, vpath) {
+                Ok(w) => w,
+                Err(e) => {
+                    return Response::from_data(e.to_string().into_bytes())
+                        .with_status_code(StatusCode(500));
+                }
+            };
+            let chunk_bytes = writer.chunk_bytes();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut scratch = [0u8; 64 * 1024];
+            let mut received = 0u64;
+            loop {
+                let want = (chunk_bytes - buf.len()).min(scratch.len());
+                match reader.read(&mut scratch[..want]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        received += n as u64;
+                        buf.extend_from_slice(&scratch[..n]);
+                        if buf.len() >= chunk_bytes {
+                            if let Err(e) = writer.write_chunk(&buf) {
+                                return Response::from_data(e.to_string().into_bytes())
+                                    .with_status_code(StatusCode(500));
+                            }
+                            buf.clear();
+                        }
+                    }
+                    Err(e) => {
+                        // Dropping `writer` automatically rolls back any uploaded chunks.
+                        return Response::from_data(format!("Read error: {e}").into_bytes())
+                            .with_status_code(StatusCode(400));
+                    }
+                }
             }
             if let Some(expected) = content_len
-                && data.len() as u64 != expected
+                && received != expected
             {
+                // Dropping `writer` rolls back any uploaded chunks before returning 400.
                 return s3_error_xml(
                     "IncompleteBody",
-                    &format!("Expected {expected} bytes, received {} bytes", data.len()),
+                    &format!("Expected {expected} bytes, received {received} bytes"),
                     400,
                 );
             }
-            let res = ZilogFs::lock_cluster(cfg_path)
-                .and_then(|_lock| ZilogFs::with_cached_mut(cfg_path, |zfs| zfs.put(vpath, &data)));
+            if !buf.is_empty()
+                && let Err(e) = writer.write_chunk(&buf)
+            {
+                return Response::from_data(e.to_string().into_bytes())
+                    .with_status_code(StatusCode(500));
+            }
+            let res = writer.commit(vpath, 0, 0, 0o644);
             match res {
                 Ok(entry) => Response::from_data(Vec::new())
                     .with_status_code(StatusCode(200))

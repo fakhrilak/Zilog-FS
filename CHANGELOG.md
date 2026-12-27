@@ -3,6 +3,77 @@
 All notable changes to Zilog-FS are documented in this file.
 Convention: bump the version in `Cargo.toml` (e.g. `0.1.1` → `0.1.2`) on every build/release and add an entry here.
 
+## [0.2.31] - 2026-12-27
+### Fixed / Performance
+- **Hilangkan stall NFSv3 (`Input/output error (5)`) saat awal `rebalance` (`src/fs/cluster.rs`, `src/fs/io.rs`, `src/s3.rs`)**:
+  - Menghapus pemanggilan sinkron `reclaim_orphan_blocks()`, `compact_all_active_disks()`, dan `save_and_sync_peers()` (dump `redb` 539 MB) dari dalam `with_cached_mut` di awal `rebalance_online_with_options` yang sebelumnya memblokir semua `stat`/`ls`/`rsync` NFSv3 hingga timeout 30 detik.
+  - Mengubah `reclaim_orphan_blocks()` (`src/fs/io.rs`) dari `HashSet<u64>` (ratusan juta entry, >4 GiB RAM & beberapa menit CPU pada 700 GiB disk) menjadi **bitmap `Vec<u64>`** (~22 MiB & <150 ms).
+  - Menambahkan fast-path lock-free pada `/cluster/join` (`src/s3.rs`) untuk worker yang sudah `active` dengan endpoint & description identik (tanpa membuka/reload `redb` 539 MB atau menulis ulang `zilog-fs.toml`).
+- **Symlink tidak lagi dihitung sebagai `missing/0-replica` (`src/fs/cluster.rs`)**:
+  - `status()` dan `sync_cooperative()` kini melewati `entry.symlink_target.is_some()` sehingga symlink tidak lagi dilaporkan sebagai `missing/0-replica` maupun dicek ulang sebagai `UNRECOVERABLE` setiap `rebalance`/`sync`.
+- Menambahkan regression test `symlinks_are_not_counted_as_missing_and_rebalance_startup_never_blocks_reads` di `tests/online_rebalance.rs`.
+
+## [0.2.30] - 2026-12-27
+### Performance / Added / Fixed
+- **Online Lock-Free Rebalance ala HDFS Balancer (`src/fs/cluster.rs`, `src/config.rs`, `src/s3.rs`, `src/main.rs`)**:
+  - Mengubah `rebalance_online_with_options` / `rebalance_cooperative_with_options` menjadi protokol **2-fase lock-free copy-then-commit**:
+    - Fase 1 (lock `< 5 ms` dari cache RAM): pilih kandidat & alokasikan blok tujuan di bawah `IN_FLIGHT_UPLOADS`.
+    - Fase 2 (**tanpa cluster lock sama sekali**): stream-copy 4 MiB + verifikasi SHA-256 + **bandwidth throttle** (`rebalance_max_mb_per_sec` di `zilog-fs.toml`, live-reloaded tiap 2 detik tanpa restart, atau `--max-mb-per-sec` / `ZILOG_REBALANCE_MAX_MB_PER_SEC`).
+    - Fase 3 (lock `< 5 ms`): verifikasi file tidak berubah/dihapus selama copy (aman bila `rsync` menimpa/menghapus file secara paralel), swap pointer replika atomik, dan bebaskan blok lama.
+  - **Hardlink-aware rebalance**: deduplikasi hitungan beban `load` per `hardlink_id` dan memperbarui **semua sibling hardlink** secara atomik sebelum `free_extents` (mencegah dangling block pada file hardlink seperti `/repo/clouderaruntimerepo`).
+  - **Master Control API (`/cluster/rebalance`, `/cluster/rebalance/status`, `/cluster/rebalance/cancel`)**: `zilog-fs rebalance` otomatis berjalan di dalam proses Master menggunakan cache metadata di RAM (**0 ms reload `zilog-fs.meta`**) dengan fallback lokal bila Master tidak aktif, tetap terintegrasi penuh dengan `zilog-fs job list/log/cancel`.
+  - `compact_all_active_disk_holes_cooperative` kini juga menggunakan `with_cached_mut` (tanpa reload penuh `zilog-fs.meta` per batch).
+- Integration test baru di `tests/online_rebalance.rs` (3 test: rebalance paralel dengan concurrent write/overwrite tanpa stall & korupsi, hardlink sibling & dedup safety saat rebalance + delete, serta bandwidth throttle dari `rebalance_max_mb_per_sec`).
+
+## [0.2.29] - 2026-12-26
+### Added
+- **Dukungan Hardlink (`NFSPROC3_LINK`) & Symlink (`NFSPROC3_SYMLINK` / `READLINK`) penuh untuk OpenShift/`oc-mirror` & `rsync -H`** (`vendor/nfsserve`, `src/metadata.rs`, `src/fs/namespace.rs`, `src/fs/io.rs`, `src/fs/display.rs`, `src/nfs.rs`):
+  - Mengaktifkan `NFSPROC3_LINK` dan flag `FSF_LINK` di `vendor/nfsserve`, serta mengimplementasikan `link()`, `symlink()`, dan `readlink()` di `ZilogNfs`.
+  - Menambahkan field backwards-compatible `hardlink_id: Option<u64>` dan `symlink_target: Option<String>` di `FileEntry` (100% kompatibel dengan `zilog-fs.meta` `redb`/MessagePack lama saat restart/reboot).
+  - Hardlink berbagi blok/chunk fisik yang sama (**0 byte disk tambahan di worker**), memakai `fileid` (inode) & `nlink` yang sama (di-cache O(1) per versi metadata agar performa `ls`/`getattr` tetap cepat), dan aman saat delete/rename/overwrite (*copy-on-write*, blok hanya dibebaskan saat link terakhir dihapus).
+  - `zilog-fs du` / `count_under` kini menduplikasi-dedup ukuran file hardlink (dihitung 1× seperti `du` di ext4).
+- Integration test baru di `tests/hardlink_and_symlink.rs` (4 test: hardlink lintas direktori & reboot/delete safety, copy-on-write overwrite, symlink/readlink 0-block & reboot, serta backwards-compatibility MessagePack 9-field lama).
+
+## [0.2.28] - 2026-12-26
+### Performance / Fixed
+- **HDFS-Style Async / Non-Blocking Metadata Checkpoint (`src/metadata.rs`, `src/fs/mod.rs`)**:
+  - Saat `<config>.edits` mencapai ambang `EDIT_CHECKPOINT_BYTES` (32 MiB, override `ZILOG_EDIT_CHECKPOINT_BYTES`), master tidak lagi men-serialize dan menulis snapshot metadata penuh secara sinkron di dalam write lock `with_cached_mut`.
+  - Sekarang `append_edit_for_master()` merotasi `<config>.edits` → `<config>.edits.ckpt` secara atomik, mengambil snapshot clone memori di versi yang persis sama, lalu menulis `<config>.meta.ckpt.tmp` di background thread (`zilog-meta-ckpt`) **tanpa menahan lock**. Lock hanya diambil `< 1 ms` pada akhir swap atomik (`finish_async_checkpoint`) dan memperbarui `state.stamp.1` secara in-place sehingga `with_cached_readonly()` tidak pernah terblokir maupun memicu reload penuh.
+  - Crash-safe: `load_for_master()` me-replay `<config>.edits.ckpt` secara idempoten (skip `version <= self.version`) sebelum `<config>.edits`.
+- **Hapus `compact_all_active_disks()` sinkron dari jalur `commit()` / `put_file_shared()` / `put()` (`src/fs/io.rs`)**:
+  - Overwrite file saat upload/sync tidak lagi memindai seluruh metadata & mengirim HTTP truncate ke worker di dalam write lock; compaction tetap berjalan kooperatif lewat `rebalance` / `sync`.
+- **Configurable & Live-Reloadable `nfs_flush_idle_secs` (`src/config.rs`, `src/nfs.rs`)**:
+  - Menambahkan opsi `nfs_flush_idle_secs` di `/etc/zilog-fs/zilog-fs.toml` (default dinaikkan dari `3s` ke `15s`; override env `ZILOG_NFS_FLUSH_IDLE_SECS`; live-reload otomatis setiap 2 detik tanpa perlu rebuild maupun restart; `rename()` tetap flush cepat `100 ms`).
+  - Mencegah jeda sesaat (>3 detik) di tengah transfer file besar `rsync` memicu commit prematur dan fallback hydrate ke disk lokal (`stage-*.bin`) yang sebelumnya menyebabkan NFS timeout 30 detik.
+- Integration test baru di `tests/async_metadata_checkpoint.rs` (3 test) dan `tests/nfs_direct_streaming.rs` (`mid_stream_pause_respects_nfs_flush_idle_secs_without_local_stage` + live reload `nfs_flush_idle_secs`).
+
+## [0.2.27] - 2026-12-26
+### Fixed
+- **Menghilangkan livelock `NFS3ERR_JUKEBOX` permanen (`rsync blocked for more than 122 seconds` di `nfs_wb_all`)** (`src/nfs.rs`):
+  - Sebelumnya jika RPC `WRITE` baru masuk saat `schedule_flush` sedang men-commit `StreamState`, `write()` menaikkan `cur.seq` sehingga saat `commit()` selesai, `st.committed = true` terset namun pengecekan `cur.seq == seq` gagal dan entry tidak dihapus dari `self.staged`. Akibatnya seluruh `WRITE` berikutnya pada file tersebut terus mengembalikan `NFS3ERR_JUKEBOX` selamanya.
+  - Sekarang begitu `StreamState` berhasil di-commit, entry selalu dihapus dari `self.staged` berdasarkan identitas pointer `Arc::ptr_eq` sehingga retry `WRITE` berikutnya langsung membuka file baru yang sudah ter-commit dengan bersih.
+
+## [0.2.26] - 2026-12-26
+### Performance
+- **Menghilangkan drop kecepatan ke KB/s akibat backoff `NFS3ERR_JUKEBOX` (5 detik) pada streaming NFSv3** (`src/nfs.rs`):
+  - Sebelumnya `write()` hanya menunggu `250ms` sebelum mengembalikan `NFS3ERR_JUKEBOX` saat 2 chunk antre penuh, yang memicu penalty backoff 5–30 detik di kernel NFS Linux (`rpciod`) dan dapat memblokir paket penutup *hole* di chunk terdepan.
+  - Sekarang: (1) paket pada chunk terdepan (`rel < chunk_bytes`) **tidak pernah** diblokir oleh `over_pending`/`over_global_ram` agar *hole* out-of-order selalu segera tertutup dan drain lancar, (2) antrean per-file & window diperluas dari `2` ke `4` chunk (tetap dibatasi keras oleh `nfs_max_stream_ram_mb`), dan (3) waktu tunggu `uploader_done` sebelum `JUKEBOX` dinaikkan dari `250ms` ke `3000ms` (masih jauh di bawah timeout `timeo=100` = 10 detik).
+
+## [0.2.25] - 2026-12-26
+### Performance / Fixed
+- **S3 Single `PUT` & Multipart Upload kini streaming langsung lewat `SharedStreamWriter` (`src/s3.rs`)**:
+  - **Single `PUT`**: tidak lagi memuat seluruh body HTTP ke RAM (`read_to_end`) atau menahan `lock_cluster` selama upload; kini di-stream per chunk (`batch_size_mb`) langsung ke disk/worker (**0 byte disk lokal**, maks 1 chunk di RAM, dan auto-rollback blok jika client putus / `IncompleteBody`).
+  - **Multipart Upload (`CompleteMultipartUpload`)**: tidak lagi menyalin ulang semua part menjadi `assembled.bin` (menghemat 50% disk & menghilangkan copy lokal ganda); tiap `part_*` langsung di-stream ke `SharedStreamWriter` lalu langsung dihapus satu per satu.
+  - Direktori staging multipart kini mengikuti `tmp_dir` dari `zilog-fs.toml` (bukan hardcode `/tmp`) dan membersihkan folder `mpu-<dead_pid>-*` yang tertinggal saat startup `serve_master()`.
+- Integration test baru di `tests/s3_streaming.rs` (`s3_single_put_streams_multi_chunk_with_zero_tmp_files`, `s3_multipart_complete_streams_without_assembled_bin_and_cleans_up`, `s3_single_put_incomplete_body_rolls_back_cleanly`).
+
+## [0.2.24] - 2026-12-26
+### Fixed
+- **Menghilangkan race condition `write()` vs `schedule_flush()` commit yang mengembalikan `NFS3ERR_IO` diam-diam (`close failed: Input/output error (5)`)** (`src/nfs.rs`):
+  - Sebelumnya saat `rsync` mengalami jeda >2 detik lalu `WRITE` baru masuk bersamaan dengan task `schedule_flush` yang sedang men-commit & menghapus entry dari `self.staged`, `write()` belum menaikkan `seq` sebelum menunggu lock `state_arc`, sehingga setelah commit selesai `guard.get_mut(&vpath)` bernilai `None` dan langsung mengembalikan `NFS3ERR_IO`.
+  - Sekarang `write()` menaikkan `s.seq` secara atomik *sebelum* operasi async agar flush yang sedang berjalan membatalkan penghapusan; jika entry sudah telanjur ter-commit, `write()` mengembalikan `NFS3ERR_JUKEBOX` (retryable) alih-alih `NFS3ERR_IO`, dan idle debounce `write()` dinaikkan dari `2s` ke `3s`.
+- Menambahkan test regresi `write_racing_with_flush_commit_never_returns_eio` di `tests/nfs_direct_streaming.rs`.
+
 ## [0.2.23] - 2026-12-26
 ### Fixed
 - **Deteksi retransmit RPC `WRITE` identik di NFSv3 agar tidak memicu `spill_stream_to_local` multi-GB dan timeout `close failed: Input/output error (5)`** (`src/nfs.rs`):

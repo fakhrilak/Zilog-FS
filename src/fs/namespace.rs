@@ -15,6 +15,19 @@ impl ZilogFs {
 
         if let Some(existing) = self.metadata.files.get(&vpath) {
             check_posix_perm(existing.uid, existing.gid, existing.mode, true, &vpath)?;
+            // If this is a hardlink and another live (non-.Trash) hardlink still exists,
+            // unlink this entry directly without moving a redundant copy into `.Trash/` so
+            // `nlink` decrements accurately and shared blocks stay untouched.
+            if let Some(hl_id) = existing.hardlink_id
+                && self.metadata.files.values().any(|other| {
+                    other.virtual_path != vpath
+                        && !other.virtual_path.starts_with(".Trash/")
+                        && other.hardlink_id == Some(hl_id)
+                })
+            {
+                self.delete_permanent(&vpath)?;
+                return Ok(true);
+            }
         }
         let Some(mut entry) = self.metadata.files.remove(&vpath) else {
             return self.rmdir(&vpath).map(|()| true);
@@ -83,8 +96,16 @@ impl ZilogFs {
 
         // Single-file delete: blocks are freed exactly, so skip the O(total blocks)
         // `reclaim_orphan_blocks` scan and the full SQLite snapshot; append one edit instead.
-        self.free_entry_blocks(&entry);
-        self.compact_all_active_disks();
+        let is_shared_hardlink = entry.hardlink_id.is_some_and(|hl_id| {
+            self.metadata
+                .files
+                .values()
+                .any(|other| other.hardlink_id == Some(hl_id))
+        });
+        if !is_shared_hardlink {
+            self.free_entry_blocks(&entry);
+            self.compact_all_active_disks();
+        }
         self.save_delete_file_and_sync_peers(&vpath)?;
         Ok(())
     }
@@ -227,7 +248,11 @@ impl ZilogFs {
 
         if let Some(mut entry) = self.metadata.files.remove(&src) {
             if let Some(old_dst) = self.metadata.files.remove(&dst) {
-                self.free_entry_blocks(&old_dst);
+                let same_hardlink =
+                    entry.hardlink_id.is_some() && entry.hardlink_id == old_dst.hardlink_id;
+                if !same_hardlink {
+                    self.free_entry_blocks(&old_dst);
+                }
             }
             entry.virtual_path = dst.clone();
             self.ensure_parent_dirs(&dst);
@@ -286,6 +311,79 @@ impl ZilogFs {
         self.reclaim_orphan_blocks();
         self.save_and_sync_peers()?;
         Ok(())
+    }
+
+    /// Creates a hard link at `dst_path` sharing the exact underlying blocks/chunks of `src_path`
+    /// with zero extra disk usage. Both entries carry the same `hardlink_id` (matching `src`'s
+    /// deterministic `stable_path_fileid` so NFSv3 clients keep the same inode).
+    pub fn hardlink(&mut self, src_path: &str, dst_path: &str) -> Result<FileEntry> {
+        let src = normalize_virtual_path(src_path)?;
+        let dst = normalize_virtual_path(dst_path)?;
+        if src == dst {
+            return Err(ZilogError::InvalidPath(format!(
+                "cannot hardlink '{src}' to itself"
+            )));
+        }
+        self.check_parent_dirs_exec(&src)?;
+        self.check_parent_dirs_exec(&dst)?;
+        if self.metadata.files.contains_key(&dst) || self.metadata.dirs.contains_key(&dst) {
+            return Err(ZilogError::InvalidPath(format!(
+                "destination already exists: {dst}"
+            )));
+        }
+        let Some(mut src_entry) = self.metadata.files.get(&src).cloned() else {
+            return Err(ZilogError::FileNotFound(src));
+        };
+        let assigned_new_id = src_entry.hardlink_id.is_none();
+        let hl_id = src_entry
+            .hardlink_id
+            .unwrap_or_else(|| crate::metadata::stable_path_fileid(&src));
+        if assigned_new_id {
+            src_entry.hardlink_id = Some(hl_id);
+            self.metadata.files.insert(src.clone(), src_entry.clone());
+            self.save_file_and_sync_peers(&src, true)?;
+        }
+        let mut dst_entry = src_entry;
+        dst_entry.virtual_path = dst.clone();
+        self.metadata.files.insert(dst.clone(), dst_entry.clone());
+        self.ensure_parent_dirs(&dst);
+        self.save_file_and_sync_peers(&dst, true)?;
+        Ok(dst_entry)
+    }
+
+    /// Creates a symbolic link at `link_path` pointing to `target` (0 blocks allocated on workers).
+    pub fn create_symlink(
+        &mut self,
+        link_path: &str,
+        target: &str,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    ) -> Result<FileEntry> {
+        let vpath = normalize_virtual_path(link_path)?;
+        self.check_parent_dirs_exec(&vpath)?;
+        if self.metadata.files.contains_key(&vpath) || self.metadata.dirs.contains_key(&vpath) {
+            return Err(ZilogError::InvalidPath(format!(
+                "destination already exists: {vpath}"
+            )));
+        }
+        let entry = FileEntry {
+            virtual_path: vpath.clone(),
+            size: target.len() as u64,
+            sha256: String::new(),
+            version: 1,
+            uid,
+            gid,
+            mode,
+            replica_blocks: std::collections::BTreeMap::new(),
+            chunks: Vec::new(),
+            hardlink_id: None,
+            symlink_target: Some(target.to_string()),
+        };
+        self.metadata.files.insert(vpath.clone(), entry.clone());
+        self.ensure_parent_dirs(&vpath);
+        self.save_file_and_sync_peers(&vpath, true)?;
+        Ok(entry)
     }
 
     /// Returns metadata for a directory (including root `""`), defaulting to `0755 root:root`.

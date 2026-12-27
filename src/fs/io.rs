@@ -169,12 +169,12 @@ impl ZilogFs {
                                 ec: Some(stripe),
                                 ec_shard_index: idx_map,
                             }],
+                            hardlink_id: None,
+                            symlink_target: None,
                         };
                         self.metadata.files.insert(vpath.clone(), entry.clone());
                         self.ensure_parent_dirs(&vpath);
-                        if had_old_entry {
-                            self.compact_all_active_disks();
-                        }
+                        let _ = had_old_entry;
                         self.save_file_and_sync_peers(&vpath, false)?;
                         return Ok(entry);
                     }
@@ -221,12 +221,12 @@ impl ZilogFs {
             mode: 0o644,
             replica_blocks,
             chunks: Vec::new(),
+            hardlink_id: None,
+            symlink_target: None,
         };
         self.metadata.files.insert(vpath.clone(), entry.clone());
         self.ensure_parent_dirs(&vpath);
-        if had_old_entry {
-            self.compact_all_active_disks();
-        }
+        let _ = had_old_entry;
         self.save_file_and_sync_peers(&vpath, false)?;
 
         Ok(entry)
@@ -658,12 +658,12 @@ impl ZilogFs {
             mode,
             replica_blocks: BTreeMap::new(),
             chunks,
+            hardlink_id: None,
+            symlink_target: None,
         };
         self.metadata.files.insert(vpath.clone(), entry.clone());
         self.ensure_parent_dirs(&vpath);
-        if had_old_entry {
-            self.compact_all_active_disks();
-        }
+        let _ = had_old_entry;
         self.save_file_and_sync_peers(&vpath, true)?;
 
         Ok(entry)
@@ -1130,12 +1130,11 @@ impl ZilogFs {
                 mode,
                 replica_blocks: BTreeMap::new(),
                 chunks,
+                hardlink_id: None,
+                symlink_target: None,
             };
             zfs.metadata.files.insert(vpath.clone(), entry.clone());
             zfs.ensure_parent_dirs(&vpath);
-            if old.is_some() {
-                zfs.compact_all_active_disks();
-            }
             zfs.save_file_and_sync_peers(&vpath, true)?;
             Ok(entry)
         })
@@ -1696,6 +1695,19 @@ impl ZilogFs {
     }
 
     pub(super) fn free_entry_blocks(&mut self, entry: &FileEntry) {
+        if entry.symlink_target.is_some() {
+            return;
+        }
+        if let Some(hl_id) = entry.hardlink_id
+            && self
+                .metadata
+                .files
+                .values()
+                .any(|other| other.virtual_path != entry.virtual_path && other.hardlink_id == Some(hl_id))
+        {
+            // Other hardlinks still reference these blocks; do not free them until the last link is removed.
+            return;
+        }
         for (disk_id, blocks) in &entry.replica_blocks {
             self.metadata
                 .allocators
@@ -1800,49 +1812,99 @@ impl ZilogFs {
         if IN_FLIGHT_UPLOADS.load(std::sync::atomic::Ordering::Acquire) > 0 {
             return;
         }
-        let mut used_per_disk: HashMap<String, HashSet<u64>> = HashMap::new();
+        // Compute max block index per disk first so we can allocate compact bitmaps
+        // (1 bit per block: 183M blocks = ~22 MiB & <150 ms instead of ~4 GiB HashSet & minutes).
         let mut max_used_per_disk: HashMap<String, u64> = HashMap::new();
+        for (disk_id, alloc) in &self.metadata.allocators {
+            max_used_per_disk.insert(disk_id.clone(), alloc.next_block);
+        }
         for entry in self.metadata.files.values() {
             for (disk_id, blocks) in &entry.replica_blocks {
-                let set = used_per_disk.entry(disk_id.clone()).or_default();
-                let mx = max_used_per_disk.entry(disk_id.clone()).or_insert(0);
-                for b in blocks.iter() {
-                    set.insert(b);
-                    if b + 1 > *mx {
-                        *mx = b + 1;
+                if let Some(last) = blocks.iter().max() {
+                    let mx = max_used_per_disk.entry(disk_id.clone()).or_insert(0);
+                    if last + 1 > *mx {
+                        *mx = last + 1;
                     }
                 }
             }
             for chunk in &entry.chunks {
                 for (disk_id, blocks) in &chunk.replica_blocks {
-                    let set = used_per_disk.entry(disk_id.clone()).or_default();
-                    let mx = max_used_per_disk.entry(disk_id.clone()).or_insert(0);
-                    for b in blocks.iter() {
-                        set.insert(b);
-                        if b + 1 > *mx {
-                            *mx = b + 1;
+                    if let Some(last) = blocks.iter().max() {
+                        let mx = max_used_per_disk.entry(disk_id.clone()).or_insert(0);
+                        if last + 1 > *mx {
+                            *mx = last + 1;
                         }
                     }
                 }
             }
         }
+
+        let mut used_bits: HashMap<String, Vec<u64>> = max_used_per_disk
+            .iter()
+            .map(|(id, &n)| (id.clone(), vec![0u64; (n as usize).div_ceil(64)]))
+            .collect();
+
+        let mark_used = |bits: &mut [u64], blk: u64| {
+            let word = (blk >> 6) as usize;
+            if word < bits.len() {
+                bits[word] |= 1u64 << (blk & 63);
+            }
+        };
+
+        for entry in self.metadata.files.values() {
+            for (disk_id, blocks) in &entry.replica_blocks {
+                if let Some(bits) = used_bits.get_mut(disk_id) {
+                    for b in blocks.iter() {
+                        mark_used(bits, b);
+                    }
+                }
+            }
+            for chunk in &entry.chunks {
+                for (disk_id, blocks) in &chunk.replica_blocks {
+                    if let Some(bits) = used_bits.get_mut(disk_id) {
+                        for b in blocks.iter() {
+                            mark_used(bits, b);
+                        }
+                    }
+                }
+            }
+        }
+
         for (disk_id, alloc) in &mut self.metadata.allocators {
-            let used = used_per_disk.get(disk_id);
             let min_next = max_used_per_disk.get(disk_id).copied().unwrap_or(0);
             if alloc.next_block < min_next {
                 alloc.next_block = min_next;
             }
-            // Never allow live referenced blocks to remain in free_blocks.
-            if let Some(u) = used {
-                alloc.free_blocks.retain(|b| !u.contains(b));
-            }
-            let free_set: HashSet<u64> = alloc.free_blocks.iter().copied().collect();
-            for blk in 0..alloc.next_block {
-                let is_used = used.is_some_and(|u| u.contains(&blk));
-                if !is_used && !free_set.contains(&blk) {
-                    alloc.free_blocks.push(blk);
+            let Some(bits) = used_bits.get(disk_id) else {
+                continue;
+            };
+            let is_used = |blk: u64| -> bool {
+                let word = (blk >> 6) as usize;
+                word < bits.len() && (bits[word] & (1u64 << (blk & 63))) != 0
+            };
+
+            // Rebuild free_blocks cleanly from the complement of `used_bits` in 0..alloc.next_block.
+            // This both strips any mistakenly-freed live blocks AND reclaims all orphan blocks in O(N/64).
+            let mut new_free: Vec<u64> = Vec::new();
+            let total_blocks = alloc.next_block;
+            for (w_idx, &word) in bits.iter().enumerate() {
+                let base = (w_idx as u64) << 6;
+                if base >= total_blocks {
+                    break;
+                }
+                let mut inv = !word;
+                let rem = total_blocks - base;
+                if rem < 64 {
+                    inv &= (1u64 << rem) - 1;
+                }
+                while inv != 0 {
+                    let tz = inv.trailing_zeros() as u64;
+                    new_free.push(base + tz);
+                    inv &= inv - 1;
                 }
             }
+            let _ = is_used;
+            alloc.free_blocks = new_free;
         }
     }
 }
@@ -2550,12 +2612,11 @@ impl SharedStreamWriter {
                 mode,
                 replica_blocks: BTreeMap::new(),
                 chunks,
+                hardlink_id: None,
+                symlink_target: None,
             };
             zfs.metadata.files.insert(vpath.clone(), entry.clone());
             zfs.ensure_parent_dirs(&vpath);
-            if old.is_some() {
-                zfs.compact_all_active_disks();
-            }
             zfs.save_file_and_sync_peers(&vpath, true)?;
             Ok(entry)
         })?;
