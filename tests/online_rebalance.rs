@@ -294,3 +294,163 @@ fn symlinks_are_not_counted_as_missing_and_rebalance_startup_never_blocks_reads(
     );
 }
 
+#[test]
+fn online_rebalance_with_compaction_parallel_rw_no_stall_and_shrinks_blk() {
+    let (dir, cfg_path, disks) = setup_cluster(2, 1);
+
+    // Seed 24 x 512 KiB files (12 MiB) across disk0 & disk1 + hardlink pair.
+    let mut expected: Vec<(String, Vec<u8>)> = Vec::new();
+    {
+        let mut zfs = ZilogFs::open(&cfg_path).unwrap();
+        for i in 0..24u8 {
+            let vp = format!("/cmp/file_{i:02}.bin");
+            let data: Vec<u8> = (0..(512 * 1024))
+                .map(|j| ((j as u8).wrapping_mul(29)).wrapping_add(i))
+                .collect();
+            zfs.put(&vp, &data).unwrap();
+            expected.push((vp, data));
+        }
+        zfs.hardlink("/cmp/file_00.bin", "/cmp/file_00_hl.bin")
+            .unwrap();
+        expected.push(("/cmp/file_00_hl.bin".into(), expected[0].1.clone()));
+    }
+
+    let blk0_before = std::fs::metadata(disks[0].join("zilog.blk")).unwrap().len();
+    let blk1_before = std::fs::metadata(disks[1].join("zilog.blk")).unwrap().len();
+
+    // Add disk2.
+    let d2 = dir.path().join("disk2");
+    std::fs::create_dir_all(&d2).unwrap();
+    {
+        let mut zfs = ZilogFs::open(&cfg_path).unwrap();
+        zfs.recom("disk2", Some(d2)).unwrap();
+    }
+
+    // Run FULL online rebalance + lock-free compaction (`skip_compact = false`) in background.
+    let done = Arc::new(AtomicBool::new(false));
+    let done_bg = Arc::clone(&done);
+    let cfg_bg = cfg_path.clone();
+    let reb = std::thread::spawn(move || {
+        let rep = ZilogFs::rebalance_online_with_options(&cfg_bg, false, Some(25), false, None);
+        done_bg.store(true, Ordering::Release);
+        rep
+    });
+
+    // Concurrently write, overwrite, and read while both rebalance AND compaction run.
+    let mut par_expected: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut max_op_latency = Duration::ZERO;
+    for i in 0..10u8 {
+        let t0 = Instant::now();
+        let vp = format!("/cmp_par/new_{i:02}.bin");
+        let data = vec![0x50u8.wrapping_add(i); 128 * 1024];
+        let tmp = dir.path().join(format!("cmp_par_{i}.tmp"));
+        std::fs::write(&tmp, &data).unwrap();
+        ZilogFs::put_file_shared(&cfg_path, &vp, &tmp, 0, 0, 0o644).unwrap();
+        // Concurrent read probe
+        let read_back = ZilogFs::with_cached_readonly(&cfg_path, |ro| ro.get("/cmp/file_00_hl.bin"))
+            .unwrap();
+        assert_eq!(read_back, expected[0].1);
+        let dt = t0.elapsed();
+        if dt > max_op_latency {
+            max_op_latency = dt;
+        }
+        par_expected.push((vp, data));
+    }
+
+    let rep = reb.join().unwrap().unwrap();
+    assert!(rep.replicas_moved > 0, "expected replicas moved");
+    assert!(
+        rep.blocks_compacted > 0,
+        "expected online compaction to compact holes"
+    );
+    assert!(
+        max_op_latency < Duration::from_secs(3),
+        "concurrent R/W should not stall during online rebalance + compaction (max={max_op_latency:?})"
+    );
+
+    let blk0_after = std::fs::metadata(disks[0].join("zilog.blk")).unwrap().len();
+    let blk1_after = std::fs::metadata(disks[1].join("zilog.blk")).unwrap().len();
+    assert!(
+        blk0_after + blk1_after < blk0_before + blk1_before + 10 * 128 * 1024,
+        "compaction should reclaim/shrink holes on disk0/disk1 (before={} after={})",
+        blk0_before + blk1_before,
+        blk0_after + blk1_after
+    );
+
+    // Cold reopen verification: 100% byte-for-byte integrity across all files + hardlinks.
+    let ro = ZilogFs::open_readonly(&cfg_path).unwrap();
+    let st = ro.status();
+    assert_eq!(st.missing_files, 0);
+    assert_eq!(st.under_replicated_files, 0);
+    for (vp, want) in expected.iter().chain(par_expected.iter()) {
+        let got = ro.get(vp).unwrap();
+        assert_eq!(&got, want, "data mismatch on {vp} after online compaction");
+    }
+}
+
+#[test]
+fn online_compaction_mid_cancel_leaves_zero_missing_blocks() {
+    let (dir, cfg_path, _disks) = setup_cluster(2, 2);
+
+    // Seed 40 x 1 MiB files (rf=2 -> 40 MiB on BOTH disk0 and disk1), then delete alternating
+    // files (0, 2, 4, ..., 38) to create 20 MiB of real internal holes (> 1 batch of 16 MiB)
+    // on both disks so online compaction spans multiple batches.
+    let mut surviving: Vec<(String, Vec<u8>)> = Vec::new();
+    {
+        let mut zfs = ZilogFs::open(&cfg_path).unwrap();
+        for i in 0..40u8 {
+            let vp = format!("/cancel_cmp/f_{i:02}.bin");
+            let data: Vec<u8> = (0..(1024 * 1024))
+                .map(|j| ((j as u8).wrapping_mul(19)).wrapping_add(i))
+                .collect();
+            zfs.put(&vp, &data).unwrap();
+            if i % 2 == 1 {
+                surviving.push((vp, data));
+            }
+        }
+        for i in (0..40u8).step_by(2) {
+            zfs.delete_permanent(&format!("/cancel_cmp/f_{i:02}.bin"))
+                .unwrap();
+        }
+    }
+
+    // Run throttled online compaction (4 MiB/s) in background and cancel right in the middle.
+    zilog_fs::jobs::clear_cancel();
+    let cfg_bg = cfg_path.clone();
+    let handle = std::thread::spawn(move || {
+        ZilogFs::compact_all_active_disk_holes_online(&cfg_bg, Some(4), None)
+    });
+
+    std::thread::sleep(Duration::from_millis(300));
+    zilog_fs::jobs::request_cancel();
+    let res = handle.join().unwrap();
+    zilog_fs::jobs::clear_cancel();
+
+    assert!(
+        matches!(res, Err(zilog_fs::ZilogError::Cancelled(_))),
+        "expected graceful Cancelled mid-compaction, got {res:?}"
+    );
+
+    // Cold reopen: must have ZERO missing/under-replicated blocks and 100% intact data.
+    let ro = ZilogFs::open_readonly(&cfg_path).unwrap();
+    let st = ro.status();
+    assert_eq!(st.missing_files, 0, "mid-cancel compaction must not cause missing blocks");
+    assert_eq!(st.under_replicated_files, 0);
+    for (vp, want) in &surviving {
+        let got = ro.get(vp).unwrap();
+        assert_eq!(&got, want, "data corruption on {vp} after mid-cancel compaction");
+    }
+
+    // Resuming compaction to completion after cancel must also succeed with 0 missing blocks.
+    let _moved = ZilogFs::compact_all_active_disk_holes_online(&cfg_path, None, None).unwrap();
+    let ro2 = ZilogFs::open_readonly(&cfg_path).unwrap();
+    let st2 = ro2.status();
+    assert_eq!(st2.missing_files, 0);
+    assert_eq!(st2.under_replicated_files, 0);
+    for (vp, want) in &surviving {
+        let got = ro2.get(vp).unwrap();
+        assert_eq!(&got, want, "data mismatch on {vp} after resumed compaction");
+    }
+    let _ = dir;
+}
+

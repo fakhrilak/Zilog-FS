@@ -3,6 +3,16 @@
 All notable changes to Zilog-FS are documented in this file.
 Convention: bump the version in `Cargo.toml` (e.g. `0.1.1` → `0.1.2`) on every build/release and add an entry here.
 
+## [0.2.34] - 2026-12-27
+### Performance / Added
+- **2-Phase Lock-Free & Throttled Online Compaction (`src/fs/cluster.rs`)**:
+  - Mengubah `compact_all_active_disk_holes_cooperative` → `compact_all_active_disk_holes_online` menjadi protokol **2-fase copy-then-swap tanpa menahan lock saat copy disk**:
+    - Fase 1 (lock `< 5 ms`, di bawah `IN_FLIGHT_UPLOADS`): reservasi hingga `4.096` slot bebas rendah (`16 MiB`) dan catat SHA-256 pemilik immutable untuk tiap `src_blk` ekor (menjaga `src_blk` tetap aktif untuk pembaca paralel).
+    - Fase 2 (**100% tanpa cluster lock**): salin blok `src_blk -> dst_blk` pada worker tanpa truncate, dibatasi oleh `rebalance_max_mb_per_sec` (live-reloaded).
+    - Fase 3 (lock `< 5 ms`): verifikasi SHA-256 pemilik tidak berubah (mencegah race bila file dihapus & blok dialokasi ulang saat Fase 2), swap pointer atomik termasuk semua hardlink sibling, simpan lewat incremental edit log (`save_file_and_sync_peers`, tanpa dump `redb` penuh per batch), lalu `compact_tail` & truncate `zilog.blk`.
+  - Sekarang `zilog-fs rebalance` (dengan compaction penuh, **tanpa perlu `--no-compact`**) aman dijalankan secara paralel bersama `rsync`, NFSv3, maupun S3 tanpa berdampak ke user.
+- Menambahkan regression test `online_rebalance_with_compaction_parallel_rw_no_stall_and_shrinks_blk` dan `online_compaction_mid_cancel_leaves_zero_missing_blocks` di `tests/online_rebalance.rs`.
+
 ## [0.2.33] - 2026-12-27
 ### Performance
 - **Batch planning untuk Online Rebalance (`src/fs/cluster.rs`)**:
