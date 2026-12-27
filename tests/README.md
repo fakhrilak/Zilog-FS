@@ -14,14 +14,27 @@ Production-grade verification suite for Zilog-FS. **Run `tests/e2e/run_all.sh` (
 # Run Rust integration test suites (use /data/01/cargo-target on zilog-cloud)
 CARGO_TARGET_DIR=/data/01/cargo-target cargo test -j 2
 
-# Run full live-cluster E2E test suite (no cargo compile step)
+# Show menu / list of all test IDs (default when run with no args)
 /root/Zilog-FS/tests/e2e/run_all.sh
+/root/Zilog-FS/tests/e2e/run_all.sh --list
+
+# Interactive menu prompt
+/root/Zilog-FS/tests/e2e/run_all.sh --menu
+
+# Run full live-cluster E2E test suite (explicit --all or all)
+/root/Zilog-FS/tests/e2e/run_all.sh --all
+
+# Run specific test(s) by ID or keyword
+/root/Zilog-FS/tests/e2e/run_all.sh 03
+/root/Zilog-FS/tests/e2e/run_all.sh 01,03,14
+/root/Zilog-FS/tests/e2e/run_all.sh --id 01,20
+/root/Zilog-FS/tests/e2e/run_all.sh rebalance
 
 # Include master restart recovery check
-ALLOW_RESTART_TEST=1 /root/Zilog-FS/tests/e2e/run_all.sh
+ALLOW_RESTART_TEST=1 /root/Zilog-FS/tests/e2e/run_all.sh --all
 
 # Include chaos wipe-and-recover monkey test
-ALLOW_MONKEY_TEST=1 MONKEY_ROUNDS=1 /root/Zilog-FS/tests/e2e/run_all.sh
+ALLOW_MONKEY_TEST=1 MONKEY_ROUNDS=1 /root/Zilog-FS/tests/e2e/run_all.sh --all
 
 # Clean all test files/folders created by test scripts
 /root/Zilog-FS/tests/e2e/clean.sh
