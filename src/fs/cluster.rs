@@ -3047,7 +3047,9 @@ impl ZilogFs {
         use sha2::{Digest, Sha256};
 
         const STREAM_BYTES: usize = 4 * 1024 * 1024;
-        const YIELD_MS: u64 = 15;
+        const YIELD_MS: u64 = 2;
+        const PLAN_BATCH_MAX_MOVES: usize = 128;
+        const PLAN_BATCH_MAX_BYTES: u64 = 256 * 1024 * 1024;
         const CFG_RELOAD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
         struct InFlightGuard;
@@ -3134,8 +3136,9 @@ impl ZilogFs {
                 last_cfg_check = std::time::Instant::now();
             }
 
-            // Phase 1: Lock-free planning (`with_cached_readonly` — zero reload, zero blocking of NFS/S3).
-            let plan = Self::with_cached_readonly(cfg_path, |ro| {
+            // Phase 1: Lock-free batch planning (`with_cached_readonly` — 1 scan yields up to
+            // 128 moves / 256 MiB, avoiding O(N_files) metadata scans per small file).
+            let plan_batch = Self::with_cached_readonly(cfg_path, |ro| {
                 let active_ids: Vec<String> = ro
                     .config
                     .active_disks()
@@ -3143,7 +3146,7 @@ impl ZilogFs {
                     .map(|d| d.id.clone())
                     .collect();
                 if active_ids.len() < 2 {
-                    return Ok(None);
+                    return Ok(Vec::new());
                 }
                 let block_size = ro.config.block_size;
                 let mut load: HashMap<String, usize> =
@@ -3202,11 +3205,14 @@ impl ZilogFs {
                 });
 
                 for (cur_gap, max_id, min_id) in pairs {
-                    let max_load = load[&max_id];
-                    let min_load = load[&min_id];
+                    let Some(dst_disk) = ro.config.disk_by_id(&min_id).cloned() else {
+                        continue;
+                    };
+                    let mut cur_max = load[&max_id];
+                    let mut cur_min = load[&min_id];
                     let min_host = disk_host.get(&min_id).map(String::as_str).unwrap_or("");
                     let mut seen_hl_scan: HashSet<u64> = HashSet::new();
-                    let mut best: Option<(usize, &str, Option<usize>, u64, &str, usize)> = None;
+                    let mut cands: Vec<(usize, &str, Option<usize>, u64, &str)> = Vec::new();
 
                     for entry in ro.metadata.files.values() {
                         if entry.symlink_target.is_some() || entry.size == 0 {
@@ -3234,18 +3240,14 @@ impl ZilogFs {
                                 continue;
                             }
                             let b = blocks.len();
-                            let new_gap = (max_load - b).abs_diff(min_load + b);
-                            if new_gap < cur_gap
-                                && best.is_none_or(|(bg, _, _, _, _, _)| new_gap < bg)
-                                && !skipped.contains(&(entry.virtual_path.clone(), None))
+                            if b < cur_gap && !skipped.contains(&(entry.virtual_path.clone(), None))
                             {
-                                best = Some((
-                                    new_gap,
+                                cands.push((
+                                    b,
                                     entry.virtual_path.as_str(),
                                     None,
                                     entry.size,
                                     entry.sha256.as_str(),
-                                    b,
                                 ));
                             }
                         } else {
@@ -3270,32 +3272,42 @@ impl ZilogFs {
                                     continue;
                                 }
                                 let b = blocks.len();
-                                let new_gap = (max_load - b).abs_diff(min_load + b);
-                                if new_gap < cur_gap
-                                    && best.is_none_or(|(bg, _, _, _, _, _)| new_gap < bg)
+                                if b < cur_gap
                                     && !skipped.contains(&(entry.virtual_path.clone(), Some(c_idx)))
                                 {
-                                    best = Some((
-                                        new_gap,
+                                    cands.push((
+                                        b,
                                         entry.virtual_path.as_str(),
                                         Some(c_idx),
                                         c.size,
                                         c.sha256.as_str(),
-                                        b,
                                     ));
                                 }
                             }
                         }
                     }
 
-                    if let Some((_, vp, c_idx, sz, sha, b)) = best {
+                    if cands.is_empty() {
+                        continue;
+                    }
+                    // Largest eligible replicas first to converge balance in minimum moves.
+                    cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+
+                    let mut batch = Vec::new();
+                    let mut batch_bytes = 0u64;
+                    for (b, vp, c_idx, sz, sha) in cands {
+                        if cur_max < b {
+                            continue;
+                        }
+                        let gap_before = cur_max.abs_diff(cur_min);
+                        let gap_after = (cur_max - b).abs_diff(cur_min + b);
+                        if gap_after >= gap_before {
+                            continue;
+                        }
                         let entry = ro.metadata.files.get(vp).unwrap();
                         let rep_map = match c_idx {
                             None => entry.replica_blocks.clone(),
                             Some(idx) => entry.chunks[idx].replica_blocks.clone(),
-                        };
-                        let Some(dst_disk) = ro.config.disk_by_id(&min_id).cloned() else {
-                            continue;
                         };
                         let src_disks: HashMap<String, DiskConfig> = rep_map
                             .keys()
@@ -3306,27 +3318,46 @@ impl ZilogFs {
                                     .map(|d| (id.clone(), d.clone()))
                             })
                             .collect();
-                        return Ok(Some((
-                            max_id,
-                            min_id,
+                        let snap_max = cur_max;
+                        let snap_min = cur_min;
+                        cur_max -= b;
+                        cur_min += b;
+                        batch_bytes = batch_bytes.saturating_add(sz);
+                        batch.push((
+                            max_id.clone(),
+                            min_id.clone(),
                             vp.to_string(),
                             c_idx,
                             sz,
                             sha.to_string(),
                             b,
-                            max_load,
-                            min_load,
+                            snap_max,
+                            snap_min,
                             block_size,
                             rep_map,
-                            dst_disk,
+                            dst_disk.clone(),
                             src_disks,
-                        )));
+                        ));
+                        if batch.len() >= PLAN_BATCH_MAX_MOVES
+                            || batch_bytes >= PLAN_BATCH_MAX_BYTES
+                            || cur_max <= cur_min + 1
+                        {
+                            break;
+                        }
+                    }
+
+                    if !batch.is_empty() {
+                        return Ok(batch);
                     }
                 }
-                Ok(None)
+                Ok(Vec::new())
             })?;
 
-            let Some((
+            if plan_batch.is_empty() {
+                break;
+            }
+
+            for (
                 max_id,
                 min_id,
                 vpath,
@@ -3340,10 +3371,16 @@ impl ZilogFs {
                 src_rep_map,
                 dst_disk,
                 src_disks,
-            )) = plan
-            else {
-                break;
-            };
+            ) in plan_batch
+            {
+                if crate::jobs::is_cancel_requested() {
+                    cancelled = true;
+                    break;
+                }
+                if last_cfg_check.elapsed() >= CFG_RELOAD_INTERVAL {
+                    cached_mb_per_sec = effective_mb_per_sec(cfg_path, max_mb_per_sec);
+                    last_cfg_check = std::time::Instant::now();
+                }
 
             if last_progress.elapsed() >= std::time::Duration::from_secs(2) {
                 let line = format!(
@@ -3605,6 +3642,10 @@ impl ZilogFs {
                 bytes_moved += sz;
             }
             std::thread::sleep(std::time::Duration::from_millis(YIELD_MS));
+            }
+            if cancelled {
+                break;
+            }
         }
 
         if cancelled {

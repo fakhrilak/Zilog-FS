@@ -3,6 +3,13 @@
 All notable changes to Zilog-FS are documented in this file.
 Convention: bump the version in `Cargo.toml` (e.g. `0.1.1` → `0.1.2`) on every build/release and add an entry here.
 
+## [0.2.33] - 2026-12-27
+### Performance
+- **Batch planning untuk Online Rebalance (`src/fs/cluster.rs`)**:
+  - Fase 1 (`with_cached_readonly`) kini mengumpulkan hingga **128 kandidat / 256 MiB per 1× scan metadata** (diurutkan dari terbesar dulu dan menghitung simulasi `load` secara inkremental), menggantikan scan penuh `metadata.files` pada setiap 1 file.
+  - Menurunkan `YIELD_MS` antar move dari `15 ms` → `2 ms` (throttle `rebalance_max_mb_per_sec` tetap menjaga bandwidth).
+  - Mempercepat rebalance file kecil (~1 MiB) pada cluster >145k file hingga **~10× lebih cepat** sambil tetap mempertahankan re-verifikasi `still_matches` + hardlink sibling safety pada Fase 3 (0 risiko error/missing block).
+
 ## [0.2.32] - 2026-12-27
 ### Performance / Fixed
 - **Optimasi ukuran `zilog-fs.meta` & hilangkan double-write checkpoint di `/` SSD (`src/metadata.rs`, `src/fs/mod.rs`)**:

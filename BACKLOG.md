@@ -82,6 +82,7 @@ Dokumen ini berisi daftar tugas lanjutan untuk membuat **Zilog-FS** siap product
   - `cargo build` memunculkan beberapa warning yang bisa dibersihkan (`src/nfs.rs`: `CachedReadState`, `meta_stamp`, `refresh_cached_state`; `src/fs/cluster.rs`: unused imports `Read`, `Seek`, `SeekFrom`, `Write`, `stream_relocate_replica`; `src/fs/io.rs`: unused `HashSet`).
 - **Target**:
   - Tambahkan `zilog-fs job clean [--keep N]` di `src/jobs.rs` + `src/main.rs` (selalu skip job `running` dan tidak menyentuh `backups/`), plus auto-prune bawaan (mis. simpan maksimal 50 job selesai terbaru).
+  - Ekspos parameter tuning rebalance yang masih berupa konstanta internal (`rebalance_plan_batch_moves`, `rebalance_plan_batch_mb`, `rebalance_yield_ms`) ke `/etc/zilog-fs/zilog-fs.toml` dengan live-reload (mengikuti konvensi `rebalance_max_mb_per_sec` & `nfs_flush_idle_secs`).
   - Bersihkan warning `dead_code` / unused imports dan pastikan seluruh test tetap lulus.
 
 ---
