@@ -442,6 +442,21 @@ enum Commands {
         job_id: Option<String>,
     },
 
+    /// Online extent defragmentation: collapses fragmented block runs into contiguous extents
+    Defrag {
+        /// Run in foreground and wait until finished
+        #[arg(long)]
+        wait: bool,
+        /// Minimum fragmented extent runs required before defragging a replica (default: 16)
+        #[arg(long, default_value_t = 16)]
+        min_runs: usize,
+        /// Optional bandwidth throttle in MiB/s (0 = unlimited; overrides rebalance_max_mb_per_sec)
+        #[arg(long)]
+        max_mb_per_sec: Option<u64>,
+        #[arg(long, hide = true)]
+        job_id: Option<String>,
+    },
+
     /// Inspect or cancel background jobs (rebalance, sync, decom, recom)
     Job {
         #[command(subcommand)]
@@ -1425,6 +1440,65 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
+        Commands::Defrag {
+            wait,
+            min_runs,
+            max_mb_per_sec,
+            job_id,
+        } => {
+            require_active_master(&cli.config)?;
+            if !wait && job_id.is_none() {
+                let mut args = vec![
+                    "defrag".to_string(),
+                    "--min-runs".to_string(),
+                    min_runs.to_string(),
+                ];
+                if let Some(mb) = max_mb_per_sec {
+                    args.push("--max-mb-per-sec".to_string());
+                    args.push(mb.to_string());
+                }
+                let rec = zilog_fs::jobs::spawn_detached_job(
+                    &cli.config,
+                    "defrag",
+                    "dfg",
+                    &args,
+                )?;
+                zilog_fs::jobs::print_started(&rec);
+            } else {
+                let result = run_defrag_via_master_or_local(
+                    &cli.config,
+                    min_runs,
+                    max_mb_per_sec,
+                );
+                match result {
+                    Ok(report) => {
+                        let msg = format!(
+                            "Defrag complete (replicas_defragged={}, extents={}->{}, bytes_moved={})",
+                            report.replicas_defragged,
+                            report.extents_before,
+                            report.extents_after,
+                            report.bytes_moved
+                        );
+                        if let Some(id) = &job_id {
+                            zilog_fs::jobs::mark_completed(&cli.config, id, msg.clone());
+                        }
+                        println!("{msg}");
+                    }
+                    Err(zilog_fs::error::ZilogError::Cancelled(msg)) => {
+                        if let Some(id) = &job_id {
+                            zilog_fs::jobs::mark_cancelled(&cli.config, id, msg.clone());
+                        }
+                        println!("{msg}");
+                    }
+                    Err(e) => {
+                        if let Some(id) = &job_id {
+                            zilog_fs::jobs::mark_failed(&cli.config, id, e.to_string());
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
         Commands::Job { action } => match action {
             JobCommands::List => {
                 let jobs = zilog_fs::jobs::list_jobs(&cli.config)?;
@@ -2229,6 +2303,118 @@ fn run_rebalance_via_master_or_local(
                 None,
             )
         }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct MasterDefragStatus {
+    running: bool,
+    done: bool,
+    cancelled: bool,
+    error: Option<String>,
+    replicas_defragged: usize,
+    extents_before: usize,
+    extents_after: usize,
+    bytes_moved: u64,
+    last_line: String,
+}
+
+fn run_defrag_via_master_or_local(
+    config_path: &std::path::Path,
+    min_runs: usize,
+    max_mb_per_sec: Option<u64>,
+) -> Result<zilog_fs::DefragReport> {
+    let token = zilog_fs::ZilogConfig::load(config_path)
+        .map(|c| c.cluster_token)
+        .unwrap_or_default();
+    let control_base = std::env::var("ZILOG_MASTER_CONTROL_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:9001".to_string());
+    let start_url = format!("{}/cluster/defrag", control_base.trim_end_matches('/'));
+    let status_url = format!(
+        "{}/cluster/defrag/status",
+        control_base.trim_end_matches('/')
+    );
+    let cancel_url = format!(
+        "{}/cluster/defrag/cancel",
+        control_base.trim_end_matches('/')
+    );
+
+    let payload = serde_json::json!({
+        "min_runs": min_runs,
+        "max_mb_per_sec": max_mb_per_sec,
+    });
+
+    let mut req = ureq::post(&start_url)
+        .timeout(std::time::Duration::from_secs(10))
+        .set("Content-Type", "application/json");
+    if !token.is_empty() {
+        req = req.set("X-Zilog-Token", &token);
+    }
+
+    match req.send_string(&payload.to_string()) {
+        Ok(_) => {
+            eprintln!("Running online extent defrag via active Master ({control_base})...");
+            zilog_fs::jobs::clear_cancel();
+            zilog_fs::jobs::install_cancel_handler();
+            let mut prev_line = String::new();
+            let mut cancel_sent = false;
+            loop {
+                if zilog_fs::jobs::is_cancel_requested() && !cancel_sent {
+                    let mut creq = ureq::post(&cancel_url)
+                        .timeout(std::time::Duration::from_secs(5));
+                    if !token.is_empty() {
+                        creq = creq.set("X-Zilog-Token", &token);
+                    }
+                    let _ = creq.call();
+                    cancel_sent = true;
+                }
+                let mut sreq = ureq::get(&status_url)
+                    .timeout(std::time::Duration::from_secs(10));
+                if !token.is_empty() {
+                    sreq = sreq.set("X-Zilog-Token", &token);
+                }
+                if let Ok(resp) = sreq.call()
+                    && let Ok(body) = resp.into_string()
+                    && let Ok(st) = serde_json::from_str::<MasterDefragStatus>(&body)
+                {
+                    if !st.last_line.is_empty() && st.last_line != prev_line {
+                        eprintln!("{}", st.last_line);
+                        prev_line = st.last_line.clone();
+                    }
+                    if st.done && !st.running {
+                        if st.cancelled {
+                            return Err(zilog_fs::ZilogError::Cancelled(st.last_line));
+                        }
+                        if let Some(err) = st.error {
+                            return Err(zilog_fs::ZilogError::RemoteError(err));
+                        }
+                        return Ok(zilog_fs::DefragReport {
+                            replicas_defragged: st.replicas_defragged,
+                            extents_before: st.extents_before,
+                            extents_after: st.extents_after,
+                            bytes_moved: st.bytes_moved,
+                        });
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+        Err(ureq::Error::Status(409, _)) => Err(zilog_fs::ZilogError::RemoteError(
+            "Online defrag is already running on master".into(),
+        )),
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            Err(zilog_fs::ZilogError::RemoteError(format!(
+                "Master control API error ({code}): {body}"
+            )))
+        }
+        Err(ureq::Error::Transport(_)) => ZilogFs::defrag_online_with_options(
+            config_path,
+            min_runs,
+            max_mb_per_sec,
+            true,
+            None,
+        ),
     }
 }
 

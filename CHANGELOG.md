@@ -3,6 +3,15 @@
 All notable changes to Zilog-FS are documented in this file.
 Convention: bump the version in `Cargo.toml` (e.g. `0.1.1` → `0.1.2`) on every build/release and add an entry here.
 
+## [0.2.35] - 2026-12-27
+### Added
+- **Online Extent Defragmentation (`zilog-fs defrag`) (`src/metadata.rs`, `src/fs/cluster.rs`, `src/s3.rs`, `src/main.rs`)**:
+  - Menambahkan `DiskAllocator::allocate_contiguous()` dan `ZilogFs::defrag_online_with_options()` dengan protokol **2-fase lock-free copy-on-write + verifikasi SHA-256**:
+    - Memindai secara batch (hingga 128 replika / 256 MiB per scan, diurutkan dari jumlah extent terbanyak dulu) semua replika dengan `runs.len() >= min_runs` (default `16`).
+    - Mengalokasikan blok contiguous baru (`1` extent `[start, len]`) di disk yang sama tanpa menyentuh blok lama, menyalin streaming 4 MiB secara **100% lock-free** dengan throttle live-reload `rebalance_max_mb_per_sec`, memverifikasi SHA-256, lalu swap pointer atomik termasuk semua hardlink sibling sebelum membebaskan blok lama (0 risiko missing block walau di-cancel di tengah jalan).
+  - Menambahkan Master Control API `/cluster/defrag`, `/cluster/defrag/status`, `/cluster/defrag/cancel` dan perintah CLI `zilog-fs defrag [--wait] [--min-runs 16] [--max-mb-per-sec N]` yang terintegrasi penuh dengan `zilog-fs job list/status/cancel`.
+- Integration test baru di `tests/online_defrag.rs` (2 test: defrag paralel R/W + hardlink sibling safety + collapse ke 1 extent, serta mid-cancel safety `missing_files == 0` + resume).
+
 ## [0.2.34] - 2026-12-27
 ### Performance / Added
 - **2-Phase Lock-Free & Throttled Online Compaction (`src/fs/cluster.rs`)**:

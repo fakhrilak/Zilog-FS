@@ -414,6 +414,14 @@ impl DiskAllocator {
         out
     }
 
+    /// Allocates `count` guaranteed-contiguous block IDs from `next_block` (1 single extent),
+    /// used by online extent defragmentation to collapse fragmented `[id, 1]` runs.
+    pub fn allocate_contiguous(&mut self, count: usize) -> Vec<u64> {
+        let start = self.next_block;
+        self.next_block = self.next_block.saturating_add(count as u64);
+        (start..start + count as u64).collect()
+    }
+
     /// Returns freed block IDs back to the allocator pool.
     pub fn free(&mut self, blocks: &[u64]) {
         self.free_blocks.extend_from_slice(blocks);

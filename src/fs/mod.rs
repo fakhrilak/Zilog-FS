@@ -52,6 +52,15 @@ pub struct RebalanceReport {
     pub blocks_compacted: usize,
 }
 
+/// Summary returned after online extent defragmentation collapses fragmented block runs.
+#[derive(Debug, Clone, Default)]
+pub struct DefragReport {
+    pub replicas_defragged: usize,
+    pub extents_before: usize,
+    pub extents_after: usize,
+    pub bytes_moved: u64,
+}
+
 /// Snapshot of cluster health and configuration.
 #[derive(Debug, Clone)]
 pub struct ClusterStatus {

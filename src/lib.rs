@@ -17,6 +17,6 @@ pub use fs::{
     find_entries, format_count_output, format_disk_list_table, format_disk_usage_table,
     format_du_output, format_ls_output, format_ls_output_opts, format_node_list_table,
     format_stat_output, log_file_path, read_sync_log, sync_log_path, ClusterStatus, DecomReport,
-    DiskUsage, RebalanceReport, SyncReport, ZilogFs,
+    DefragReport, DiskUsage, RebalanceReport, SyncReport, ZilogFs,
 };
 pub use metadata::{BlockExtents, ClusterMetadata, DirEntry, DiskAllocator, FileChunk, FileEntry};

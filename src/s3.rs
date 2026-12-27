@@ -560,6 +560,37 @@ fn rebalance_state() -> &'static std::sync::Mutex<RebalanceStatus> {
     STATE.get_or_init(|| std::sync::Mutex::new(RebalanceStatus::default()))
 }
 
+#[derive(serde::Deserialize)]
+struct DefragRequest {
+    #[serde(default = "default_defrag_min_runs")]
+    min_runs: usize,
+    #[serde(default)]
+    max_mb_per_sec: Option<u64>,
+}
+
+fn default_defrag_min_runs() -> usize {
+    16
+}
+
+#[derive(Clone, Default, serde::Serialize)]
+struct DefragStatus {
+    running: bool,
+    done: bool,
+    cancelled: bool,
+    error: Option<String>,
+    replicas_defragged: usize,
+    extents_before: usize,
+    extents_after: usize,
+    bytes_moved: u64,
+    last_line: String,
+}
+
+fn defrag_state() -> &'static std::sync::Mutex<DefragStatus> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<DefragStatus>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(DefragStatus::default()))
+}
+
 fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
     let server = Server::http(listen).map_err(|e| {
         ZilogError::RemoteError(format!("Failed to bind control server on {listen}: {e}"))
@@ -717,6 +748,157 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                 }
             }
             (Method::Post, "/cluster/rebalance/cancel") => {
+                match crate::config::ZilogConfig::load(cfg_path.as_path()) {
+                    Ok(cfg) => {
+                        if !cfg.cluster_token.is_empty()
+                            && req_token.as_deref() != Some(cfg.cluster_token.as_str())
+                        {
+                            Response::from_data(b"Unauthorized".to_vec())
+                                .with_status_code(StatusCode(401))
+                        } else {
+                            crate::jobs::request_cancel();
+                            Response::from_data(b"Cancel requested".to_vec())
+                                .with_status_code(StatusCode(200))
+                        }
+                    }
+                    Err(e) => Response::from_data(e.to_string().into_bytes())
+                        .with_status_code(StatusCode(500)),
+                }
+            }
+            (Method::Post, "/cluster/defrag") => {
+                let mut body = String::new();
+                if let Err(e) = req.as_reader().read_to_string(&mut body) {
+                    Response::from_data(format!("Read error: {e}").into_bytes())
+                        .with_status_code(StatusCode(400))
+                } else {
+                    match crate::config::ZilogConfig::load(cfg_path.as_path()) {
+                        Ok(cfg) => {
+                            if !cfg.cluster_token.is_empty()
+                                && req_token.as_deref() != Some(cfg.cluster_token.as_str())
+                            {
+                                Response::from_data(b"Unauthorized".to_vec())
+                                    .with_status_code(StatusCode(401))
+                            } else {
+                                let parsed: DefragRequest = if body.trim().is_empty() {
+                                    DefragRequest {
+                                        min_runs: default_defrag_min_runs(),
+                                        max_mb_per_sec: None,
+                                    }
+                                } else {
+                                    match serde_json::from_str(&body) {
+                                        Ok(r) => r,
+                                        Err(e) => {
+                                            let _ = req.respond(
+                                                Response::from_data(
+                                                    format!("Invalid JSON: {e}").into_bytes(),
+                                                )
+                                                .with_status_code(StatusCode(400)),
+                                            );
+                                            return;
+                                        }
+                                    }
+                                };
+                                let state = defrag_state();
+                                let mut guard = state.lock().unwrap();
+                                if guard.running {
+                                    Response::from_data(
+                                        b"Defrag already running on master".to_vec(),
+                                    )
+                                    .with_status_code(StatusCode(409))
+                                } else {
+                                    *guard = DefragStatus {
+                                        running: true,
+                                        done: false,
+                                        cancelled: false,
+                                        error: None,
+                                        replicas_defragged: 0,
+                                        extents_before: 0,
+                                        extents_after: 0,
+                                        bytes_moved: 0,
+                                        last_line: "Online extent defrag started on master".into(),
+                                    };
+                                    drop(guard);
+                                    let bg_cfg = Arc::clone(&cfg_path);
+                                    let min_runs = parsed.min_runs;
+                                    let max_mb = parsed.max_mb_per_sec;
+                                    let _ = std::thread::Builder::new()
+                                        .name("zilog-online-defrag".into())
+                                        .spawn(move || {
+                                            let cb = |defragged: usize, bytes: u64, line: &str| {
+                                                if let Ok(mut st) = defrag_state().lock() {
+                                                    st.replicas_defragged = defragged;
+                                                    st.bytes_moved = bytes;
+                                                    st.last_line = line.to_string();
+                                                }
+                                            };
+                                            let res = ZilogFs::defrag_online_with_options(
+                                                bg_cfg.as_path(),
+                                                min_runs,
+                                                max_mb,
+                                                false,
+                                                Some(&cb),
+                                            );
+                                            if let Ok(mut st) = defrag_state().lock() {
+                                                st.running = false;
+                                                st.done = true;
+                                                match res {
+                                                    Ok(rep) => {
+                                                        st.replicas_defragged = rep.replicas_defragged;
+                                                        st.extents_before = rep.extents_before;
+                                                        st.extents_after = rep.extents_after;
+                                                        st.bytes_moved = rep.bytes_moved;
+                                                        st.last_line = format!(
+                                                            "Defrag complete (replicas_defragged={}, extents={}->{}, bytes_moved={})",
+                                                            rep.replicas_defragged,
+                                                            rep.extents_before,
+                                                            rep.extents_after,
+                                                            rep.bytes_moved
+                                                        );
+                                                    }
+                                                    Err(ZilogError::Cancelled(msg)) => {
+                                                        st.cancelled = true;
+                                                        st.last_line = msg;
+                                                    }
+                                                    Err(e) => {
+                                                        st.error = Some(e.to_string());
+                                                        st.last_line = format!("Error: {e}");
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    Response::from_data(b"Accepted".to_vec())
+                                        .with_status_code(StatusCode(202))
+                                }
+                            }
+                        }
+                        Err(e) => Response::from_data(e.to_string().into_bytes())
+                            .with_status_code(StatusCode(500)),
+                    }
+                }
+            }
+            (Method::Get, "/cluster/defrag/status") => {
+                match crate::config::ZilogConfig::load(cfg_path.as_path()) {
+                    Ok(cfg) => {
+                        if !cfg.cluster_token.is_empty()
+                            && req_token.as_deref() != Some(cfg.cluster_token.as_str())
+                        {
+                            Response::from_data(b"Unauthorized".to_vec())
+                                .with_status_code(StatusCode(401))
+                        } else {
+                            let snap = defrag_state().lock().unwrap().clone();
+                            let json = serde_json::to_vec(&snap).unwrap_or_default();
+                            Response::from_data(json)
+                                .with_status_code(StatusCode(200))
+                                .with_header(
+                                    Header::from_bytes("Content-Type", "application/json").unwrap(),
+                                )
+                        }
+                    }
+                    Err(e) => Response::from_data(e.to_string().into_bytes())
+                        .with_status_code(StatusCode(500)),
+                }
+            }
+            (Method::Post, "/cluster/defrag/cancel") => {
                 match crate::config::ZilogConfig::load(cfg_path.as_path()) {
                     Ok(cfg) => {
                         if !cfg.cluster_token.is_empty()
