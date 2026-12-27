@@ -5,13 +5,14 @@ set -euo pipefail
 # Run after every change to verify integrity, latency, recovery, jobs, and compatibility.
 #
 # Usage:
-#   ./tests/run_all.sh
-#   ALLOW_RESTART_TEST=1 ./tests/run_all.sh
-#   ALLOW_MONKEY_TEST=1 ./tests/run_all.sh # include chaos wipe-and-recover test
-#   ./tests/run_all.sh --clean             # clean all test files/folders and exit
-#   ./tests/run_all.sh --clean-all         # clean test files/folders + finished job logs
+#   ./tests/e2e/run_all.sh
+#   ALLOW_RESTART_TEST=1 ./tests/e2e/run_all.sh
+#   ALLOW_MONKEY_TEST=1 ./tests/e2e/run_all.sh # include chaos wipe-and-recover test
+#   ./tests/e2e/run_all.sh --clean             # clean all test files/folders and exit
+#   ./tests/e2e/run_all.sh --clean-all         # clean test files/folders + finished job logs
 
 TESTS_DIR="$(cd "$(dirname "$0")" && pwd)"
+BENCH_DIR="$(cd "${TESTS_DIR}/../bench" && pwd)"
 if [[ "${1:-}" == "--clean" ]]; then
   exec bash "${TESTS_DIR}/clean.sh"
 elif [[ "${1:-}" == "--clean-all" ]]; then
@@ -62,7 +63,11 @@ for script in "${SCRIPTS[@]}"; do
     continue
   fi
 
-  path="${TESTS_DIR}/${script}"
+  if [[ "$script" == "monkey_test.sh" ]]; then
+    path="${BENCH_DIR}/${script}"
+  else
+    path="${TESTS_DIR}/${script}"
+  fi
   echo ""
   echo ">>> Running ${script} ..."
   t0=$(date +%s)

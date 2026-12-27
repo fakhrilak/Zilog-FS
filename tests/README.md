@@ -1,25 +1,34 @@
 # Zilog-FS Test Suite
 
-Production-grade verification suite for Zilog-FS. **Run `tests/run_all.sh` after every code or build change** to confirm data integrity, latency SLAs, recovery, background jobs, and S3/NFS compatibility.
+Production-grade verification suite for Zilog-FS. **Run `tests/e2e/run_all.sh` (live E2E) and `cargo test` (Rust integration tests) after every code or build change** to confirm data integrity, latency SLAs, recovery, background jobs, and S3/NFS compatibility.
+
+## Directory Layout
+
+- `tests/*.rs` — Rust integration test suites (`cargo test`)
+- `tests/e2e/*.sh` — Live-cluster E2E shell test scripts (`run_all.sh`, `clean.sh`, `test_01..test_25`)
+- `tests/bench/*.sh` — Benchmarks & chaos/stress scripts (`bench_5gb.sh`, `monkey_test.sh`, `put_direct_test.sh`, `small_files_stress.sh`)
 
 ## Quick Start
 
 ```bash
-# Run full live-cluster test suite (no cargo compile step)
-/root/Zilog-FS/tests/run_all.sh
+# Run Rust integration test suites (use /data/01/cargo-target on zilog-cloud)
+CARGO_TARGET_DIR=/data/01/cargo-target cargo test -j 2
+
+# Run full live-cluster E2E test suite (no cargo compile step)
+/root/Zilog-FS/tests/e2e/run_all.sh
 
 # Include master restart recovery check
-ALLOW_RESTART_TEST=1 /root/Zilog-FS/tests/run_all.sh
+ALLOW_RESTART_TEST=1 /root/Zilog-FS/tests/e2e/run_all.sh
 
 # Include chaos wipe-and-recover monkey test
-ALLOW_MONKEY_TEST=1 MONKEY_ROUNDS=1 /root/Zilog-FS/tests/run_all.sh
+ALLOW_MONKEY_TEST=1 MONKEY_ROUNDS=1 /root/Zilog-FS/tests/e2e/run_all.sh
 
 # Clean all test files/folders created by test scripts
-/root/Zilog-FS/tests/clean.sh
+/root/Zilog-FS/tests/e2e/clean.sh
 # Or via run_all.sh:
-/root/Zilog-FS/tests/run_all.sh --clean
+/root/Zilog-FS/tests/e2e/run_all.sh --clean
 # Also clear finished job logs/json (keeps running jobs & metadata backups):
-/root/Zilog-FS/tests/clean.sh --all
+/root/Zilog-FS/tests/e2e/clean.sh --all
 ```
 
 All live scripts write under isolated `/_zilog_tests/<tag>/` prefixes and clean up automatically on exit.
