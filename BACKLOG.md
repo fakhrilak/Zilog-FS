@@ -76,11 +76,13 @@ Dokumen ini berisi daftar tugas lanjutan untuk membuat **Zilog-FS** siap product
   - Catatan konsistensi: karena alokasi blok bersifat append/immutable selama tidak ada compaction yang menimpa blok aktif, disarankan opsi `--freeze-compact` sementara (atau menonaktifkan compaction selama jendela backup) agar `rsync` per disk tetap 100% konsisten dengan snapshot metadata yang baru dibuat.
 - **Verifikasi**: Integration test yang menjalankan `meta backup` -> menyalin folder masing-masing disk via copy/`rsync` ke direktori baru (bahkan saat ada write baru setelah backup) -> restore dari backup metadata + salinan disk -> memverifikasi seluruh file sebelum backup lulus cek SHA-256 100%.
 
-### 6. Pembersihan `dead_code` / Unused Imports Warning
-- **Masalah**: `cargo build` memunculkan beberapa warning yang bisa dibersihkan:
-  - `src/nfs.rs`: `CachedReadState`, `meta_stamp`, `refresh_cached_state` (dead code).
-  - `src/fs/cluster.rs`: unused imports `Read`, `Seek`, `SeekFrom`, `Write`.
-- **Target**: Bersihkan hanya jika memang tidak lagi dipakai, dan pastikan seluruh test tetap lulus.
+### 6. Pembersihan `dead_code` / Unused Imports Warning & CLI `zilog-fs job clean`
+- **Masalah**:
+  - `zilog-fs job` baru memiliki `list`, `status`, `logs`, dan `cancel` — belum ada perintah bawaan untuk membersihkan riwayat job selesai maupun auto-prune otomatis.
+  - `cargo build` memunculkan beberapa warning yang bisa dibersihkan (`src/nfs.rs`: `CachedReadState`, `meta_stamp`, `refresh_cached_state`; `src/fs/cluster.rs`: unused imports `Read`, `Seek`, `SeekFrom`, `Write`, `stream_relocate_replica`; `src/fs/io.rs`: unused `HashSet`).
+- **Target**:
+  - Tambahkan `zilog-fs job clean [--keep N]` di `src/jobs.rs` + `src/main.rs` (selalu skip job `running` dan tidak menyentuh `backups/`), plus auto-prune bawaan (mis. simpan maksimal 50 job selesai terbaru).
+  - Bersihkan warning `dead_code` / unused imports dan pastikan seluruh test tetap lulus.
 
 ---
 

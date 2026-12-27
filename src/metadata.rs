@@ -395,6 +395,9 @@ pub struct DiskAllocator {
 
 impl DiskAllocator {
     /// Allocates `count` block IDs, reusing freed blocks first.
+    /// Returns block IDs sorted in ascending order so `BlockExtents` run-length encoding
+    /// compresses reused contiguous ranges (e.g. `[100, 8192]` instead of 8,192 `[id, 1]` entries)
+    /// and worker disk I/O stays sequential.
     pub fn allocate(&mut self, count: usize) -> Vec<u64> {
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
@@ -404,6 +407,9 @@ impl DiskAllocator {
                 out.push(self.next_block);
                 self.next_block += 1;
             }
+        }
+        if out.len() > 1 {
+            out.sort_unstable();
         }
         out
     }
@@ -976,15 +982,13 @@ impl ClusterMetadata {
                 let _guard = CheckpointGuard(cfg_buf.clone());
                 let tmp_path = master_path.with_extension("meta.ckpt.tmp");
                 let encode_and_write = || -> Result<()> {
-                    let db_bytes = snapshot.encode_sqlite_bytes()?;
-                    drop(snapshot);
                     if let Some(parent) = tmp_path.parent()
                         && !parent.as_os_str().is_empty()
                     {
                         fs::create_dir_all(parent)?;
                     }
-                    fs::write(&tmp_path, &db_bytes)?;
-                    drop(db_bytes);
+                    snapshot.write_redb_to_path(&tmp_path)?;
+                    drop(snapshot);
                     crate::fs::finish_async_checkpoint(
                         &cfg_buf,
                         &tmp_path,
@@ -1025,10 +1029,10 @@ impl ClusterMetadata {
         self.append_edit_for_master(config_path, &edit)
     }
 
-    /// Saves metadata locally on the Master (`<config>.meta`) without pushing full DB to workers.
-    pub fn save_for_master(&mut self, config_path: &Path) -> Result<Vec<u8>> {
+    /// Saves metadata locally on the Master (`<config>.meta`) directly to disk without
+    /// buffering the entire `redb` database into RAM or double-writing through `/tmp`.
+    pub fn save_for_master_to_disk(&mut self, config_path: &Path) -> Result<()> {
         self.version += 1;
-        let db_bytes = self.encode_sqlite_bytes()?;
         let master_path = Self::master_meta_path(config_path);
         if let Some(parent) = master_path.parent()
             && !parent.as_os_str().is_empty()
@@ -1036,11 +1040,19 @@ impl ClusterMetadata {
             fs::create_dir_all(parent)?;
         }
         let tmp_path = master_path.with_extension("meta.tmp");
-        fs::write(&tmp_path, &db_bytes)?;
+        self.write_redb_to_path(&tmp_path)?;
         fs::rename(&tmp_path, &master_path)?;
         let _ = fs::remove_file(Self::edits_path(config_path));
         let _ = fs::remove_file(Self::edits_ckpt_path(config_path));
-        Ok(db_bytes)
+        Ok(())
+    }
+
+    /// Saves metadata locally on the Master (`<config>.meta`) and returns the serialized DB bytes
+    /// (used when Active-Active peers require a full snapshot push).
+    pub fn save_for_master(&mut self, config_path: &Path) -> Result<Vec<u8>> {
+        self.save_for_master_to_disk(config_path)?;
+        let master_path = Self::master_meta_path(config_path);
+        Ok(fs::read(&master_path)?)
     }
 
     /// Loads the highest-version SQLite (or legacy JSON) metadata found across all active disks.
@@ -1369,6 +1381,87 @@ impl ClusterMetadata {
         self.encode_redb_bytes()
     }
 
+    /// Encodes metadata directly into a pure-Rust `redb` database file at `dest` with
+    /// MessagePack (`rmp_serde`) values, sorting & deduplicating `free_blocks` so run-length
+    /// encoding compresses millions of freed blocks into compact `[start, len]` extents.
+    /// Avoids double-writing through `/tmp` and avoids buffering the whole DB in RAM.
+    pub fn write_redb_to_path(&self, dest: &Path) -> Result<()> {
+        let _ = fs::remove_file(dest);
+        let db = Database::create(dest)
+            .map_err(|e| ZilogError::MetadataDb(format!("redb create: {e}")))?;
+        let write_txn = db
+            .begin_write()
+            .map_err(|e| ZilogError::MetadataDb(format!("redb begin_write: {e}")))?;
+        {
+            let mut t = write_txn
+                .open_table(REDB_CLUSTER_INFO)
+                .map_err(|e| ZilogError::MetadataDb(format!("redb cluster_info: {e}")))?;
+            t.insert("version", self.version)
+                .map_err(|e| ZilogError::MetadataDb(format!("redb insert version: {e}")))?;
+        }
+        {
+            let mut t = write_txn
+                .open_table(REDB_FILES)
+                .map_err(|e| ZilogError::MetadataDb(format!("redb files: {e}")))?;
+            for f in self.files.values() {
+                let encoded = rmp_serde::to_vec(f).map_err(|e| {
+                    ZilogError::MetadataDb(format!("rmp encode file '{}': {e}", f.virtual_path))
+                })?;
+                t.insert(f.virtual_path.as_str(), encoded.as_slice())
+                    .map_err(|e| ZilogError::MetadataDb(format!("redb insert file: {e}")))?;
+            }
+        }
+        {
+            let mut t = write_txn
+                .open_table(REDB_DIRS)
+                .map_err(|e| ZilogError::MetadataDb(format!("redb dirs: {e}")))?;
+            for d in self.dirs.values() {
+                let encoded = rmp_serde::to_vec(d).map_err(|e| {
+                    ZilogError::MetadataDb(format!("rmp encode dir '{}': {e}", d.virtual_path))
+                })?;
+                t.insert(d.virtual_path.as_str(), encoded.as_slice())
+                    .map_err(|e| ZilogError::MetadataDb(format!("redb insert dir: {e}")))?;
+            }
+        }
+        {
+            let mut t = write_txn
+                .open_table(REDB_ALLOCATORS)
+                .map_err(|e| ZilogError::MetadataDb(format!("redb allocators: {e}")))?;
+            for (disk_id, alloc) in &self.allocators {
+                let encoded = if alloc.free_blocks.len() > 1 {
+                    let mut sorted_free = alloc.free_blocks.clone();
+                    sorted_free.sort_unstable();
+                    sorted_free.dedup();
+                    let compact_alloc = DiskAllocator {
+                        next_block: alloc.next_block,
+                        free_blocks: sorted_free,
+                    };
+                    rmp_serde::to_vec(&compact_alloc)
+                } else {
+                    rmp_serde::to_vec(alloc)
+                }
+                .map_err(|e| {
+                    ZilogError::MetadataDb(format!("rmp encode allocator '{disk_id}': {e}"))
+                })?;
+                t.insert(disk_id.as_str(), encoded.as_slice())
+                    .map_err(|e| ZilogError::MetadataDb(format!("redb insert allocator: {e}")))?;
+            }
+        }
+        {
+            let mut t = write_txn
+                .open_table(REDB_DISK_OFFLINE)
+                .map_err(|e| ZilogError::MetadataDb(format!("redb disk_offline: {e}")))?;
+            for (disk_id, &since) in &self.disk_offline_since {
+                t.insert(disk_id.as_str(), since)
+                    .map_err(|e| ZilogError::MetadataDb(format!("redb insert disk_offline: {e}")))?;
+            }
+        }
+        write_txn
+            .commit()
+            .map_err(|e| ZilogError::MetadataDb(format!("redb commit: {e}")))?;
+        Ok(())
+    }
+
     pub fn encode_redb_bytes(&self) -> Result<Vec<u8>> {
         let tmp = std::env::temp_dir().join(format!(
             "zilog_meta_write_{}_{}.redb",
@@ -1378,75 +1471,9 @@ impl ClusterMetadata {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
+        let res = self.write_redb_to_path(&tmp).and_then(|()| Ok(fs::read(&tmp)?));
         let _ = fs::remove_file(&tmp);
-
-        {
-            let db = Database::create(&tmp)
-                .map_err(|e| ZilogError::MetadataDb(format!("redb create: {e}")))?;
-            let write_txn = db
-                .begin_write()
-                .map_err(|e| ZilogError::MetadataDb(format!("redb begin_write: {e}")))?;
-            {
-                let mut t = write_txn
-                    .open_table(REDB_CLUSTER_INFO)
-                    .map_err(|e| ZilogError::MetadataDb(format!("redb cluster_info: {e}")))?;
-                t.insert("version", self.version)
-                    .map_err(|e| ZilogError::MetadataDb(format!("redb insert version: {e}")))?;
-            }
-            {
-                let mut t = write_txn
-                    .open_table(REDB_FILES)
-                    .map_err(|e| ZilogError::MetadataDb(format!("redb files: {e}")))?;
-                for f in self.files.values() {
-                    let encoded = rmp_serde::to_vec(f).map_err(|e| {
-                        ZilogError::MetadataDb(format!("rmp encode file '{}': {e}", f.virtual_path))
-                    })?;
-                    t.insert(f.virtual_path.as_str(), encoded.as_slice())
-                        .map_err(|e| ZilogError::MetadataDb(format!("redb insert file: {e}")))?;
-                }
-            }
-            {
-                let mut t = write_txn
-                    .open_table(REDB_DIRS)
-                    .map_err(|e| ZilogError::MetadataDb(format!("redb dirs: {e}")))?;
-                for d in self.dirs.values() {
-                    let encoded = rmp_serde::to_vec(d).map_err(|e| {
-                        ZilogError::MetadataDb(format!("rmp encode dir '{}': {e}", d.virtual_path))
-                    })?;
-                    t.insert(d.virtual_path.as_str(), encoded.as_slice())
-                        .map_err(|e| ZilogError::MetadataDb(format!("redb insert dir: {e}")))?;
-                }
-            }
-            {
-                let mut t = write_txn
-                    .open_table(REDB_ALLOCATORS)
-                    .map_err(|e| ZilogError::MetadataDb(format!("redb allocators: {e}")))?;
-                for (disk_id, alloc) in &self.allocators {
-                    let encoded = rmp_serde::to_vec(alloc).map_err(|e| {
-                        ZilogError::MetadataDb(format!("rmp encode allocator '{disk_id}': {e}"))
-                    })?;
-                    t.insert(disk_id.as_str(), encoded.as_slice())
-                        .map_err(|e| ZilogError::MetadataDb(format!("redb insert allocator: {e}")))?;
-                }
-            }
-            {
-                let mut t = write_txn
-                    .open_table(REDB_DISK_OFFLINE)
-                    .map_err(|e| ZilogError::MetadataDb(format!("redb disk_offline: {e}")))?;
-                for (disk_id, &since) in &self.disk_offline_since {
-                    t.insert(disk_id.as_str(), since).map_err(|e| {
-                        ZilogError::MetadataDb(format!("redb insert disk_offline: {e}"))
-                    })?;
-                }
-            }
-            write_txn
-                .commit()
-                .map_err(|e| ZilogError::MetadataDb(format!("redb commit: {e}")))?;
-        }
-
-        let bytes = fs::read(&tmp)?;
-        let _ = fs::remove_file(&tmp);
-        Ok(bytes)
+        res
     }
 }
 

@@ -3,6 +3,14 @@
 All notable changes to Zilog-FS are documented in this file.
 Convention: bump the version in `Cargo.toml` (e.g. `0.1.1` → `0.1.2`) on every build/release and add an entry here.
 
+## [0.2.32] - 2026-12-27
+### Performance / Fixed
+- **Optimasi ukuran `zilog-fs.meta` & hilangkan double-write checkpoint di `/` SSD (`src/metadata.rs`, `src/fs/mod.rs`)**:
+  - `DiskAllocator::allocate()` kini mengurutkan block ID hasil alokasi secara ascending (`sort_unstable`) sehingga blok yang dipakai ulang dari `free_blocks` terkompresi menjadi 1 extent run-length `[start, len]` (bukan ribuan entry `[id, 1]` karena `pop()` mundur) sekaligus menjaga I/O disk worker tetap sequential.
+  - Menambahkan `ClusterMetadata::write_redb_to_path()` yang menulis database `redb` **langsung** ke `.meta.ckpt.tmp` / `.meta.tmp` (menghilangkan double-copy via `/tmp` + lonjakan RAM `Vec<u8>` sebesar ukuran DB) sambil mengurutkan & menduplikasi-dedup `alloc.free_blocks` pada snapshot off-lock agar ratusan ribu–jutaan blok bebas dari `rebalance` terkompresi jadi beberapa KB.
+  - `save_and_sync_peers()` kini memakai `save_for_master_to_disk()` saat `peers` kosong (tanpa membaca ulang file DB ke RAM).
+- Menambahkan regression test `allocator_reuses_freed_blocks_ascending_and_redb_checkpoint_compacts_free_blocks` di `tests/async_metadata_checkpoint.rs`.
+
 ## [0.2.31] - 2026-12-27
 ### Fixed / Performance
 - **Hilangkan stall NFSv3 (`Input/output error (5)`) saat awal `rebalance` (`src/fs/cluster.rs`, `src/fs/io.rs`, `src/s3.rs`)**:

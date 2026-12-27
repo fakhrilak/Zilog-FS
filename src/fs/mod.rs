@@ -270,8 +270,12 @@ impl ZilogFs {
     }
 
     pub(crate) fn save_and_sync_peers(&mut self) -> Result<()> {
-        let db_bytes = self.metadata.save_for_master(&self.config_path)?;
-        self.sync_peers_with_bytes(&db_bytes);
+        if self.config.peers.is_empty() {
+            self.metadata.save_for_master_to_disk(&self.config_path)?;
+        } else {
+            let db_bytes = self.metadata.save_for_master(&self.config_path)?;
+            self.sync_peers_with_bytes(&db_bytes);
+        }
         Ok(())
     }
 

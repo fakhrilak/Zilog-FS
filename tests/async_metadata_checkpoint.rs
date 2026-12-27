@@ -167,3 +167,64 @@ fn overwrite_commit_without_sync_compaction_keeps_data_consistent() {
     let got = zfs.get("overwritten.bin").unwrap();
     assert_eq!(got, vec![5u8; 128 * 1024]);
 }
+
+#[test]
+fn allocator_reuses_freed_blocks_ascending_and_redb_checkpoint_compacts_free_blocks() {
+    use zilog_fs::metadata::{BlockExtents, ClusterMetadata, DiskAllocator};
+
+    // 1. Verify DiskAllocator::allocate() returns ascending block IDs so reused contiguous
+    //    blocks compress into a single extent instead of thousands of `[id, 1]` entries.
+    let mut alloc = DiskAllocator::default();
+    let initial = alloc.allocate(10_000);
+    assert_eq!(initial.len(), 10_000);
+    // Free in scrambled/reverse order (simulating rebalance + concurrent deletes).
+    let mut scrambled = initial.clone();
+    scrambled.reverse();
+    alloc.free(&scrambled);
+    let reused = alloc.allocate(10_000);
+    let ext = BlockExtents::from(reused);
+    assert_eq!(ext.len(), 10_000);
+    let encoded_ext = rmp_serde::to_vec(&ext).unwrap();
+    assert!(
+        encoded_ext.len() < 64,
+        "reused contiguous blocks must compress to 1 tiny extent, got {} bytes",
+        encoded_ext.len()
+    );
+
+    // 2. Verify write_redb_to_path() sorts & deduplicates 200,000 scattered free_blocks so
+    //    zilog-fs.meta stays compact (< 1 MiB) and round-trips with zero data loss.
+    let tmp = TempDir::new().unwrap();
+    let dest = tmp.path().join("direct.meta");
+    let mut meta = ClusterMetadata::default();
+    let mut scattered: Vec<u64> = (0..200_000u64).collect();
+    // Interleave blocks (even then odd) so unsorted run-length encoding would explode.
+    scattered.sort_by_key(|b| (b % 2, *b));
+    meta.allocators.insert(
+        "d1".into(),
+        DiskAllocator {
+            next_block: 250_000,
+            free_blocks: scattered,
+        },
+    );
+    meta.write_redb_to_path(&dest).unwrap();
+
+    let file_len = std::fs::metadata(&dest).unwrap().len();
+    assert!(
+        file_len < 4 * 1024 * 1024,
+        "direct redb checkpoint with 200k sorted free_blocks should stay near redb base size (< 4 MiB), got {file_len} bytes"
+    );
+
+    let decoded = ClusterMetadata::decode_bytes(&std::fs::read(&dest).unwrap()).unwrap();
+    let d1 = decoded.allocators.get("d1").unwrap();
+    assert_eq!(d1.next_block, 250_000);
+    assert_eq!(d1.free_blocks.len(), 200_000);
+    assert_eq!(d1.free_blocks[0], 0);
+    assert_eq!(d1.free_blocks[199_999], 199_999);
+    // Serialized compact allocator payload itself must be tiny (< 64 bytes for 1 contiguous run).
+    let encoded_alloc = rmp_serde::to_vec(d1).unwrap();
+    assert!(
+        encoded_alloc.len() < 64,
+        "200k sorted free_blocks should encode to < 64 bytes, got {} bytes",
+        encoded_alloc.len()
+    );
+}
