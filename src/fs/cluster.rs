@@ -4459,6 +4459,16 @@ impl ZilogFs {
                 super::io::IN_FLIGHT_UPLOADS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 let _in_flight = InFlightGuard;
 
+                // Probe actual on-disk `zilog.blk` EOF off-lock so we never ask the worker
+                // to `read_exact` a tail block past EOF (e.g. after an unmount/journal recovery).
+                let actual_blk_bytes: Option<u64> = if let Some(ep) = disk.endpoint() {
+                    crate::worker::remote_health(ep).ok().map(|h| h.blk_bytes)
+                } else {
+                    std::fs::metadata(disk.path.join(BLOCK_FILE))
+                        .ok()
+                        .map(|m| m.len())
+                };
+
                 // Phase 1 (short lock): trim any already-trailing free blocks, plan up to
                 // COMPACT_BATCH_BLOCKS `(src_blk -> dst_blk)` moves, reserve `dst_blk`s by
                 // removing them from `free_blocks`, and snapshot each `src_blk`'s owner SHA-256.
@@ -4501,6 +4511,12 @@ impl ZilogFs {
                         let mut free_queue: std::collections::VecDeque<u64> =
                             alloc.free_blocks.iter().copied().collect();
                         let mut scan_next = alloc.next_block;
+                        if let Some(eof_bytes) = actual_blk_bytes {
+                            let max_valid = eof_bytes / (block_size.max(1) as u64);
+                            if scan_next > max_valid {
+                                scan_next = max_valid;
+                            }
+                        }
                         let mut moves: Vec<(u64, u64)> =
                             Vec::with_capacity(COMPACT_BATCH_BLOCKS.min(free_set.len()));
                         let mut hit_limit = false;
@@ -4632,7 +4648,13 @@ impl ZilogFs {
                             Ok(())
                         });
                     }
-                    return Err(e);
+                    if matches!(e, ZilogError::Cancelled(_)) {
+                        return Err(e);
+                    }
+                    eprintln!(
+                        "Warning: compaction on disk {disk_id} stopped early due to worker error ({e}); continuing remaining disks safely."
+                    );
+                    break;
                 }
 
                 // Pace compaction I/O using live-reloaded `rebalance_max_mb_per_sec`.

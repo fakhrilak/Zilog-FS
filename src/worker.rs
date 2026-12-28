@@ -1261,7 +1261,13 @@ pub fn remote_relocate_blocks(
         attach_token(http_agent().post(&url))
             .timeout(std::time::Duration::from_secs(120))
             .send_string(&body)
-            .map_err(|e| ZilogError::RemoteError(format!("{url}: {e}")))?;
+            .map_err(|e| match e {
+                ureq::Error::Status(code, resp) => {
+                    let msg = resp.into_string().unwrap_or_default();
+                    ZilogError::RemoteError(format!("{url}: HTTP {code}: {msg}"))
+                }
+                other => ZilogError::RemoteError(format!("{url}: {other}")),
+            })?;
         return Ok(());
     }
 
@@ -1278,7 +1284,13 @@ pub fn remote_relocate_blocks(
         attach_token(http_agent().post(&url))
             .timeout(std::time::Duration::from_secs(120))
             .send_string(&body)
-            .map_err(|e| ZilogError::RemoteError(format!("{url}: {e}")))?;
+            .map_err(|e| match e {
+                ureq::Error::Status(code, resp) => {
+                    let msg = resp.into_string().unwrap_or_default();
+                    ZilogError::RemoteError(format!("{url}: HTTP {code}: {msg}"))
+                }
+                other => ZilogError::RemoteError(format!("{url}: {other}")),
+            })?;
     }
     Ok(())
 }

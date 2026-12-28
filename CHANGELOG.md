@@ -3,6 +3,14 @@
 All notable changes to Zilog-FS are documented in this file.
 Convention: bump the version in `Cargo.toml` (e.g. `0.1.1` → `0.1.2`) on every build/release and add an entry here.
 
+## [0.2.37] - 2026-12-28
+### Fixed
+- **Compaction EOF guard & per-disk error resilience (`src/fs/cluster.rs`, `src/worker.rs`)**:
+  - `compact_all_active_disk_holes_online()` kini mengecek ukuran EOF aktual `zilog.blk` di worker (`remote_health` / `fs::metadata`) sebelum merencanakan blok ekor `src_blk`, sehingga tidak pernah gagal `UnexpectedEof` (`HTTP 500`) jika `alloc.next_block` sempat lebih besar dari EOF pasca disconnect/remount disk.
+  - `remote_relocate_blocks()` kini menyertakan body pesan error asli dari worker pada HTTP non-2xx.
+  - Jika 1 disk mengalami error I/O saat compaction, slot tujuan di-rollback bersih dan compaction tetap lanjut ke disk sehat lainnya tanpa membatalkan seluruh job rebalance.
+- Menambahkan regression test `online_compaction_clamps_to_actual_blk_eof_without_500_or_missing_blocks` di `tests/online_rebalance.rs`.
+
 ## [0.2.36] - 2026-12-27
 ### Performance
 - **CLI Fast-Path via Master RAM (`src/s3.rs`, `src/main.rs`)**:

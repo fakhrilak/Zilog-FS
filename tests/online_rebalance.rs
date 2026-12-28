@@ -454,3 +454,49 @@ fn online_compaction_mid_cancel_leaves_zero_missing_blocks() {
     let _ = dir;
 }
 
+#[test]
+fn online_compaction_clamps_to_actual_blk_eof_without_500_or_missing_blocks() {
+    let (_dir, cfg_path, _disks) = setup_cluster(2, 2);
+
+    let mut surviving: Vec<(String, Vec<u8>)> = Vec::new();
+    {
+        let mut zfs = ZilogFs::open(&cfg_path).unwrap();
+        for i in 0..12u8 {
+            let vp = format!("/eof_cmp/f_{i:02}.bin");
+            let data = vec![0x30u8.wrapping_add(i); 256 * 1024];
+            zfs.put(&vp, &data).unwrap();
+            if i % 2 == 1 {
+                surviving.push((vp, data));
+            }
+        }
+        for i in (0..12u8).step_by(2) {
+            zfs.delete_permanent(&format!("/eof_cmp/f_{i:02}.bin"))
+                .unwrap();
+        }
+    }
+
+    // Simulate allocator `next_block` drifting 500 blocks past actual `zilog.blk` EOF
+    // (as can happen after a sudden disk disconnect + ext4 journal recovery).
+    {
+        let mut meta = zilog_fs::ClusterMetadata::load_for_master(&cfg_path, &[]).unwrap();
+        if let Some(alloc) = meta.allocators.get_mut("disk0") {
+            alloc.next_block += 500;
+        }
+        meta.save_for_master_to_disk(&cfg_path).unwrap();
+    }
+
+    // Online compaction must clamp to actual `zilog.blk` EOF, succeed cleanly without UnexpectedEof,
+    // and leave 0 missing blocks + 100% intact data.
+    let moved = ZilogFs::compact_all_active_disk_holes_online(&cfg_path, None, None).unwrap();
+    assert!(moved > 0, "expected compaction to move valid tail blocks");
+
+    let ro = ZilogFs::open_readonly(&cfg_path).unwrap();
+    let st = ro.status();
+    assert_eq!(st.missing_files, 0);
+    assert_eq!(st.under_replicated_files, 0);
+    for (vp, want) in &surviving {
+        let got = ro.get(vp).unwrap();
+        assert_eq!(&got, want, "data mismatch on {vp} after EOF-clamped compaction");
+    }
+}
+
