@@ -1742,13 +1742,17 @@ impl ZilogFs {
         }
         let mut out = Vec::with_capacity(entry.size as usize);
         for chunk in &entry.chunks {
-            let part = self.read_verified_from_map(
-                &entry.virtual_path,
-                &chunk.replica_blocks,
-                chunk.size,
-                &chunk.sha256,
-                skip_disk_id,
-            )?;
+            let part = if chunk.ec.is_some() {
+                self.read_ec_chunk(&entry.virtual_path, chunk)?
+            } else {
+                self.read_verified_from_map(
+                    &entry.virtual_path,
+                    &chunk.replica_blocks,
+                    chunk.size,
+                    &chunk.sha256,
+                    skip_disk_id,
+                )?
+            };
             out.extend_from_slice(&part);
         }
         Ok(out)

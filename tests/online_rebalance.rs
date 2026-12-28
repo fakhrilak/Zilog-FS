@@ -500,3 +500,205 @@ fn online_compaction_clamps_to_actual_blk_eof_without_500_or_missing_blocks() {
     }
 }
 
+#[test]
+fn online_rebalance_moves_ec_2_1_shards_and_preserves_integrity_and_hardlinks() {
+    let (dir, cfg_path, _disks) = setup_cluster(3, 2);
+    {
+        let mut c = zilog_fs::ZilogConfig::load(&cfg_path).unwrap();
+        c.ec_data_shards = 2;
+        c.ec_parity_shards = 1;
+        c.ec_min_size_mb = 0;
+        c.save(&cfg_path).unwrap();
+    }
+
+    // Seed 6 EC 2+1 files (512 KiB each) + 1 hardlink on disk0..disk2.
+    let mut expected: Vec<(String, Vec<u8>)> = Vec::new();
+    {
+        let mut zfs = ZilogFs::open(&cfg_path).unwrap();
+        for i in 0..6u8 {
+            let vp = format!("/ec/file_{i:02}.bin");
+            let data: Vec<u8> = (0..(512 * 1024))
+                .map(|j| ((j as u8).wrapping_mul(37)).wrapping_add(i.wrapping_mul(11)))
+                .collect();
+            zfs.put(&vp, &data).unwrap();
+            expected.push((vp, data));
+        }
+        zfs.hardlink("/ec/file_00.bin", "/ec/file_00_hl.bin")
+            .unwrap();
+        let hl_data = expected[0].1.clone();
+        expected.push(("/ec/file_00_hl.bin".to_string(), hl_data));
+    }
+
+    // Confirm files are stored as EC 2+1 on disk0..disk2.
+    {
+        let meta = zilog_fs::ClusterMetadata::load_for_master(&cfg_path, &[]).unwrap();
+        let e0 = meta.files.get("ec/file_00.bin").unwrap();
+        assert!(
+            !e0.chunks.is_empty() && e0.chunks[0].ec.is_some(),
+            "expected EC 2+1 chunks before rebalance"
+        );
+    }
+
+    // Add 2 fresh empty disks (disk3, disk4) simulating 3 -> 5 disk expansion.
+    for name in ["disk3", "disk4"] {
+        let d = dir.path().join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut zfs = ZilogFs::open(&cfg_path).unwrap();
+        zfs.recom(name, Some(d)).unwrap();
+    }
+
+    // Run online rebalance WITH online compaction.
+    let rep =
+        ZilogFs::rebalance_online_with_options(&cfg_path, false, Some(100), false, None).unwrap();
+    assert!(
+        rep.replicas_moved > 0,
+        "expected EC shards to move onto disk3/disk4, got replicas_moved=0"
+    );
+
+    // Verify metadata invariants:
+    // - disk3 and disk4 both hold EC shards
+    // - Every EC chunk has 3 distinct disks and shard indices {0, 1, 2}
+    // - Hardlink sibling has identical replica_blocks & ec_shard_index
+    {
+        let meta = zilog_fs::ClusterMetadata::load_for_master(&cfg_path, &[]).unwrap();
+        let mut disk_shards: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (vp, entry) in &meta.files {
+            for c in &entry.chunks {
+                if let Some(ref stripe) = c.ec {
+                    let expected_shards = stripe.data_shards + stripe.parity_shards;
+                    assert_eq!(
+                        c.replica_blocks.len(),
+                        expected_shards,
+                        "{vp} EC chunk replica_blocks count mismatch"
+                    );
+                    assert_eq!(
+                        c.ec_shard_index.len(),
+                        expected_shards,
+                        "{vp} EC chunk ec_shard_index count mismatch"
+                    );
+                    let mut seen_idx: Vec<usize> = c.ec_shard_index.values().copied().collect();
+                    seen_idx.sort_unstable();
+                    assert_eq!(
+                        seen_idx,
+                        vec![0, 1, 2],
+                        "{vp} EC chunk must preserve shard indices 0,1,2"
+                    );
+                    for disk_id in c.replica_blocks.keys() {
+                        assert!(
+                            c.ec_shard_index.contains_key(disk_id),
+                            "{vp} replica_blocks key {disk_id} missing from ec_shard_index"
+                        );
+                        *disk_shards.entry(disk_id.clone()).or_default() += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            disk_shards.get("disk3").copied().unwrap_or(0) > 0,
+            "expected EC shards rebalanced onto disk3: {disk_shards:?}"
+        );
+        assert!(
+            disk_shards.get("disk4").copied().unwrap_or(0) > 0,
+            "expected EC shards rebalanced onto disk4: {disk_shards:?}"
+        );
+
+        let p0 = meta.files.get("ec/file_00.bin").unwrap();
+        let hl = meta.files.get("ec/file_00_hl.bin").unwrap();
+        assert_eq!(p0.chunks[0].replica_blocks, hl.chunks[0].replica_blocks);
+        assert_eq!(p0.chunks[0].ec_shard_index, hl.chunks[0].ec_shard_index);
+    }
+
+    // Verify 0 missing/under-replicated and bit-for-bit integrity on all files + hardlink.
+    let ro = ZilogFs::open_readonly(&cfg_path).unwrap();
+    let st = ro.status();
+    assert_eq!(st.missing_files, 0);
+    assert_eq!(st.under_replicated_files, 0);
+    for (vp, want) in &expected {
+        let got = ro.get(vp).unwrap();
+        assert_eq!(&got, want, "EC data mismatch on {vp} after rebalance");
+    }
+
+    // Degraded read check: wipe disk0's zilog.blk and verify EC 2+1 still decodes every file!
+    let _ = std::fs::remove_file(dir.path().join("disk0").join("zilog.blk"));
+    let ro_deg = ZilogFs::open_readonly(&cfg_path).unwrap();
+    for (vp, want) in &expected {
+        let got = ro_deg.get(vp).unwrap();
+        assert_eq!(
+            &got, want,
+            "EC degraded read mismatch on {vp} after disk0 failure post-rebalance"
+        );
+    }
+}
+
+#[test]
+fn online_rebalance_ec_mid_cancel_zero_missing_blocks() {
+    let (dir, cfg_path, _disks) = setup_cluster(3, 2);
+    {
+        let mut c = zilog_fs::ZilogConfig::load(&cfg_path).unwrap();
+        c.ec_data_shards = 2;
+        c.ec_parity_shards = 1;
+        c.ec_min_size_mb = 0;
+        c.save(&cfg_path).unwrap();
+    }
+
+    let mut expected: Vec<(String, Vec<u8>)> = Vec::new();
+    {
+        let mut zfs = ZilogFs::open(&cfg_path).unwrap();
+        for i in 0..8u8 {
+            let vp = format!("/ec_cancel/f_{i:02}.bin");
+            let data: Vec<u8> = (0..(512 * 1024))
+                .map(|j| ((j as u8).wrapping_mul(19)).wrapping_add(i))
+                .collect();
+            zfs.put(&vp, &data).unwrap();
+            expected.push((vp, data));
+        }
+    }
+
+    let d3 = dir.path().join("disk3");
+    std::fs::create_dir_all(&d3).unwrap();
+    {
+        let mut zfs = ZilogFs::open(&cfg_path).unwrap();
+        zfs.recom("disk3", Some(d3)).unwrap();
+    }
+
+    // Throttle to 2 MiB/s and cancel mid-flight.
+    zilog_fs::jobs::clear_cancel();
+    let cfg_bg = cfg_path.clone();
+    let handle = std::thread::spawn(move || {
+        ZilogFs::rebalance_online_with_options(&cfg_bg, true, Some(2), false, None)
+    });
+    std::thread::sleep(Duration::from_millis(250));
+    zilog_fs::jobs::request_cancel();
+    let res = handle.join().unwrap();
+    zilog_fs::jobs::clear_cancel();
+
+    assert!(
+        matches!(res, Err(zilog_fs::ZilogError::Cancelled(_))),
+        "expected graceful Cancelled mid EC rebalance, got {res:?}"
+    );
+
+    let ro = ZilogFs::open_readonly(&cfg_path).unwrap();
+    let st = ro.status();
+    assert_eq!(st.missing_files, 0, "mid-cancel EC rebalance must have 0 missing blocks");
+    assert_eq!(st.under_replicated_files, 0);
+    for (vp, want) in &expected {
+        let got = ro.get(vp).unwrap();
+        assert_eq!(&got, want, "data corruption on {vp} after mid-cancel EC rebalance");
+    }
+
+    // Resume EC rebalance to completion and verify again.
+    let rep =
+        ZilogFs::rebalance_online_with_options(&cfg_path, true, None, false, None).unwrap();
+    assert!(rep.replicas_moved > 0);
+    let ro2 = ZilogFs::open_readonly(&cfg_path).unwrap();
+    let st2 = ro2.status();
+    assert_eq!(st2.missing_files, 0);
+    assert_eq!(st2.under_replicated_files, 0);
+    for (vp, want) in &expected {
+        let got = ro2.get(vp).unwrap();
+        assert_eq!(&got, want, "data mismatch on {vp} after resumed EC rebalance");
+    }
+}
+
+

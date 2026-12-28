@@ -3,6 +3,19 @@
 All notable changes to Zilog-FS are documented in this file.
 Convention: bump the version in `Cargo.toml` (e.g. `0.1.1` → `0.1.2`) on every build/release and add an entry here.
 
+## [0.2.38] - 2026-12-28
+### Added
+- **Online Erasure Coding (EC k+m) Shard Rebalance (`src/fs/cluster.rs`)**:
+  - `rebalance_online_with_options()` kini mendukung pemindahan shard **EC `k+m`** (mis. `EC 2+1`) secara 2-fase lock-free dan throttled (`rebalance_max_mb_per_sec`), tidak lagi melewati chunk dengan `c.ec.is_some()`.
+  - Fase 1 merencanakan pemindahan shard per disk (`copy_bytes = stripe.shard_size`) dengan menjaga invariant: tidak pernah menaruh 2 shard dari stripe yang sama pada disk yang sama (maupun host yang sama pada cluster multi-host).
+  - Fase 2b membaca eksklusif dari `max_id` (karena tiap disk EC menyimpan shard yang berbeda) dengan validasi panjang baca penuh & throttle bandwidth live-reload.
+  - Fase 3 memverifikasi metadata & extent sumber belum berubah (aman terhadap concurrent write/delete/defrag), memperbarui `replica_blocks` **dan** `ec_shard_index` secara atomik pada file utama + seluruh hardlink sibling, lalu membebaskan blok lama sekali.
+- Menambahkan 2 regression test di `tests/online_rebalance.rs`:
+  - `online_rebalance_moves_ec_2_1_shards_and_preserves_integrity_and_hardlinks` (ekspansi 3 → 5 disk + online compaction + hardlink + degraded read setelah disk0 dihapus).
+  - `online_rebalance_ec_mid_cancel_zero_missing_blocks` (cancel di tengah jalan + resume -> `missing_files == 0`, `under_replicated_files == 0`, data 100% utuh).
+### Fixed
+- `ZilogFs::get()` (`read_verified_from_replicas()` di `src/fs/io.rs`) kini memanggil `read_ec_chunk()` untuk chunk EC `k+m` (sebelumnya hanya `get_to_writer()` yang memanggil jalur EC).
+
 ## [0.2.37] - 2026-12-28
 ### Fixed
 - **Compaction EOF guard & per-disk error resilience (`src/fs/cluster.rs`, `src/worker.rs`)**:

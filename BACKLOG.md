@@ -2,9 +2,9 @@
 
 Dokumen ini berisi daftar tugas lanjutan untuk membuat **Zilog-FS** siap production skala lebih besar (multi-user / high-concurrency / Hive on S3). Ditulis agar mudah langsung dilanjutkan oleh AI atau developer berikutnya.
 
-## Status Saat Ini (`v0.2.31` - 2026-12-27)
-- Binary di `/root/Zilog-FS` (`v0.2.31`), deployed di `/usr/local/bin/zilog-fs`.
-- Active disks (4): `/data/01`–`/data/03` (`458G` each) + `/data/04` (`1.8T`, WD20EARX) — total kapasitas **`3.1 TiB`**.
+## Status Saat Ini (`v0.2.38` - 2026-12-28)
+- Binary di `/root/Zilog-FS` (`v0.2.38`), deployed di `/usr/local/bin/zilog-fs`.
+- Active disks (5): `/data/01`–`/data/03` (`458G` each) + `/data/04` (`1.8T`, WD20EARX) + `/data/05` (`2.7T`, OOS3000G) — total kapasitas **`5.8 TiB`**.
 - Config `/etc/zilog-fs/zilog-fs.toml`:
   - `batch_size_mb = 32`, `balance_by_free_space = true`.
   - `nfs_max_stream_ram_mb = 512`, `nfs_max_concurrent_flushes = 3`, `nfs_flush_idle_secs = 30`.
