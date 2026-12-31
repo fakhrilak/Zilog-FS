@@ -3,6 +3,21 @@
 All notable changes to Zilog-FS are documented in this file.
 Convention: bump the version in `Cargo.toml` (e.g. `0.1.1` → `0.1.2`) on every build/release and add an entry here.
 
+## [0.2.39] - 2026-12-29
+### Performance / Fixed
+- **Hilangkan bottleneck `sync` ~70 detik/file akibat `HashSet` `free_blocks` pada `replay_edits` & `compact_tail` (`src/metadata.rs`)**:
+  - `DiskAllocator::compact_tail()` kini memakai `sort_unstable()` + `dedup()` + `pop()` in-place (**0 alokasi `HashSet<u64>`**) dengan `shrink_to_fit()` hanya bila excess capacity > 65.536 elemen, menghilangkan lonjakan RAM multi-GB dan CPU spinning pada cluster dengan jutaan `free_blocks`.
+  - `replay_edits_file_from_offset()` kini hanya melacak delta `added`/`removed` per disk untuk edit yang baru masuk (bukan menyalin seluruh `free_blocks` ke `HashSet` tiap kali 1 edit bertambah di `.edits`), dilengkapi range guard `[min_r, max_r]` pada `retain()` dan hanya memanggil `compact_tail()` bila ada blok yang dibebaskan (`!delta.added.is_empty()`).
+- **Master Control API `/cluster/sync`, `/cluster/sync/status`, `/cluster/sync/cancel` (`src/s3.rs`, `src/main.rs`, `src/fs/cluster.rs`)**:
+  - Menyelaraskan `zilog-fs sync` dengan `rebalance` (`v0.2.30`) dan `defrag` (`v0.2.35`): otomatis berjalan di dalam proses Master memakai cache RAM aktif (**0 ms reload `zilog-fs.meta`**, tanpa duplikasi RAM ~2,8 GB, tanpa replay `.edits` lintas proses, dan berbagi `IN_FLIGHT_UPLOADS`), dengan fallback lokal bila Master tidak aktif.
+  - Background scrub Master (`serve_master`) kini juga mengecek `rebalance_state().running` dan `sync_state().running` (melengkapi `v0.2.17`) agar tidak pernah bentrok dengan job Master-hosted.
+- **Percepatan Online Rebalance & Compaction secara aman tanpa missing block / under-replicated (`src/fs/cluster.rs`)**:
+  - `rebalance_online_with_options()` kini memproses `plan_batch` (hingga 256 move / 256 MiB per scan) dalam sub-batch paralel **4 worker lock-free** (`PARALLEL_MOVES = 4`) dengan 1 short lock alokasi (Fase 2a), 1 short lock commit + verifikasi `still_matches` + hardlink sibling atomic swap + rollback penuh bila gagal/cancel (Fase 3), serta shared global bandwidth pacer (`rebalance_max_mb_per_sec`).
+  - `compact_all_active_disk_holes_online()` mengganti alokasi `HashSet<u64>` + `VecDeque<u64>` per batch dengan **two-pointer scan in-place** (`front`/`back` + `drain(0..front)`) dan menambahkan extent-range pre-filter `[min_src, max_src]` pada Fase 1 & Fase 3 sehingga melewati >99,9% file non-tail dalam O(1).
+- Menambahkan 3 regression test baru:
+  - `incremental_edits_replay_with_large_free_blocks_stays_fast_and_exact` di `tests/async_metadata_checkpoint.rs`.
+  - `parallel_subbatch_rebalance_and_two_pointer_compaction_zero_missing_zero_under_replicated` dan `master_control_api_sync_runs_in_ram_and_repairs_under_replicated_zero_missing` di `tests/online_rebalance.rs`.
+
 ## [0.2.38] - 2026-12-28
 ### Added
 - **Online Erasure Coding (EC k+m) Shard Rebalance (`src/fs/cluster.rs`)**:

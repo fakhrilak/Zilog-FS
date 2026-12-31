@@ -144,6 +144,8 @@ pub fn serve_master(
             thread::sleep(Duration::from_secs(scrub_interval_secs));
             if crate::jobs::has_running_job_of_kind(bg_cfg.as_path(), "rebalance")
                 || crate::jobs::has_running_job_of_kind(bg_cfg.as_path(), "sync")
+                || rebalance_state().lock().map(|s| s.running).unwrap_or(false)
+                || sync_state().lock().map(|s| s.running).unwrap_or(false)
             {
                 continue;
             }
@@ -594,6 +596,32 @@ fn defrag_state() -> &'static std::sync::Mutex<DefragStatus> {
     STATE.get_or_init(|| std::sync::Mutex::new(DefragStatus::default()))
 }
 
+#[derive(serde::Deserialize)]
+struct SyncRequest {
+    #[serde(default)]
+    fast: bool,
+}
+
+#[derive(Clone, Default, serde::Serialize)]
+struct SyncStatus {
+    running: bool,
+    done: bool,
+    cancelled: bool,
+    error: Option<String>,
+    files_checked: usize,
+    replicas_created: usize,
+    bytes_synced: u64,
+    under_replicated_remaining: usize,
+    unrecoverable_files: Vec<String>,
+    last_line: String,
+}
+
+fn sync_state() -> &'static std::sync::Mutex<SyncStatus> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<SyncStatus>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(SyncStatus::default()))
+}
+
 fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
     let server = Server::http(listen).map_err(|e| {
         ZilogError::RemoteError(format!("Failed to bind control server on {listen}: {e}"))
@@ -902,6 +930,161 @@ fn run_control_server(listen: &str, cfg_path: Arc<PathBuf>) -> Result<()> {
                 }
             }
             (Method::Post, "/cluster/defrag/cancel") => {
+                match crate::config::ZilogConfig::load(cfg_path.as_path()) {
+                    Ok(cfg) => {
+                        if !cfg.cluster_token.is_empty()
+                            && req_token.as_deref() != Some(cfg.cluster_token.as_str())
+                        {
+                            Response::from_data(b"Unauthorized".to_vec())
+                                .with_status_code(StatusCode(401))
+                        } else {
+                            crate::jobs::request_cancel();
+                            Response::from_data(b"Cancel requested".to_vec())
+                                .with_status_code(StatusCode(200))
+                        }
+                    }
+                    Err(e) => Response::from_data(e.to_string().into_bytes())
+                        .with_status_code(StatusCode(500)),
+                }
+            }
+            (Method::Post, "/cluster/sync") => {
+                let mut body = String::new();
+                if let Err(e) = req.as_reader().read_to_string(&mut body) {
+                    Response::from_data(format!("Read error: {e}").into_bytes())
+                        .with_status_code(StatusCode(400))
+                } else {
+                    match crate::config::ZilogConfig::load(cfg_path.as_path()) {
+                        Ok(cfg) => {
+                            if !cfg.cluster_token.is_empty()
+                                && req_token.as_deref() != Some(cfg.cluster_token.as_str())
+                            {
+                                Response::from_data(b"Unauthorized".to_vec())
+                                    .with_status_code(StatusCode(401))
+                            } else {
+                                let parsed: SyncRequest = if body.trim().is_empty() {
+                                    SyncRequest { fast: false }
+                                } else {
+                                    match serde_json::from_str(&body) {
+                                        Ok(r) => r,
+                                        Err(e) => {
+                                            let _ = req.respond(
+                                                Response::from_data(
+                                                    format!("Invalid JSON: {e}").into_bytes(),
+                                                )
+                                                .with_status_code(StatusCode(400)),
+                                            );
+                                            return;
+                                        }
+                                    }
+                                };
+                                let state = sync_state();
+                                let mut guard = state.lock().unwrap();
+                                if guard.running {
+                                    Response::from_data(
+                                        b"Sync already running on master".to_vec(),
+                                    )
+                                    .with_status_code(StatusCode(409))
+                                } else {
+                                    *guard = SyncStatus {
+                                        running: true,
+                                        done: false,
+                                        cancelled: false,
+                                        error: None,
+                                        files_checked: 0,
+                                        replicas_created: 0,
+                                        bytes_synced: 0,
+                                        under_replicated_remaining: 0,
+                                        unrecoverable_files: Vec::new(),
+                                        last_line: "Online sync started on master".into(),
+                                    };
+                                    drop(guard);
+                                    crate::jobs::clear_cancel();
+                                    let bg_cfg = Arc::clone(&cfg_path);
+                                    let fast = parsed.fast;
+                                    let _ = std::thread::Builder::new()
+                                        .name("zilog-online-sync".into())
+                                        .spawn(move || {
+                                            let cb = |checked: usize,
+                                                      repaired: usize,
+                                                      synced: u64,
+                                                      line: &str| {
+                                                if let Ok(mut st) = sync_state().lock() {
+                                                    st.files_checked = checked;
+                                                    st.replicas_created = repaired;
+                                                    st.bytes_synced = synced;
+                                                    st.last_line = line.to_string();
+                                                }
+                                            };
+                                            let res = ZilogFs::sync_cooperative_with_options(
+                                                bg_cfg.as_path(),
+                                                fast,
+                                                Some(&cb),
+                                            );
+                                            crate::fs::trim_heap();
+                                            if let Ok(mut st) = sync_state().lock() {
+                                                st.running = false;
+                                                st.done = true;
+                                                match res {
+                                                    Ok(rep) => {
+                                                        st.files_checked = rep.files_checked;
+                                                        st.replicas_created = rep.replicas_created;
+                                                        st.bytes_synced = rep.bytes_synced;
+                                                        st.under_replicated_remaining =
+                                                            rep.under_replicated_remaining;
+                                                        st.unrecoverable_files =
+                                                            rep.unrecoverable_files;
+                                                        st.last_line = format!(
+                                                            "Sync complete (files_checked={}, replicas_created={}, bytes_synced={}, under_replicated_remaining={})",
+                                                            rep.files_checked,
+                                                            rep.replicas_created,
+                                                            rep.bytes_synced,
+                                                            rep.under_replicated_remaining
+                                                        );
+                                                    }
+                                                    Err(ZilogError::Cancelled(msg)) => {
+                                                        st.cancelled = true;
+                                                        st.last_line = msg;
+                                                    }
+                                                    Err(e) => {
+                                                        st.error = Some(e.to_string());
+                                                        st.last_line = format!("Error: {e}");
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    Response::from_data(b"Accepted".to_vec())
+                                        .with_status_code(StatusCode(202))
+                                }
+                            }
+                        }
+                        Err(e) => Response::from_data(e.to_string().into_bytes())
+                            .with_status_code(StatusCode(500)),
+                    }
+                }
+            }
+            (Method::Get, "/cluster/sync/status") => {
+                match crate::config::ZilogConfig::load(cfg_path.as_path()) {
+                    Ok(cfg) => {
+                        if !cfg.cluster_token.is_empty()
+                            && req_token.as_deref() != Some(cfg.cluster_token.as_str())
+                        {
+                            Response::from_data(b"Unauthorized".to_vec())
+                                .with_status_code(StatusCode(401))
+                        } else {
+                            let snap = sync_state().lock().unwrap().clone();
+                            let json = serde_json::to_vec(&snap).unwrap_or_default();
+                            Response::from_data(json)
+                                .with_status_code(StatusCode(200))
+                                .with_header(
+                                    Header::from_bytes("Content-Type", "application/json").unwrap(),
+                                )
+                        }
+                    }
+                    Err(e) => Response::from_data(e.to_string().into_bytes())
+                        .with_status_code(StatusCode(500)),
+                }
+            }
+            (Method::Post, "/cluster/sync/cancel") => {
                 match crate::config::ZilogConfig::load(cfg_path.as_path()) {
                     Ok(cfg) => {
                         if !cfg.cluster_token.is_empty()

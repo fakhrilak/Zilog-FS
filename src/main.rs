@@ -1375,7 +1375,7 @@ fn run(cli: Cli) -> Result<()> {
                 require_active_master(&cli.config)?;
                 zilog_fs::jobs::clear_cancel();
                 zilog_fs::jobs::install_cancel_handler();
-                match ZilogFs::sync_cooperative(&cli.config, fast) {
+                match run_sync_via_master_or_local(&cli.config, fast) {
                     Ok(report) => {
                         let msg = format!(
                             "Sync complete (files_checked={}, replicas_created={}, bytes_synced={}, under_replicated_remaining={})",
@@ -2477,6 +2477,105 @@ fn run_defrag_via_master_or_local(
             true,
             None,
         ),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct MasterSyncStatus {
+    running: bool,
+    done: bool,
+    cancelled: bool,
+    error: Option<String>,
+    files_checked: usize,
+    replicas_created: usize,
+    bytes_synced: u64,
+    under_replicated_remaining: usize,
+    #[serde(default)]
+    unrecoverable_files: Vec<String>,
+    last_line: String,
+}
+
+fn run_sync_via_master_or_local(
+    config_path: &std::path::Path,
+    fast: bool,
+) -> Result<zilog_fs::SyncReport> {
+    let token = zilog_fs::ZilogConfig::load(config_path)
+        .map(|c| c.cluster_token)
+        .unwrap_or_default();
+    let control_base = std::env::var("ZILOG_MASTER_CONTROL_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:9001".to_string());
+    let start_url = format!("{}/cluster/sync", control_base.trim_end_matches('/'));
+    let status_url = format!("{}/cluster/sync/status", control_base.trim_end_matches('/'));
+    let cancel_url = format!("{}/cluster/sync/cancel", control_base.trim_end_matches('/'));
+
+    let payload = serde_json::json!({ "fast": fast });
+
+    let mut req = ureq::post(&start_url)
+        .timeout(std::time::Duration::from_secs(10))
+        .set("Content-Type", "application/json");
+    if !token.is_empty() {
+        req = req.set("X-Zilog-Token", &token);
+    }
+
+    match req.send_string(&payload.to_string()) {
+        Ok(_) => {
+            eprintln!("Running online sync via active Master ({control_base})...");
+            zilog_fs::jobs::clear_cancel();
+            zilog_fs::jobs::install_cancel_handler();
+            let mut prev_line = String::new();
+            let mut cancel_sent = false;
+            loop {
+                if zilog_fs::jobs::is_cancel_requested() && !cancel_sent {
+                    let mut creq = ureq::post(&cancel_url)
+                        .timeout(std::time::Duration::from_secs(5));
+                    if !token.is_empty() {
+                        creq = creq.set("X-Zilog-Token", &token);
+                    }
+                    let _ = creq.call();
+                    cancel_sent = true;
+                }
+                let mut sreq = ureq::get(&status_url)
+                    .timeout(std::time::Duration::from_secs(10));
+                if !token.is_empty() {
+                    sreq = sreq.set("X-Zilog-Token", &token);
+                }
+                if let Ok(resp) = sreq.call()
+                    && let Ok(body) = resp.into_string()
+                    && let Ok(st) = serde_json::from_str::<MasterSyncStatus>(&body)
+                {
+                    if !st.last_line.is_empty() && st.last_line != prev_line {
+                        eprintln!("{}", st.last_line);
+                        prev_line = st.last_line.clone();
+                    }
+                    if st.done && !st.running {
+                        if st.cancelled {
+                            return Err(zilog_fs::ZilogError::Cancelled(st.last_line));
+                        }
+                        if let Some(err) = st.error {
+                            return Err(zilog_fs::ZilogError::RemoteError(err));
+                        }
+                        return Ok(zilog_fs::SyncReport {
+                            files_checked: st.files_checked,
+                            replicas_created: st.replicas_created,
+                            bytes_synced: st.bytes_synced,
+                            under_replicated_remaining: st.under_replicated_remaining,
+                            unrecoverable_files: st.unrecoverable_files,
+                        });
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+        Err(ureq::Error::Status(409, _)) => Err(zilog_fs::ZilogError::RemoteError(
+            "Online sync is already running on master".into(),
+        )),
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            Err(zilog_fs::ZilogError::RemoteError(format!(
+                "Master control API error ({code}): {body}"
+            )))
+        }
+        Err(ureq::Error::Transport(_)) => ZilogFs::sync_cooperative(config_path, fast),
     }
 }
 

@@ -432,17 +432,36 @@ impl DiskAllocator {
     }
 
     /// Reclaims trailing free blocks at the end of `zilog.blk` and returns the new `next_block`.
+    /// Uses in-place sort + dedup (zero `HashSet` allocation) so millions of free blocks never
+    /// spike RAM or CPU during incremental edit replay or online compaction.
     pub fn compact_tail(&mut self) -> u64 {
         if self.free_blocks.is_empty() {
             return self.next_block;
         }
-        let mut free_set: std::collections::HashSet<u64> = self.free_blocks.drain(..).collect();
-        while self.next_block > 0 && free_set.remove(&(self.next_block - 1)) {
-            self.next_block -= 1;
-        }
-        self.free_blocks.extend(free_set);
         self.free_blocks.sort_unstable();
-        self.free_blocks.shrink_to_fit();
+        self.free_blocks.dedup();
+        if self.free_blocks.last().copied() < Some(self.next_block) {
+            while self.next_block > 0 && self.free_blocks.last() == Some(&(self.next_block - 1)) {
+                self.free_blocks.pop();
+                self.next_block -= 1;
+            }
+        } else {
+            let hi = self.free_blocks.partition_point(|&b| b < self.next_block);
+            let mut lo = hi;
+            while self.next_block > 0
+                && lo > 0
+                && self.free_blocks[lo - 1] == self.next_block - 1
+            {
+                lo -= 1;
+                self.next_block -= 1;
+            }
+            if lo < hi {
+                self.free_blocks.drain(lo..hi);
+            }
+        }
+        if self.free_blocks.capacity() > self.free_blocks.len().saturating_add(65_536) {
+            self.free_blocks.shrink_to_fit();
+        }
         self.next_block
     }
 }
@@ -725,39 +744,40 @@ impl ClusterMetadata {
         let mut reader = BufReader::new(file);
         let mut pos = byte_offset;
         let mut line = String::new();
-        // Lazily materialize `free_blocks` as HashSets during replay so replaying tens of
-        // thousands of compact edits (`allocators: None`) is O(total_blocks) instead of
-        // O(edits * free_blocks), and `compact_tail()` runs once at the end.
-        let mut free_sets: Option<BTreeMap<String, std::collections::HashSet<u64>>> = None;
-        fn ensure_free_sets<'a>(
-            allocators: &BTreeMap<String, DiskAllocator>,
-            free_sets: &'a mut Option<BTreeMap<String, std::collections::HashSet<u64>>>,
-        ) -> &'a mut BTreeMap<String, std::collections::HashSet<u64>> {
-            free_sets.get_or_insert_with(|| {
-                allocators
-                    .iter()
-                    .map(|(k, a)| (k.clone(), a.free_blocks.iter().copied().collect()))
-                    .collect()
-            })
+        // Track only the per-disk block delta (added / removed) touched by edits in this replay
+        // window instead of copying all existing `free_blocks` into a multi-GB `HashSet`.
+        // Keeps both 1-edit incremental catch-ups and bulk startup replays O(delta) memory,
+        // and preserves the O(extents) fast-path when `free_blocks` is empty.
+        #[derive(Default)]
+        struct ReplayAllocDelta {
+            added: std::collections::HashSet<u64>,
+            removed: std::collections::HashSet<u64>,
         }
-        let free_into_sets =
-            |sets: &mut BTreeMap<String, std::collections::HashSet<u64>>, entry: &FileEntry| {
-                for (disk_id, blocks) in &entry.replica_blocks {
-                    sets.entry(disk_id.clone()).or_default().extend(blocks.iter());
-                }
-                for chunk in &entry.chunks {
-                    for (disk_id, blocks) in &chunk.replica_blocks {
-                        sets.entry(disk_id.clone()).or_default().extend(blocks.iter());
-                    }
+        let mut deltas: BTreeMap<String, ReplayAllocDelta> = BTreeMap::new();
+        let free_into_deltas = |deltas: &mut BTreeMap<String, ReplayAllocDelta>, entry: &FileEntry| {
+            let mut apply = |disk_id: &String, blocks: &BlockExtents| {
+                let d = deltas.entry(disk_id.clone()).or_default();
+                for b in blocks.iter() {
+                    d.removed.remove(&b);
+                    d.added.insert(b);
                 }
             };
-        let alloc_from_sets = |allocators: &mut BTreeMap<String, DiskAllocator>,
-                               sets: &mut BTreeMap<String, std::collections::HashSet<u64>>,
-                               entry: &FileEntry| {
+            for (disk_id, blocks) in &entry.replica_blocks {
+                apply(disk_id, blocks);
+            }
+            for chunk in &entry.chunks {
+                for (disk_id, blocks) in &chunk.replica_blocks {
+                    apply(disk_id, blocks);
+                }
+            }
+        };
+        let alloc_from_deltas = |allocators: &mut BTreeMap<String, DiskAllocator>,
+                                 deltas: &mut BTreeMap<String, ReplayAllocDelta>,
+                                 entry: &FileEntry| {
             let mut apply = |disk_id: &String, blocks: &BlockExtents| {
                 let alloc = allocators.entry(disk_id.clone()).or_default();
-                let set = sets.entry(disk_id.clone()).or_default();
-                let set_empty = set.is_empty();
+                let d = deltas.entry(disk_id.clone()).or_default();
+                let has_free = !alloc.free_blocks.is_empty() || !d.added.is_empty();
                 for &(start, len) in &blocks.runs {
                     if len == 0 {
                         continue;
@@ -766,9 +786,10 @@ impl ClusterMetadata {
                     if end > alloc.next_block {
                         alloc.next_block = end;
                     }
-                    if !set_empty {
+                    if has_free {
                         for b in start..end {
-                            set.remove(&b);
+                            d.added.remove(&b);
+                            d.removed.insert(b);
                         }
                     }
                 }
@@ -817,19 +838,18 @@ impl ClusterMetadata {
                     let old_entry = self.files.insert(entry.virtual_path.clone(), entry.clone());
                     if let Some(a) = allocators {
                         self.allocators = a;
-                        free_sets = None;
+                        deltas.clear();
                     } else {
-                        let sets = ensure_free_sets(&self.allocators, &mut free_sets);
                         if let Some(old) = old_entry {
                             let still_shared = old.hardlink_id.is_some_and(|hl_id| {
                                 self.files.values().any(|e| e.hardlink_id == Some(hl_id))
                             });
                             if !still_shared && old.symlink_target.is_none() {
-                                free_into_sets(sets, &old);
+                                free_into_deltas(&mut deltas, &old);
                             }
                         }
                         if entry.symlink_target.is_none() {
-                            alloc_from_sets(&mut self.allocators, sets, &entry);
+                            alloc_from_deltas(&mut self.allocators, &mut deltas, &entry);
                         }
                     }
                 }
@@ -845,14 +865,13 @@ impl ClusterMetadata {
                     let old_entry = self.files.remove(&virtual_path);
                     if let Some(a) = allocators {
                         self.allocators = a;
-                        free_sets = None;
+                        deltas.clear();
                     } else if let Some(old) = old_entry {
                         let still_shared = old.hardlink_id.is_some_and(|hl_id| {
                             self.files.values().any(|e| e.hardlink_id == Some(hl_id))
                         });
                         if !still_shared && old.symlink_target.is_none() {
-                            let sets = ensure_free_sets(&self.allocators, &mut free_sets);
-                            free_into_sets(sets, &old);
+                            free_into_deltas(&mut deltas, &old);
                         }
                     }
                 }
@@ -895,23 +914,40 @@ impl ClusterMetadata {
                     };
                     if let Some(a) = allocators {
                         self.allocators = a;
-                        free_sets = None;
+                        deltas.clear();
                     } else if let Some(old) = old_dst {
                         let still_shared = old.hardlink_id.is_some_and(|hl_id| {
                             self.files.values().any(|e| e.hardlink_id == Some(hl_id))
                         });
                         if !still_shared && old.symlink_target.is_none() {
-                            let sets = ensure_free_sets(&self.allocators, &mut free_sets);
-                            free_into_sets(sets, &old);
+                            free_into_deltas(&mut deltas, &old);
                         }
                     }
                 }
             }
         }
-        if let Some(sets) = free_sets {
-            for (disk_id, set) in sets {
-                let alloc = self.allocators.entry(disk_id).or_default();
-                alloc.free_blocks = set.into_iter().collect();
+        for (disk_id, delta) in deltas {
+            if delta.added.is_empty() && delta.removed.is_empty() {
+                continue;
+            }
+            let alloc = self.allocators.entry(disk_id).or_default();
+            if !delta.removed.is_empty() && !alloc.free_blocks.is_empty() {
+                let mut min_r = u64::MAX;
+                let mut max_r = 0u64;
+                for &b in &delta.removed {
+                    if b < min_r {
+                        min_r = b;
+                    }
+                    if b > max_r {
+                        max_r = b;
+                    }
+                }
+                alloc
+                    .free_blocks
+                    .retain(|b| *b < min_r || *b > max_r || !delta.removed.contains(b));
+            }
+            if !delta.added.is_empty() {
+                alloc.free_blocks.extend(delta.added);
                 alloc.compact_tail();
             }
         }

@@ -1311,6 +1311,14 @@ impl ZilogFs {
         config_path: impl AsRef<Path>,
         only_under_replicated: bool,
     ) -> Result<SyncReport> {
+        Self::sync_cooperative_with_options(config_path, only_under_replicated, None)
+    }
+
+    pub fn sync_cooperative_with_options(
+        config_path: impl AsRef<Path>,
+        only_under_replicated: bool,
+        on_progress: Option<&(dyn Fn(usize, usize, u64, &str) + Sync)>,
+    ) -> Result<SyncReport> {
         const BATCH_MAX_FILES: usize = 16;
         const YIELD_MS: u64 = 5;
 
@@ -1538,11 +1546,15 @@ impl ZilogFs {
             }
             if last_progress.elapsed() >= std::time::Duration::from_secs(2) {
                 let pct = (pos as f64 * 100.0) / total_candidates as f64;
-                eprintln!(
+                let line = format!(
                     "Sync progress: {pos}/{total_candidates} ({pct:.1}%) | checked={files_checked} repaired={replicas_created} unrecoverable={} synced={}",
                     unrecoverable_files.len(),
                     super::display::format_bytes(bytes_synced)
                 );
+                eprintln!("{line}");
+                if let Some(cb) = on_progress {
+                    cb(files_checked, replicas_created, bytes_synced, &line);
+                }
                 last_progress = std::time::Instant::now();
             }
 
@@ -3047,9 +3059,10 @@ impl ZilogFs {
         use sha2::{Digest, Sha256};
 
         const STREAM_BYTES: usize = 4 * 1024 * 1024;
-        const YIELD_MS: u64 = 2;
-        const PLAN_BATCH_MAX_MOVES: usize = 128;
+        const YIELD_MS: u64 = 1;
+        const PLAN_BATCH_MAX_MOVES: usize = 256;
         const PLAN_BATCH_MAX_BYTES: u64 = 256 * 1024 * 1024;
+        const PARALLEL_MOVES: usize = 4;
         const CFG_RELOAD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
         struct InFlightGuard;
@@ -3142,6 +3155,7 @@ impl ZilogFs {
         let mut last_progress = std::time::Instant::now();
         let mut last_cfg_check = std::time::Instant::now();
         let mut cached_mb_per_sec = effective_mb_per_sec(cfg_path, max_mb_per_sec);
+        let throttle_clock = std::sync::Mutex::new(std::time::Instant::now());
         let mut cancelled = false;
 
         loop {
@@ -3416,339 +3430,407 @@ impl ZilogFs {
                 break;
             }
 
-            for RebalancePlanItem {
-                max_id,
-                min_id,
-                vpath,
-                chunk_idx,
-                chunk_size,
-                copy_bytes,
-                sha,
-                ec_stripe,
-                ec_shard_idx,
-                max_load,
-                min_load,
-                block_size,
-                src_rep_map,
-                dst_disk,
-                src_disks,
-            } in plan_batch
-            {
+            let mut batch_iter = plan_batch.into_iter();
+            loop {
                 if crate::jobs::is_cancel_requested() {
                     cancelled = true;
                     break;
                 }
+                let sub_batch: Vec<RebalancePlanItem> =
+                    batch_iter.by_ref().take(PARALLEL_MOVES).collect();
+                if sub_batch.is_empty() {
+                    break;
+                }
+
                 if last_cfg_check.elapsed() >= CFG_RELOAD_INTERVAL {
                     cached_mb_per_sec = effective_mb_per_sec(cfg_path, max_mb_per_sec);
                     last_cfg_check = std::time::Instant::now();
                 }
 
-            if last_progress.elapsed() >= std::time::Duration::from_secs(2) {
-                let kind_tag = if let Some(sidx) = ec_shard_idx {
-                    format!("EC shard#{sidx} ")
-                } else {
-                    String::new()
-                };
-                let line = format!(
-                    "Rebalance progress: moved={replicas_moved} ({}) | {max_id} ({}) -> {min_id} ({}) | moving {kind_tag}{}{}",
-                    super::display::format_bytes(bytes_moved),
-                    super::display::format_bytes(max_load as u64 * block_size as u64),
-                    super::display::format_bytes(min_load as u64 * block_size as u64),
-                    super::display::format_bytes(copy_bytes),
-                    if cached_mb_per_sec > 0 {
-                        format!(" [throttle={} MiB/s]", cached_mb_per_sec)
+                if last_progress.elapsed() >= std::time::Duration::from_secs(2)
+                    && let Some(first) = sub_batch.first()
+                {
+                    let kind_tag = if let Some(sidx) = first.ec_shard_idx {
+                        format!("EC shard#{sidx} ")
                     } else {
                         String::new()
+                    };
+                    let line = format!(
+                        "Rebalance progress: moved={replicas_moved} ({}) | {} ({}) -> {} ({}) | moving {kind_tag}{}{}",
+                        super::display::format_bytes(bytes_moved),
+                        first.max_id,
+                        super::display::format_bytes(
+                            first.max_load as u64 * first.block_size as u64
+                        ),
+                        first.min_id,
+                        super::display::format_bytes(
+                            first.min_load as u64 * first.block_size as u64
+                        ),
+                        super::display::format_bytes(first.copy_bytes),
+                        if cached_mb_per_sec > 0 {
+                            format!(" [throttle={} MiB/s]", cached_mb_per_sec)
+                        } else {
+                            String::new()
+                        }
+                    );
+                    eprintln!("{line}");
+                    if let Some(cb) = on_progress {
+                        cb(replicas_moved, bytes_moved, &line);
                     }
-                );
-                eprintln!("{line}");
-                if let Some(cb) = on_progress {
-                    cb(replicas_moved, bytes_moved, &line);
+                    last_progress = std::time::Instant::now();
                 }
-                last_progress = std::time::Instant::now();
-            }
 
-            // Phase 2a: Short lock (< 2 ms) — reserve destination block IDs under IN_FLIGHT_UPLOADS.
-            let num_blocks = (copy_bytes as usize).div_ceil(block_size.max(1));
-            super::io::IN_FLIGHT_UPLOADS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            let _in_flight = InFlightGuard;
+                // Phase 2a: Single short lock (< 2 ms) — reserve destination blocks for the whole
+                // sub-batch under IN_FLIGHT_UPLOADS.
+                super::io::IN_FLIGHT_UPLOADS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let _in_flight = InFlightGuard;
 
-            let reserved_blocks: Vec<u64> = {
-                let _lock = Self::lock_cluster(cfg_path)?;
-                Self::with_cached_mut(cfg_path, |zfs| {
-                    Ok(zfs
-                        .metadata
-                        .allocators
-                        .entry(min_id.clone())
-                        .or_default()
-                        .allocate(num_blocks))
-                })?
-            };
-
-            // Phase 2b: 100% LOCK-FREE streaming read -> verify -> write -> bandwidth throttle.
-            // For EC chunks, each disk holds a distinct shard so we MUST copy exclusively from
-            // `max_id`. For replicated chunks, any healthy replica can serve as source and is
-            // verified against `sha`.
-            let slice_blocks = (STREAM_BYTES / block_size.max(1)).max(1);
-            let mut copy_ok = false;
-            let mut last_err: Option<ZilogError> = None;
-
-            for (src_disk_id, src_extents) in &src_rep_map {
-                if src_disk_id == &min_id {
-                    continue;
-                }
-                if ec_shard_idx.is_some() && src_disk_id != &max_id {
-                    continue;
-                }
-                let Some(src_disk) = src_disks.get(src_disk_id) else {
-                    continue;
+                let reserved_batch: Vec<(RebalancePlanItem, Vec<u64>)> = {
+                    let _lock = Self::lock_cluster(cfg_path)?;
+                    Self::with_cached_mut(cfg_path, |zfs| {
+                        let mut out = Vec::with_capacity(sub_batch.len());
+                        for item in sub_batch {
+                            let num_blocks =
+                                (item.copy_bytes as usize).div_ceil(item.block_size.max(1));
+                            let ids = zfs
+                                .metadata
+                                .allocators
+                                .entry(item.min_id.clone())
+                                .or_default()
+                                .allocate(num_blocks);
+                            out.push((item, ids));
+                        }
+                        Ok(out)
+                    })?
                 };
-                let total_blocks = src_extents.len();
-                if total_blocks == 0 || total_blocks != reserved_blocks.len() {
-                    continue;
-                }
 
-                let mut hasher = Sha256::new();
-                let mut remaining = copy_bytes;
-                let mut idx = 0usize;
-                let mut slice_err: Option<ZilogError> = None;
+                // Phase 2b: 100% LOCK-FREE parallel streaming read -> verify -> write with shared
+                // global bandwidth pacing.
+                let cur_mb_per_sec = cached_mb_per_sec;
+                let throttle_ref = &throttle_clock;
+                let copy_results: Vec<(RebalancePlanItem, Vec<u64>, bool, Option<ZilogError>)> =
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = reserved_batch
+                            .into_iter()
+                            .map(|(item, reserved_blocks)| {
+                                s.spawn(move || {
+                                    let slice_blocks =
+                                        (STREAM_BYTES / item.block_size.max(1)).max(1);
+                                    let mut copy_ok = false;
+                                    let mut last_err: Option<ZilogError> = None;
 
-                while idx < total_blocks && remaining > 0 {
-                    if crate::jobs::is_cancel_requested() {
-                        slice_err = Some(ZilogError::Cancelled(format!(
-                            "rebalance cancelled mid-copy on '{vpath}'"
-                        )));
-                        break;
-                    }
-                    let slice_start = std::time::Instant::now();
-                    let end_idx = (idx + slice_blocks).min(total_blocks);
-                    let src_ids = src_extents.slice_ids(idx, end_idx);
-                    let dst_ids = &reserved_blocks[idx..end_idx];
-                    let chunk_bytes = remaining.min((src_ids.len() * block_size) as u64);
+                                    for (src_disk_id, src_extents) in &item.src_rep_map {
+                                        if src_disk_id == &item.min_id {
+                                            continue;
+                                        }
+                                        if item.ec_shard_idx.is_some()
+                                            && src_disk_id != &item.max_id
+                                        {
+                                            continue;
+                                        }
+                                        let Some(src_disk) = item.src_disks.get(src_disk_id) else {
+                                            continue;
+                                        };
+                                        let total_blocks = src_extents.len();
+                                        if total_blocks == 0
+                                            || total_blocks != reserved_blocks.len()
+                                        {
+                                            continue;
+                                        }
 
-                    let data = match if let Some(ep) = src_disk.endpoint() {
-                        crate::worker::remote_read_blocks(ep, &src_ids, chunk_bytes, block_size)
-                    } else {
-                        super::io::read_blocks_from_disk(
-                            &src_disk.path,
-                            &src_ids,
-                            chunk_bytes,
-                            block_size,
-                        )
-                        .map_err(ZilogError::Io)
-                    } {
-                        Ok(d) => d,
-                        Err(e) => {
-                            slice_err = Some(e);
-                            break;
-                        }
-                    };
+                                        let mut hasher = Sha256::new();
+                                        let mut remaining = item.copy_bytes;
+                                        let mut idx = 0usize;
+                                        let mut slice_err: Option<ZilogError> = None;
 
-                    if data.len() as u64 != chunk_bytes {
-                        slice_err = Some(ZilogError::Io(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            format!(
-                                "short read during rebalance on '{vpath}' from {src_disk_id}: got {} of {chunk_bytes} bytes",
-                                data.len()
-                            ),
-                        )));
-                        break;
-                    }
+                                        while idx < total_blocks && remaining > 0 {
+                                            if crate::jobs::is_cancel_requested() {
+                                                slice_err = Some(ZilogError::Cancelled(format!(
+                                                    "rebalance cancelled mid-copy on '{}'",
+                                                    item.vpath
+                                                )));
+                                                break;
+                                            }
+                                            let end_idx = (idx + slice_blocks).min(total_blocks);
+                                            let src_ids = src_extents.slice_ids(idx, end_idx);
+                                            let dst_ids = &reserved_blocks[idx..end_idx];
+                                            let chunk_bytes = remaining
+                                                .min((src_ids.len() * item.block_size) as u64);
 
-                    if ec_shard_idx.is_none() {
-                        hasher.update(&data);
-                    }
-                    let write_res = if let Some(ep) = dst_disk.endpoint() {
-                        crate::worker::remote_write_blocks(ep, dst_ids, &data, block_size)
-                    } else {
-                        super::io::write_blocks_to_disk(&dst_disk.path, dst_ids, &data, block_size)
-                    };
-                    if let Err(e) = write_res {
-                        slice_err = Some(e);
-                        break;
-                    }
+                                            let data = match if let Some(ep) = src_disk.endpoint()
+                                            {
+                                                crate::worker::remote_read_blocks(
+                                                    ep,
+                                                    &src_ids,
+                                                    chunk_bytes,
+                                                    item.block_size,
+                                                )
+                                            } else {
+                                                super::io::read_blocks_from_disk(
+                                                    &src_disk.path,
+                                                    &src_ids,
+                                                    chunk_bytes,
+                                                    item.block_size,
+                                                )
+                                                .map_err(ZilogError::Io)
+                                            } {
+                                                Ok(d) => d,
+                                                Err(e) => {
+                                                    slice_err = Some(e);
+                                                    break;
+                                                }
+                                            };
 
-                    remaining = remaining.saturating_sub(data.len() as u64);
-                    idx = end_idx;
+                                            if data.len() as u64 != chunk_bytes {
+                                                slice_err = Some(ZilogError::Io(
+                                                    std::io::Error::new(
+                                                        std::io::ErrorKind::UnexpectedEof,
+                                                        format!(
+                                                            "short read during rebalance on '{}' from {src_disk_id}: got {} of {chunk_bytes} bytes",
+                                                            item.vpath,
+                                                            data.len()
+                                                        ),
+                                                    ),
+                                                ));
+                                                break;
+                                            }
 
-                    // Live-reloaded bandwidth throttle (HDFS Balancer style).
-                    if last_cfg_check.elapsed() >= CFG_RELOAD_INTERVAL {
-                        cached_mb_per_sec = effective_mb_per_sec(cfg_path, max_mb_per_sec);
-                        last_cfg_check = std::time::Instant::now();
-                    }
-                    if cached_mb_per_sec > 0 && !data.is_empty() {
-                        let expected_us = (data.len() as u128 * 1_000_000)
-                            / (cached_mb_per_sec as u128 * 1024 * 1024);
-                        let expected = std::time::Duration::from_micros(expected_us as u64);
-                        let elapsed = slice_start.elapsed();
-                        if elapsed < expected {
-                            let mut to_sleep = expected - elapsed;
-                            while !to_sleep.is_zero() {
-                                if crate::jobs::is_cancel_requested() {
-                                    break;
+                                            if item.ec_shard_idx.is_none() {
+                                                hasher.update(&data);
+                                            }
+                                            let write_res =
+                                                if let Some(ep) = item.dst_disk.endpoint() {
+                                                    crate::worker::remote_write_blocks(
+                                                        ep,
+                                                        dst_ids,
+                                                        &data,
+                                                        item.block_size,
+                                                    )
+                                                } else {
+                                                    super::io::write_blocks_to_disk(
+                                                        &item.dst_disk.path,
+                                                        dst_ids,
+                                                        &data,
+                                                        item.block_size,
+                                                    )
+                                                };
+                                            if let Err(e) = write_res {
+                                                slice_err = Some(e);
+                                                break;
+                                            }
+
+                                            remaining =
+                                                remaining.saturating_sub(data.len() as u64);
+                                            idx = end_idx;
+
+                                            // Global bandwidth pacer shared across parallel workers.
+                                            if cur_mb_per_sec > 0 && !data.is_empty() {
+                                                let expected_us = (data.len() as u128 * 1_000_000)
+                                                    / (cur_mb_per_sec as u128 * 1024 * 1024);
+                                                let dur =
+                                                    std::time::Duration::from_micros(expected_us as u64);
+                                                let target = {
+                                                    let mut clk = throttle_ref
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    let now = std::time::Instant::now();
+                                                    let next = (*clk).max(now) + dur;
+                                                    *clk = next;
+                                                    next
+                                                };
+                                                while let Some(rem) =
+                                                    target.checked_duration_since(
+                                                        std::time::Instant::now(),
+                                                    )
+                                                {
+                                                    if rem.is_zero()
+                                                        || crate::jobs::is_cancel_requested()
+                                                    {
+                                                        break;
+                                                    }
+                                                    std::thread::sleep(rem.min(
+                                                        std::time::Duration::from_millis(50),
+                                                    ));
+                                                }
+                                            }
+                                        }
+
+                                        if let Some(e) = slice_err {
+                                            if matches!(e, ZilogError::Cancelled(_)) {
+                                                last_err = Some(e);
+                                                break;
+                                            }
+                                            last_err = Some(e);
+                                            continue;
+                                        }
+
+                                        if item.ec_shard_idx.is_some() {
+                                            if remaining == 0 {
+                                                copy_ok = true;
+                                                break;
+                                            }
+                                        } else {
+                                            let actual = format!("{:x}", hasher.finalize());
+                                            if actual == item.sha {
+                                                copy_ok = true;
+                                                break;
+                                            }
+                                            last_err = Some(ZilogError::ChecksumMismatch {
+                                                path: item.vpath.clone(),
+                                                disk_id: src_disk_id.clone(),
+                                                expected: item.sha.clone(),
+                                                actual,
+                                            });
+                                        }
+                                    }
+
+                                    (item, reserved_blocks, copy_ok, last_err)
+                                })
+                            })
+                            .collect();
+                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+
+                // Phase 3: Single short lock (< 5 ms) — commit verified items & roll back any
+                // failed, cancelled, or concurrently modified items cleanly.
+                let (batch_committed_count, batch_committed_bytes, batch_cancelled, batch_skipped) = {
+                    let _lock = Self::lock_cluster(cfg_path)?;
+                    Self::with_cached_mut(cfg_path, |zfs| {
+                        let mut c_count = 0usize;
+                        let mut c_bytes = 0u64;
+                        let mut any_cancelled = false;
+                        let mut new_skipped: Vec<(String, Option<usize>)> = Vec::new();
+
+                        for (item, reserved_blocks, copy_ok, last_err) in copy_results {
+                            let new_ext = BlockExtents::from(reserved_blocks);
+                            if !copy_ok {
+                                zfs.metadata
+                                    .allocators
+                                    .entry(item.min_id.clone())
+                                    .or_default()
+                                    .free_extents(&new_ext);
+                                if matches!(last_err, Some(ZilogError::Cancelled(_))) {
+                                    any_cancelled = true;
+                                } else {
+                                    eprintln!(
+                                        "Warning: skipping unrecoverable '{}' during rebalance: {}",
+                                        item.vpath,
+                                        last_err
+                                            .map(|e| e.to_string())
+                                            .unwrap_or_else(|| "no healthy replica".into())
+                                    );
+                                    new_skipped.push((item.vpath, item.chunk_idx));
                                 }
-                                let step = to_sleep.min(std::time::Duration::from_millis(50));
-                                std::thread::sleep(step);
-                                to_sleep = to_sleep.saturating_sub(step);
+                                continue;
                             }
+
+                            let still_matches = zfs.metadata.files.get(&item.vpath).is_some_and(|e| {
+                                match item.chunk_idx {
+                                    None => {
+                                        e.chunks.is_empty()
+                                            && e.size == item.chunk_size
+                                            && e.sha256 == item.sha
+                                            && e.replica_blocks.get(&item.max_id)
+                                                == item.src_rep_map.get(&item.max_id)
+                                            && !e.replica_blocks.contains_key(&item.min_id)
+                                    }
+                                    Some(idx) => e.chunks.get(idx).is_some_and(|c| {
+                                        c.size == item.chunk_size
+                                            && c.sha256 == item.sha
+                                            && c.ec == item.ec_stripe
+                                            && c.replica_blocks.get(&item.max_id)
+                                                == item.src_rep_map.get(&item.max_id)
+                                            && !c.replica_blocks.contains_key(&item.min_id)
+                                            && match item.ec_shard_idx {
+                                                None => c.ec_shard_index.is_empty(),
+                                                Some(sidx) => {
+                                                    c.ec_shard_index.get(&item.max_id) == Some(&sidx)
+                                                        && !c.ec_shard_index.contains_key(&item.min_id)
+                                                }
+                                            }
+                                    }),
+                                }
+                            });
+
+                            if !still_matches {
+                                // Concurrent write/delete/defrag modified this file while we copied; discard cleanly.
+                                zfs.metadata
+                                    .allocators
+                                    .entry(item.min_id.clone())
+                                    .or_default()
+                                    .free_extents(&new_ext);
+                                continue;
+                            }
+
+                            let hardlink_id =
+                                zfs.metadata.files.get(&item.vpath).and_then(|e| e.hardlink_id);
+                            let target_paths: Vec<String> = if let Some(hid) = hardlink_id {
+                                zfs.metadata
+                                    .files
+                                    .iter()
+                                    .filter(|(_, e)| e.hardlink_id == Some(hid))
+                                    .map(|(p, _)| p.clone())
+                                    .collect()
+                            } else {
+                                vec![item.vpath.clone()]
+                            };
+
+                            let mut freed_old: Option<BlockExtents> = None;
+                            for p in &target_paths {
+                                if let Some(mut_entry) = zfs.metadata.files.get_mut(p) {
+                                    let target_map = match item.chunk_idx {
+                                        None => &mut mut_entry.replica_blocks,
+                                        Some(idx) => &mut mut_entry.chunks[idx].replica_blocks,
+                                    };
+                                    if let Some(old_blocks) = target_map.remove(&item.max_id)
+                                        && freed_old.is_none()
+                                    {
+                                        freed_old = Some(old_blocks);
+                                    }
+                                    target_map.insert(item.min_id.clone(), new_ext.clone());
+                                    if let (Some(idx), Some(sidx)) =
+                                        (item.chunk_idx, item.ec_shard_idx)
+                                    {
+                                        mut_entry.chunks[idx].ec_shard_index.remove(&item.max_id);
+                                        mut_entry.chunks[idx]
+                                            .ec_shard_index
+                                            .insert(item.min_id.clone(), sidx);
+                                    }
+                                }
+                            }
+                            if let Some(old_blocks) = freed_old {
+                                zfs.metadata
+                                    .allocators
+                                    .entry(item.max_id.clone())
+                                    .or_default()
+                                    .free_extents(&old_blocks);
+                            }
+
+                            for p in &target_paths {
+                                zfs.save_file_and_sync_peers(p, true)?;
+                            }
+                            c_count += 1;
+                            c_bytes = c_bytes.saturating_add(item.copy_bytes);
                         }
-                    }
-                }
 
-                if let Some(e) = slice_err {
-                    if matches!(e, ZilogError::Cancelled(_)) {
-                        last_err = Some(e);
-                        break;
-                    }
-                    last_err = Some(e);
-                    continue;
-                }
+                        Ok((c_count, c_bytes, any_cancelled, new_skipped))
+                    })?
+                };
 
-                if ec_shard_idx.is_some() {
-                    if remaining == 0 {
-                        copy_ok = true;
-                        break;
-                    }
-                } else {
-                    let actual = format!("{:x}", hasher.finalize());
-                    if actual == sha {
-                        copy_ok = true;
-                        break;
-                    }
-                    last_err = Some(ZilogError::ChecksumMismatch {
-                        path: vpath.clone(),
-                        disk_id: src_disk_id.clone(),
-                        expected: sha.clone(),
-                        actual,
-                    });
-                }
-            }
+                drop(_in_flight);
 
-            if !copy_ok {
-                // Free unused destination blocks under short lock.
-                let ext = BlockExtents::from(reserved_blocks);
-                if let Ok(_lock) = Self::lock_cluster(cfg_path) {
-                    let _ = Self::with_cached_mut(cfg_path, |zfs| {
-                        zfs.metadata
-                            .allocators
-                            .entry(min_id.clone())
-                            .or_default()
-                            .free_extents(&ext);
-                        Ok(())
-                    });
+                replicas_moved += batch_committed_count;
+                bytes_moved += batch_committed_bytes;
+                for s in batch_skipped {
+                    skipped.insert(s);
                 }
-                if matches!(last_err, Some(ZilogError::Cancelled(_))) {
+                if batch_cancelled {
                     cancelled = true;
                     break;
                 }
-                eprintln!(
-                    "Warning: skipping unrecoverable '{vpath}' during rebalance: {}",
-                    last_err
-                        .map(|e| e.to_string())
-                        .unwrap_or_else(|| "no healthy replica".into())
-                );
-                skipped.insert((vpath, chunk_idx));
-                continue;
-            }
-
-            // Phase 3: Short lock (< 5 ms) — verify file unchanged, atomically swap pointer
-            // (and `ec_shard_index` for EC chunks) across primary + all hardlink siblings,
-            // and free old blocks once.
-            let new_ext = BlockExtents::from(reserved_blocks);
-            let committed = {
-                let _lock = Self::lock_cluster(cfg_path)?;
-                Self::with_cached_mut(cfg_path, |zfs| {
-                    let still_matches = zfs.metadata.files.get(&vpath).is_some_and(|e| {
-                        match chunk_idx {
-                            None => {
-                                e.chunks.is_empty()
-                                    && e.size == chunk_size
-                                    && e.sha256 == sha
-                                    && e.replica_blocks.get(&max_id) == src_rep_map.get(&max_id)
-                                    && !e.replica_blocks.contains_key(&min_id)
-                            }
-                            Some(idx) => e.chunks.get(idx).is_some_and(|c| {
-                                c.size == chunk_size
-                                    && c.sha256 == sha
-                                    && c.ec == ec_stripe
-                                    && c.replica_blocks.get(&max_id) == src_rep_map.get(&max_id)
-                                    && !c.replica_blocks.contains_key(&min_id)
-                                    && match ec_shard_idx {
-                                        None => c.ec_shard_index.is_empty(),
-                                        Some(sidx) => {
-                                            c.ec_shard_index.get(&max_id) == Some(&sidx)
-                                                && !c.ec_shard_index.contains_key(&min_id)
-                                        }
-                                    }
-                            }),
-                        }
-                    });
-
-                    if !still_matches {
-                        // Concurrent write/delete/defrag modified this file while we copied; discard cleanly.
-                        zfs.metadata
-                            .allocators
-                            .entry(min_id.clone())
-                            .or_default()
-                            .free_extents(&new_ext);
-                        return Ok(false);
-                    }
-
-                    let hardlink_id = zfs.metadata.files.get(&vpath).and_then(|e| e.hardlink_id);
-                    let target_paths: Vec<String> = if let Some(hid) = hardlink_id {
-                        zfs.metadata
-                            .files
-                            .iter()
-                            .filter(|(_, e)| e.hardlink_id == Some(hid))
-                            .map(|(p, _)| p.clone())
-                            .collect()
-                    } else {
-                        vec![vpath.clone()]
-                    };
-
-                    let mut freed_old: Option<BlockExtents> = None;
-                    for p in &target_paths {
-                        if let Some(mut_entry) = zfs.metadata.files.get_mut(p) {
-                            let target_map = match chunk_idx {
-                                None => &mut mut_entry.replica_blocks,
-                                Some(idx) => &mut mut_entry.chunks[idx].replica_blocks,
-                            };
-                            if let Some(old_blocks) = target_map.remove(&max_id)
-                                && freed_old.is_none()
-                            {
-                                freed_old = Some(old_blocks);
-                            }
-                            target_map.insert(min_id.clone(), new_ext.clone());
-                            if let (Some(idx), Some(sidx)) = (chunk_idx, ec_shard_idx) {
-                                mut_entry.chunks[idx].ec_shard_index.remove(&max_id);
-                                mut_entry.chunks[idx]
-                                    .ec_shard_index
-                                    .insert(min_id.clone(), sidx);
-                            }
-                        }
-                    }
-                    if let Some(old_blocks) = freed_old {
-                        zfs.metadata
-                            .allocators
-                            .entry(max_id.clone())
-                            .or_default()
-                            .free_extents(&old_blocks);
-                    }
-
-                    for p in &target_paths {
-                        zfs.save_file_and_sync_peers(p, true)?;
-                    }
-                    Ok(true)
-                })?
-            };
-
-            drop(_in_flight);
-
-            if committed {
-                replicas_moved += 1;
-                bytes_moved += copy_bytes;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(YIELD_MS));
+                if YIELD_MS > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(YIELD_MS));
+                }
             }
             if cancelled {
                 break;
@@ -4613,10 +4695,6 @@ impl ZilogFs {
 
                         alloc.free_blocks.sort_unstable();
                         alloc.free_blocks.dedup();
-                        let mut free_set: HashSet<u64> =
-                            alloc.free_blocks.iter().copied().collect();
-                        let mut free_queue: std::collections::VecDeque<u64> =
-                            alloc.free_blocks.iter().copied().collect();
                         let mut scan_next = alloc.next_block;
                         if let Some(eof_bytes) = actual_blk_bytes {
                             let max_valid = eof_bytes / (block_size.max(1) as u64);
@@ -4624,36 +4702,35 @@ impl ZilogFs {
                                 scan_next = max_valid;
                             }
                         }
+                        // Two-pointer scan on sorted, deduped `alloc.free_blocks` (zero HashSet,
+                        // zero VecDeque — eliminates multi-GB allocations inside cluster lock).
+                        let mut front = 0usize;
+                        let mut back = alloc.free_blocks.partition_point(|&b| b < scan_next);
                         let mut moves: Vec<(u64, u64)> =
-                            Vec::with_capacity(COMPACT_BATCH_BLOCKS.min(free_set.len()));
+                            Vec::with_capacity(COMPACT_BATCH_BLOCKS.min(back));
                         let mut hit_limit = false;
 
                         loop {
-                            while scan_next > 0 && free_set.contains(&(scan_next - 1)) {
+                            while scan_next > 0
+                                && back > front
+                                && alloc.free_blocks[back - 1] == scan_next - 1
+                            {
                                 scan_next -= 1;
+                                back -= 1;
                             }
-                            if scan_next == 0 {
+                            if scan_next == 0 || front >= back {
                                 break;
                             }
                             if moves.len() >= COMPACT_BATCH_BLOCKS {
                                 hit_limit = true;
                                 break;
                             }
-                            let mut dst_opt = None;
-                            while let Some(cand) = free_queue.pop_front() {
-                                if cand < scan_next && free_set.remove(&cand) {
-                                    dst_opt = Some(cand);
-                                    break;
-                                }
-                            }
-                            let Some(dst_blk) = dst_opt else {
-                                break;
-                            };
+                            let dst_blk = alloc.free_blocks[front];
                             let src_blk = scan_next - 1;
                             if dst_blk >= src_blk {
-                                free_set.insert(dst_blk);
                                 break;
                             }
+                            front += 1;
                             moves.push((src_blk, dst_blk));
                             scan_next -= 1;
                         }
@@ -4662,15 +4739,24 @@ impl ZilogFs {
                             return Ok(None);
                         }
 
-                        // Reserve all `dst_blk`s immediately so concurrent writers cannot allocate them.
-                        let reserved_dsts: HashSet<u64> = moves.iter().map(|&(_, d)| d).collect();
-                        alloc.free_blocks.retain(|b| !reserved_dsts.contains(b));
+                        // Reserve all `dst_blk`s immediately (they are exactly `free_blocks[0..front]`).
+                        alloc.free_blocks.drain(0..front);
 
-                        // Record immutable owner SHA-256 for every planned `src_blk`.
+                        // Record immutable owner SHA-256 for every planned `src_blk`, using
+                        // extent-range pre-filtering to skip >99.9% of non-tail extents in O(1).
+                        let min_src = moves.iter().map(|&(s, _)| s).min().unwrap_or(0);
+                        let max_src = moves.iter().map(|&(s, _)| s).max().unwrap_or(0);
                         let src_set: HashSet<u64> = moves.iter().map(|&(s, _)| s).collect();
                         let mut src_sha: HashMap<u64, String> = HashMap::with_capacity(src_set.len());
+                        let overlaps = |ext: &BlockExtents| -> bool {
+                            ext.runs.iter().any(|&(s, l)| {
+                                l > 0 && s <= max_src && s.saturating_add(l) > min_src
+                            })
+                        };
                         for entry in zfs.metadata.files.values() {
-                            if let Some(blocks) = entry.replica_blocks.get(&disk_id) {
+                            if let Some(blocks) = entry.replica_blocks.get(&disk_id)
+                                && overlaps(blocks)
+                            {
                                 for b in blocks.iter() {
                                     if src_set.contains(&b) {
                                         src_sha.entry(b).or_insert_with(|| entry.sha256.clone());
@@ -4678,7 +4764,9 @@ impl ZilogFs {
                                 }
                             }
                             for chunk in &entry.chunks {
-                                if let Some(blocks) = chunk.replica_blocks.get(&disk_id) {
+                                if let Some(blocks) = chunk.replica_blocks.get(&disk_id)
+                                    && overlaps(blocks)
+                                {
                                     for b in blocks.iter() {
                                         if src_set.contains(&b) {
                                             src_sha
@@ -4789,13 +4877,22 @@ impl ZilogFs {
                 let (swapped_count, has_more) = {
                     let _lock = Self::lock_cluster(cfg_path)?;
                     Self::with_cached_mut(cfg_path, |zfs| {
+                        let min_src = moves.iter().map(|&(s, _)| s).min().unwrap_or(0);
+                        let max_src = moves.iter().map(|&(s, _)| s).max().unwrap_or(0);
+                        let overlaps = |ext: &BlockExtents| -> bool {
+                            ext.runs.iter().any(|&(s, l)| {
+                                l > 0 && s <= max_src && s.saturating_add(l) > min_src
+                            })
+                        };
                         let src_to_dst: HashMap<u64, u64> = moves.iter().copied().collect();
                         let mut swapped_srcs: HashSet<u64> = HashSet::new();
                         let mut touched_paths: Vec<String> = Vec::new();
 
                         for (vpath, entry) in zfs.metadata.files.iter_mut() {
                             let mut file_dirty = false;
-                            if let Some(blocks) = entry.replica_blocks.get_mut(&disk_id) {
+                            if let Some(blocks) = entry.replica_blocks.get_mut(&disk_id)
+                                && overlaps(blocks)
+                            {
                                 let mut updates = Vec::new();
                                 for (idx, blk_id) in blocks.iter().enumerate() {
                                     if let Some(&dst) = src_to_dst.get(&blk_id)
@@ -4812,7 +4909,9 @@ impl ZilogFs {
                                 }
                             }
                             for chunk in &mut entry.chunks {
-                                if let Some(blocks) = chunk.replica_blocks.get_mut(&disk_id) {
+                                if let Some(blocks) = chunk.replica_blocks.get_mut(&disk_id)
+                                    && overlaps(blocks)
+                                {
                                     let mut updates = Vec::new();
                                     for (idx, blk_id) in blocks.iter().enumerate() {
                                         if let Some(&dst) = src_to_dst.get(&blk_id)

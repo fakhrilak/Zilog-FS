@@ -228,3 +228,114 @@ fn allocator_reuses_freed_blocks_ascending_and_redb_checkpoint_compacts_free_blo
         encoded_alloc.len()
     );
 }
+
+#[test]
+fn incremental_edits_replay_with_large_free_blocks_stays_fast_and_exact() {
+    use std::collections::BTreeMap;
+    use zilog_fs::metadata::{BlockExtents, ClusterMetadata, DiskAllocator, FileEntry, MetadataEdit};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("zilog-fs.toml");
+
+    // Seed metadata with 200,000 scattered free blocks + 500 trailing free blocks.
+    let mut scattered: Vec<u64> = (0u64..200_000).collect();
+    scattered.extend(250_000u64..250_500);
+    // Reverse so compact_tail must sort + dedup + pop trailing blocks without HashSet.
+    scattered.reverse();
+    scattered.push(42); // duplicate
+
+    let mut alloc = DiskAllocator {
+        next_block: 250_500,
+        free_blocks: scattered,
+    };
+    let t0 = Instant::now();
+    let new_next = alloc.compact_tail();
+    assert_eq!(new_next, 250_000);
+    assert_eq!(alloc.free_blocks.len(), 200_000);
+    assert_eq!(alloc.free_blocks[0], 0);
+    assert_eq!(alloc.free_blocks[199_999], 199_999);
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "compact_tail took too long: {:?}",
+        t0.elapsed()
+    );
+
+    let mut meta = ClusterMetadata::default();
+    meta.version = 1;
+    meta.allocators.insert("d1".into(), alloc);
+    meta.save_for_master(&cfg_path).unwrap();
+
+    // Append 20 incremental edits one by one directly to `<config>.edits` (simulating active
+    // NFS writes during sync, isolated from parallel tests' `ZILOG_EDIT_CHECKPOINT_BYTES`) and
+    // replay each single edit incrementally via `replay_edits_from_offset`.
+    let edits_path = ClusterMetadata::edits_path(&cfg_path);
+    let append_raw_edit = |edit: &MetadataEdit| {
+        use std::io::Write;
+        let mut line = serde_json::to_string(edit).unwrap();
+        line.push('\n');
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&edits_path)
+            .unwrap();
+        f.write_all(line.as_bytes()).unwrap();
+    };
+    let t_replay = Instant::now();
+    let mut offset = 0u64;
+    for i in 0u64..20 {
+        let mut rep = BTreeMap::new();
+        // Allocate 10 blocks from the front of `free_blocks` (i*10 .. i*10+10).
+        rep.insert("d1".into(), BlockExtents::from((i * 10..i * 10 + 10).collect::<Vec<_>>()));
+        let entry = FileEntry {
+            virtual_path: format!("stream/f_{i}.bin"),
+            size: 40960,
+            sha256: format!("sha_{i}"),
+            version: 1,
+            replica_blocks: rep,
+            chunks: Vec::new(),
+            uid: 0,
+            gid: 0,
+            mode: 0o644,
+            hardlink_id: None,
+            symlink_target: None,
+        };
+        append_raw_edit(&MetadataEdit::UpsertFile {
+            version: 2 + i * 2,
+            entry,
+            touched_dirs: Vec::new(),
+            allocators: None,
+        });
+        offset = meta.replay_edits_from_offset(&cfg_path, offset).unwrap();
+
+        // Delete every even file to also exercise `free_into_deltas` + `compact_tail`.
+        if i % 2 == 0 {
+            append_raw_edit(&MetadataEdit::DeleteFile {
+                version: 3 + i * 2,
+                virtual_path: format!("stream/f_{i}.bin"),
+                allocators: None,
+            });
+            offset = meta.replay_edits_from_offset(&cfg_path, offset).unwrap();
+        }
+    }
+    let max_replay = if cfg!(debug_assertions) {
+        Duration::from_secs(20)
+    } else {
+        Duration::from_secs(2)
+    };
+    assert!(
+        t_replay.elapsed() < max_replay,
+        "20 incremental edit replays with 200k free_blocks took too long: {:?} (limit {:?})",
+        t_replay.elapsed(),
+        max_replay
+    );
+
+    // 10 odd files remain allocated (10 blocks each = 100 blocks removed from 200,000 free_blocks).
+    let d1 = meta.allocators.get("d1").unwrap();
+    assert_eq!(d1.free_blocks.len(), 200_000 - 100);
+    assert_eq!(meta.files.len(), 10);
+    // Even file blocks (0..10) were freed back; odd file blocks (10..20) remain allocated.
+    assert!(d1.free_blocks.binary_search(&0).is_ok());
+    assert!(d1.free_blocks.binary_search(&10).is_err());
+    assert!(d1.free_blocks.binary_search(&19).is_err());
+    assert!(d1.free_blocks.binary_search(&20).is_ok());
+}

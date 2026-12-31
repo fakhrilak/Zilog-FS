@@ -701,4 +701,152 @@ fn online_rebalance_ec_mid_cancel_zero_missing_blocks() {
     }
 }
 
+#[test]
+fn parallel_subbatch_rebalance_and_two_pointer_compaction_zero_missing_zero_under_replicated() {
+    let (tmp, cfg_path, _disks) = setup_cluster(2, 2);
+    let d2 = tmp.path().join("disk2");
+    let d3 = tmp.path().join("disk3");
+    std::fs::create_dir_all(&d2).unwrap();
+    std::fs::create_dir_all(&d3).unwrap();
+
+    {
+        let mut zfs = ZilogFs::open(&cfg_path).unwrap();
+        for i in 0..48usize {
+            let payload: Vec<u8> = (0usize..(24 * 1024))
+                .map(|b| ((b.wrapping_mul(17) + i * 29) & 0xff) as u8)
+                .collect();
+            zfs.put(&format!("batch/f_{i:02}.bin"), &payload).unwrap();
+        }
+        zfs.recom("disk2", Some(d2.clone())).unwrap();
+        zfs.recom("disk3", Some(d3.clone())).unwrap();
+    }
+
+    let rep =
+        ZilogFs::rebalance_online_with_options(&cfg_path, false, None, false, None).unwrap();
+    assert!(rep.replicas_moved >= 20, "expected >= 20 moves, got {}", rep.replicas_moved);
+    assert!(
+        rep.blocks_compacted > 0,
+        "expected two-pointer online compaction to reclaim holes"
+    );
+
+    let ro = ZilogFs::open_readonly(&cfg_path).unwrap();
+    let st = ro.status();
+    assert_eq!(st.missing_files, 0, "must have 0 missing files");
+    assert_eq!(st.under_replicated_files, 0, "must have 0 under-replicated files");
+    assert_eq!(st.total_files, 48);
+
+    // Every single file must read back byte-for-byte identical.
+    for i in 0..48usize {
+        let want: Vec<u8> = (0usize..(24 * 1024))
+            .map(|b| ((b.wrapping_mul(17) + i * 29) & 0xff) as u8)
+            .collect();
+        let got = ro.get(&format!("batch/f_{i:02}.bin")).unwrap();
+        assert_eq!(got, want, "data mismatch on batch/f_{i:02}.bin");
+    }
+}
+
+#[test]
+fn master_control_api_sync_runs_in_ram_and_repairs_under_replicated_zero_missing() {
+    let (_tmp, cfg_path, disks) = setup_cluster(3, 2);
+    let d2 = &disks[2];
+
+    let mut expected = Vec::new();
+    {
+        let mut zfs = ZilogFs::open(&cfg_path).unwrap();
+        for i in 0..12usize {
+            let vp = format!("sync_api/f_{i:02}.bin");
+            let data: Vec<u8> = (0usize..(16 * 1024))
+                .map(|b| ((b + i * 43) & 0xff) as u8)
+                .collect();
+            zfs.put(&vp, &data).unwrap();
+            expected.push((vp, data));
+        }
+    }
+
+    // Corrupt/truncate disk2's zilog.blk to simulate a wiped disk needing sync repair.
+    std::fs::write(d2.join("zilog.blk"), b"").unwrap();
+
+    // Pick ephemeral ports for S3 + Control API.
+    let s3_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let ctrl_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let s3_addr = format!("127.0.0.1:{s3_port}");
+    let ctrl_addr = format!("127.0.0.1:{ctrl_port}");
+    let cfg_bg = cfg_path.clone();
+    std::thread::spawn(move || {
+        let _ = zilog_fs::s3::serve_master(&s3_addr, Some(&ctrl_addr), &cfg_bg, 0);
+    });
+
+    // Wait for control server ping.
+    let ping_url = format!("http://127.0.0.1:{ctrl_port}/cluster/ping");
+    let mut up = false;
+    for _ in 0..50 {
+        if ureq::get(&ping_url).call().is_ok() {
+            up = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(up, "master control server did not come up");
+
+    // Trigger `/cluster/sync` (fast=true) and poll `/cluster/sync/status`.
+    let token = zilog_fs::ZilogConfig::load(&cfg_path)
+        .unwrap()
+        .cluster_token;
+    let start_url = format!("http://127.0.0.1:{ctrl_port}/cluster/sync");
+    let status_url = format!("http://127.0.0.1:{ctrl_port}/cluster/sync/status");
+    // Unauthenticated request must be rejected with 401 when cluster_token is set.
+    if !token.is_empty() {
+        let unauth = ureq::post(&start_url)
+            .set("Content-Type", "application/json")
+            .send_string(r#"{"fast":true}"#);
+        assert!(matches!(unauth, Err(ureq::Error::Status(401, _))));
+    }
+    let resp = ureq::post(&start_url)
+        .set("Content-Type", "application/json")
+        .set("X-Zilog-Token", &token)
+        .send_string(r#"{"fast":true}"#)
+        .unwrap();
+    assert_eq!(resp.status(), 202);
+
+    let mut final_json: Option<serde_json::Value> = None;
+    for _ in 0..100 {
+        let body = ureq::get(&status_url)
+            .set("X-Zilog-Token", &token)
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        if v["done"].as_bool() == Some(true) && v["running"].as_bool() == Some(false) {
+            final_json = Some(v);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let st_json = final_json.expect("master /cluster/sync did not finish in time");
+    assert_eq!(st_json["cancelled"].as_bool(), Some(false));
+    assert!(st_json["error"].is_null(), "sync error: {:?}", st_json["error"]);
+    assert!(
+        st_json["replicas_created"].as_u64().unwrap_or(0) > 0,
+        "expected sync to repair replicas on wiped disk2, got {st_json}"
+    );
+    assert_eq!(st_json["under_replicated_remaining"].as_u64(), Some(0));
+
+    let ro = ZilogFs::open_readonly(&cfg_path).unwrap();
+    let st = ro.status();
+    assert_eq!(st.missing_files, 0);
+    assert_eq!(st.under_replicated_files, 0);
+    for (vp, want) in &expected {
+        assert_eq!(&ro.get(vp).unwrap(), want, "data mismatch on {vp} after /cluster/sync");
+    }
+}
+
 
